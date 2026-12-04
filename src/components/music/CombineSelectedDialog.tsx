@@ -17,6 +17,7 @@ import { commonTitle, stripDiscSuffix } from "@/lib/commonTitle";
  *  scopes such an album by Various Artists' MusicBrainz id. */
 const VARIOUS_ARTISTS = "Various Artists";
 import { MATCH_LOCK_TITLE, useMatchLock } from "@/hooks/libraryRuns";
+import { PrematchNote } from "./EditDialogs";
 
 export interface AlbumSelection {
   libraryId: string;
@@ -32,10 +33,6 @@ export interface AlbumSelection {
    *  artist, Various Artists) — offered and preselected in the Album-artist
    *  block. Null/absent = the usual choice. */
   suggestedArtist?: string | null;
-  /** From a shape hint: a title for the combined album (a box folder's
-   *  name) — prefilled in place of the titles' vote, and the discs then
-   *  take their albums' full titles as names. */
-  suggestedTitle?: string | null;
   /** From a shape hint (mode merge): the disc number each album's tracks
    *  take with the combine, by album id — a box ripped with every disc
    *  tagged 1, numbered by its folder order. The disc-name fields follow
@@ -43,6 +40,12 @@ export interface AlbumSelection {
   discBySource?: Record<number, number> | null;
   /** From a shape hint: why these were suggested, shown under the title. */
   hintReason?: string | null;
+  /** From a shape hint (mode merge): the folder the evidence is about, in
+   *  the detector's key form (lowercased, forward slashes). The keeper
+   *  release living there (or under it) is preselected as the edition to
+   *  merge into — a four-release album beside a stray disc in ONE of its
+   *  folders pours that disc into that release, whatever its default. */
+  suggestedFolder?: string | null;
 }
 
 type CombineMode = "merge" | "versions";
@@ -227,8 +230,13 @@ interface AlbumInfo {
 
 /** The keeper-bound facts of one album in a mode, keyed so options can be
  *  compared fact by fact; the value is what the row says. */
-function keeperFacts(a: AlbumInfo, mode: CombineMode): Map<string, string> {
+function keeperFacts(a: AlbumInfo, mode: CombineMode, titleCounts: boolean): Map<string, string> {
   const f = new Map<string, string>();
+  // With no head the picked titles share, the combined album's title is
+  // the keeper's own — the one thing left that the pick decides (their
+  // call, 2026-10-19). With a head, the title field holds it and the
+  // keeper doesn't matter to it.
+  if (titleCounts) f.set("title", `Titled “${a.title}”`);
   f.set("match", a.group_matched ? "Matched to the MusicBrainz album" : "Not matched");
   const edited = [
     ...a.edited_fields.map((x) => ({ title: "title", release_date: "year", album_type: "type" })[x] ?? x),
@@ -342,9 +350,31 @@ export function CombineSelectedDialog({
   // a few albums: milliseconds. Keyed on the picks, so a result for other
   // albums never opens the frame; the last result stays through the exit.
   const key = picked.map((p) => p.id).join(",");
-  const [loaded, setLoaded] = useState<{ key: string; info: AlbumInfo[] } | null>(null);
+  // `stale`: the dialog closed since this landed. The info stays for the
+  // exit animation but never OPENS the next configure of the same picks —
+  // a retag between two opens (three tracks moved to disc 2, 2026-10-24)
+  // showed the old discs and seeded the starts against them, a collision.
+  const [loaded, setLoaded] = useState<{ key: string; info: AlbumInfo[]; stale: boolean } | null>(null);
+  // The combined title (and disc names) land at the pre-match tier when the
+  // library matches online and the kept album has no release group yet —
+  // MusicBrainz's title replaces them on the match. The note says so.
+  const [prematch, setPrematch] = useState(false);
+  useEffect(() => {
+    if (!configuring) return;
+    let cancelled = false;
+    invoke<boolean>("prematch_warning", { entityIds: picked.map((p) => p.id) })
+      .then((v) => !cancelled && setPrematch(v))
+      .catch(() => !cancelled && setPrematch(false));
+    return () => {
+      cancelled = true;
+    };
+    // `key` stands in for `picked` (see the info fetch below).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [configuring, key]);
   const info: AlbumInfo[] | null = loaded?.key === key ? loaded.info : null;
-  const open = configuring && info !== null;
+  // A fresh read for THESE picks opens the frame; a stale one only carries
+  // the exit of the previous open.
+  const open = configuring && info !== null && !loaded?.stale;
   // The mode ON SCREEN. The Merge / Separate releases buttons sit above
   // everything they change, and a switch while open runs the swap: the
   // region under the buttons fades out, the content changes, the frame
@@ -371,14 +401,17 @@ export function CombineSelectedDialog({
   const [discStarts, setDiscStarts] = useState<Record<number, string>>({});
 
   useEffect(() => {
-    if (!configuring) return;
+    if (!configuring) {
+      setLoaded((l) => (l && !l.stale ? { ...l, stale: true } : l));
+      return;
+    }
     let cancelled = false;
     invoke<AlbumInfo[]>("get_combine_info", { albumIds: picked.map((p) => p.id) })
       .then((result) => {
-        if (!cancelled) setLoaded({ key, info: result });
+        if (!cancelled) setLoaded({ key, info: result, stale: false });
       })
       .catch(() => {
-        if (!cancelled) setLoaded({ key, info: [] });
+        if (!cancelled) setLoaded({ key, info: [], stale: false });
       });
     return () => {
       cancelled = true;
@@ -397,16 +430,30 @@ export function CombineSelectedDialog({
   const leafOf = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
   const foldersDiffer =
     !!info && new Set(info.map((a) => a.editions[0]?.folder_path.toLowerCase() ?? "")).size > 1;
+  // The picked titles' vote (src/lib/commonTitle.ts): the head they share
+  // is the title suggestion, each title's remainder a disc name. Up here
+  // because the keeper facts read it — with no head, the title is
+  // something only the keeper brings.
+  const keeperIdx = Math.max(0, picked.findIndex((p) => p.id === keeperId));
+  // "" until a keeper is picked: the keeper's title is only a FALLBACK
+  // (no shared head), and the field shouldn't show album one's title as
+  // if it were the keeper's.
+  const keeperTitle = keeperId != null ? (picked[keeperIdx]?.title ?? "") : "";
+  const vote = useMemo(
+    () => commonTitle(picked.map((p) => p.title), keeperIdx),
+    [picked, keeperIdx],
+  );
+  const titleCounts = mode === "merge" && !vote.common;
   const differingFacts = useMemo(() => {
     const out = new Set<string>();
     if (!info || info.length < 2) return out;
-    const all = info.map((a) => keeperFacts(a, mode));
+    const all = info.map((a) => keeperFacts(a, mode, titleCounts));
     for (const key of all[0].keys()) {
       const values = new Set(all.map((f) => f.get(key) ?? ""));
       if (values.size > 1) out.add(key);
     }
     return out;
-  }, [info, mode]);
+  }, [info, mode, titleCounts]);
   // The keeper is picked for them (user's call, 2026-10-18). Merge: nothing
   // keeper-bound differs → the section collapses to one line and the
   // largest album is the keeper (a coin flip otherwise); something differs
@@ -439,8 +486,11 @@ export function CombineSelectedDialog({
   const keeperEditions = keeper?.editions ?? [];
   const discBySource = selection.discBySource ?? null;
   // Prefill the disc starts when the info lands (or the hint's numbering
-  // changes) — never under the user's typing.
-  const discPrefillKey = `${key}|${info ? "1" : "0"}|${JSON.stringify(discBySource ?? null)}`;
+  // changes) — never under the user's typing. The albums' own first discs
+  // are part of the key: a fresh read that moved them (a retag between
+  // opens) re-seeds rather than shifting against the old numbers.
+  const ownDiscs = info ? picked.map((p) => firstDiscOf(info.find((x) => x.id === p.id)?.editions[0])).join(",") : "-";
+  const discPrefillKey = `${key}|${ownDiscs}|${JSON.stringify(discBySource ?? null)}`;
   useEffect(() => {
     if (!info) return;
     const next: Record<number, string> = {};
@@ -467,6 +517,24 @@ export function CombineSelectedDialog({
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [keeperId, mode]);
+  // From a hint: the keeper release in the folder the evidence named is
+  // the one to pour into (the default release is only a guess at that).
+  // Seeded while nothing is picked, so a pick of theirs stands; runs after
+  // the clearing effect above, so a keeper change lands here too.
+  const suggestedFolder = selection.suggestedFolder ?? null;
+  useEffect(() => {
+    if (mode !== "merge" || !suggestedFolder || keeperId == null) return;
+    const folderKey = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    const want = folderKey(suggestedFolder);
+    const under = (byId(keeperId)?.editions ?? []).filter((e) => {
+      const k = folderKey(e.folder_path);
+      return k === want || k.startsWith(`${want}/`);
+    });
+    const pick = under.find((e) => e.is_default) ?? under[0];
+    if (pick) setTargetFolder((f) => f ?? pick.folder_path);
+    // byId reads `info`, which is listed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, suggestedFolder, keeperId, info]);
   // Every merge offers the title (user's call, 2026-09-26): prefilled with
   // what the picked titles share — "Mellon Collie…: Dawn to Dusk" + "…:
   // Twilight to Starlight" offers the set's name — else the keeper's, with
@@ -474,15 +542,6 @@ export function CombineSelectedDialog({
   // info: the picked titles are known before the info lands, so the field
   // (and the frame's height) is right from the first paint instead of
   // growing in when the fetch returns.
-  const keeperIdx = Math.max(0, picked.findIndex((p) => p.id === keeperId));
-  // "" until a keeper is picked: the keeper's title is only a FALLBACK
-  // (no shared head, no hint), and the field shouldn't show album one's
-  // title as if it were the keeper's.
-  const keeperTitle = keeperId != null ? (picked[keeperIdx]?.title ?? "") : "";
-  const vote = useMemo(
-    () => commonTitle(picked.map((p) => p.title), keeperIdx),
-    [picked, keeperIdx],
-  );
   // The title and disc names show from the start (user's call, 2026-10-18:
   // "pointless that this waits until I pick a keeper"): what they offer
   // comes from the picked titles and the discs each album brings, not
@@ -491,31 +550,31 @@ export function CombineSelectedDialog({
   // keeper counts. Only the artist question still waits: its options ARE
   // the keeper's.
   const showTitle = mode === "merge";
-  // A shape hint's title (a box folder's name) outranks the vote: a box
-  // whose discs are titled as their own albums has no shared head worth
-  // naming the set by.
-  const hintTitle = selection.suggestedTitle?.trim() || null;
-  const votedTitle = vote.common ?? (keeperTitle ? stripDiscSuffix(keeperTitle) : null);
-  const suggestedTitle = hintTitle ?? votedTitle;
+  // What the picked titles share is the suggestion. With no shared head
+  // there is none: the field stays empty, the keeper's title is its
+  // placeholder and what a blank keeps, and the keeper rows show so the
+  // pick decides. Never the folder's name (their call, 2026-10-19): a
+  // ripper's decoration, and cleaning it was a guess.
+  const suggestedTitle = vote.common;
   // Keyed on the prefill VALUE: with the field showing before a keeper is
   // picked, a keeper pick that doesn't change the prefill (a suggestion
   // stands) must not wipe what was typed.
-  const prefillTitle = suggestedTitle ?? keeperTitle;
+  const prefillTitle = suggestedTitle ?? "";
   useEffect(() => {
     setTitle(prefillTitle);
   }, [prefillTitle]);
-  // With the set named from its folder, each disc is named by its album's
-  // whole title ("Buffalo Springfield (Mono)"), not by what that title adds
-  // beyond a shared head ("Mono") — UNLESS the folder's name contains that
-  // shared head: then the head IS the set's name (the folder just carries
-  // an artist prefix or a label tail the detector left) and what each
-  // title adds names its disc ("Mellon Collie…: Dawn to Dusk" → "Dawn to
-  // Dusk"; 2026-10-18, when the whole-title rule swallowed these).
+  // A head that is the artist's own name — a self-titled album with its
+  // sequels ("Led Zeppelin", "Led Zeppelin II") — can name the set (the
+  // bands' box sets are titled that way) but not its discs: what each
+  // title adds beyond it ("", "II") is no disc name, so the discs keep
+  // their whole titles (their call, 2026-10-19). With no head at all the
+  // vote's remainders already are the whole titles.
   const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  const discNamesFromTitles =
-    !!hintTitle && (!vote.common || !norm(hintTitle).includes(norm(vote.common)));
+  const headIsArtist =
+    !!vote.common &&
+    (info ?? []).some((a) => a.artist != null && norm(a.artist) === norm(vote.common ?? ""));
   const remainderOf = (i: number) =>
-    discNamesFromTitles
+    headIsArtist
       ? (stripDiscSuffix(picked[i].title) ?? picked[i].title)
       : (vote.remainders[i] ?? "");
 
@@ -569,7 +628,9 @@ export function CombineSelectedDialog({
     {
       choice: "various",
       label: VARIOUS_ARTISTS,
-      note: `${distinct.length} artists across these albums — a compilation`,
+      // The names, not just the count, so the compilation answer shows
+      // what it's answering about (user's call, 2026-10-19).
+      note: `${distinct.length} artists across these albums — ${distinct.join(", ")}`,
     },
   ];
 
@@ -660,10 +721,10 @@ export function CombineSelectedDialog({
           overlaps,
         };
       });
-    // remainderOf reads `vote` and `discNamesFromTitles`, startOf reads
+    // remainderOf reads `vote` and `headIsArtist`, startOf reads
     // `discStarts` — all listed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, info, keeperId, targetEdition, picked, vote, discNamesFromTitles, discStarts]);
+  }, [mode, info, keeperId, targetEdition, picked, vote, headIsArtist, discStarts]);
   // The disc-number rows: one per picked album (merge only). An album
   // spread over several discs shows its range; the number is where the
   // first one lands.
@@ -680,7 +741,11 @@ export function CombineSelectedDialog({
           start != null && count > 1 ? `→ discs ${start}–${start + count - 1}` : start != null ? `→ disc ${start}` : "";
         const tagged = count > 1 ? `tagged discs ${own}–${own + count - 1}` : `tagged disc ${own}`;
         const slots = slotsOf(ed);
-        return { id: p.id, title: p.title, tagged, landing, slots };
+        // The credit leads the row's second line: with the keeper section
+        // collapsed, these rows are the one per-album place left, and four
+        // same-titled compilation halves are told apart by it (user's
+        // call, 2026-10-19).
+        return { id: p.id, title: p.title, credit: a?.artist ?? null, tagged, landing, slots };
       })
     : [];
   // One line per merged disc under the rows: what lands there, the
@@ -863,7 +928,7 @@ export function CombineSelectedDialog({
                 {picked.flatMap((p) => {
                   const a = byId(p.id);
                   if (!a) return [];
-                  const facts = keeperFacts(a, mode);
+                  const facts = keeperFacts(a, mode, titleCounts);
                   const keeps = [...facts.entries()]
                     .filter(([k, v]) => differingFacts.has(k) && v)
                     .map(([, v]) => v)
@@ -916,7 +981,12 @@ export function CombineSelectedDialog({
                         )}
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-sm">
-                            {e.title ?? a.title}
+                            {/* What the card will show: a hand-set album
+                                title beats the release's own (the files'
+                                tag), whichever release is default
+                                (2026-10-20: a renamed album's row still
+                                said "(Disc 1)"). */}
+                            {a.edited_fields.includes("title") ? a.title : (e.title ?? a.title)}
                             {a.editions.length > 1 && (
                               <span className="ml-1.5 text-[11px] text-muted-foreground">{editionName(e)}</span>
                             )}
@@ -955,7 +1025,7 @@ export function CombineSelectedDialog({
                 ]
                   .filter(Boolean)
                   .join(" · ");
-                const facts = meta ? keeperFacts(meta, mode) : null;
+                const facts = meta ? keeperFacts(meta, mode, titleCounts) : null;
                 const keeps = facts
                   ? [...facts.entries()]
                       .filter(([k, v]) => differingFacts.has(k) && v)
@@ -1041,9 +1111,9 @@ export function CombineSelectedDialog({
                       </span>
                       <span
                         className="truncate text-[11px] leading-[14px] text-muted-foreground"
-                        title={[r.slots.full, r.tagged].filter(Boolean).join(" · ")}
+                        title={[r.credit, r.slots.full, r.tagged].filter(Boolean).join(" · ")}
                       >
-                        {[r.slots.text, r.tagged].filter(Boolean).join(" · ")}
+                        {[r.credit, r.slots.text, r.tagged].filter(Boolean).join(" · ")}
                       </span>
                     </span>
                     <input
@@ -1142,7 +1212,7 @@ export function CombineSelectedDialog({
                       tabIndex={-1}
                       className="pointer-events-none size-3.5 shrink-0 accent-primary"
                     />
-                    <span className="min-w-0 flex-1 truncate text-sm">
+                    <span className="min-w-0 flex-1 truncate text-sm" title={`${label} — ${note}`}>
                       {label}
                       <span className="ml-1.5 text-[11px] text-muted-foreground">{note}</span>
                     </span>
@@ -1169,15 +1239,14 @@ export function CombineSelectedDialog({
                   pick and grew the frame (user's call, 2026-10-18). */}
               <p className="mt-1 truncate text-[11px] leading-snug text-muted-foreground">
                 {suggestedTitle && suggestedTitle !== keeperTitle
-                  ? `${
-                      hintTitle
-                        ? "The set's folder name — suggested."
-                        : vote.common
-                          ? "What the titles share — suggested."
-                          : "Suggested from the keeper's title, its disc part cut."
-                    } Clear it to keep the kept album's own title.`
+                  ? "What the titles share — suggested. Clear it to keep the kept album's own title."
                   : "The kept album's title, unless you change it here."}
               </p>
+              {prematch && (
+                <div className="mt-1">
+                  <PrematchNote what="album" />
+                </div>
+              )}
             </div>
           )}
 

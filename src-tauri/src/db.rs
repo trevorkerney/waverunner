@@ -29,6 +29,15 @@ async fn open_pool(db_url: &str) -> Result<SqlitePool, sqlx::Error> {
                 sqlx::query("PRAGMA journal_mode = WAL")
                     .execute(&mut *conn)
                     .await?;
+                // NORMAL under WAL: the WAL is fsynced at checkpoints, not
+                // on every commit — a crash can lose the last commits but
+                // never corrupts. The scanner commits every statement on
+                // its own (no transaction around an album's rebuild), so
+                // the default FULL made a full rescan one fsync per
+                // statement, tens of thousands of them (2026-10-19).
+                sqlx::query("PRAGMA synchronous = NORMAL")
+                    .execute(&mut *conn)
+                    .await?;
                 sqlx::query("PRAGMA busy_timeout = 5000")
                     .execute(&mut *conn)
                     .await?;
@@ -838,6 +847,83 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .execute(&pool)
     .await?;
 
+    // ── AcoustID fingerprints (acoustid.rs) ───────────────────────────
+    // Keyed by the track's audio_hash, not its id: a moved, renamed or
+    // retagged file keeps its print, and byte-identical duplicates share
+    // one. No FK — the rows outlive a track and are reclaimed by the next
+    // scan's hash. version = FINGERPRINT_VERSION at compute time; older
+    // rows recompute (a decoder gained a codec, the algorithm changed).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS audio_fingerprint (
+            audio_hash TEXT PRIMARY KEY,
+            -- 'ok' | 'undecodable' (no decoder for the codec, or no audio)
+            status TEXT NOT NULL,
+            -- Chromaprint, compressed + base64 — the form AcoustID takes.
+            fingerprint TEXT,
+            -- Whole-file seconds, the lookup's duration parameter.
+            duration INTEGER,
+            version INTEGER NOT NULL,
+            computed_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )",
+    )
+    .execute(&pool)
+    .await?;
+    // AcoustID's answer for one fingerprint, kept whole (results_json is
+    // the results array as returned) and normalized below for the
+    // matcher's SQL. An 'error' row is retried by the next run.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS acoustid_lookup (
+            audio_hash TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            error TEXT,
+            results_json TEXT,
+            fetched_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )",
+    )
+    .execute(&pool)
+    .await?;
+    // One row per MusicBrainz recording AcoustID returned for the print,
+    // with the score of the AcoustID track it hung off (the best when a
+    // recording appears under several).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS acoustid_recording (
+            audio_hash TEXT NOT NULL,
+            recording_id TEXT NOT NULL,
+            acoustid TEXT NOT NULL,
+            score REAL NOT NULL,
+            title TEXT,
+            duration INTEGER,
+            -- [{id, name}] as AcoustID lists them.
+            artists_json TEXT,
+            PRIMARY KEY (audio_hash, recording_id)
+        )",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_acoustid_recording_rec ON acoustid_recording(recording_id)",
+    )
+    .execute(&pool)
+    .await?;
+    // The release groups each returned recording appears on.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS acoustid_group (
+            audio_hash TEXT NOT NULL,
+            recording_id TEXT NOT NULL,
+            release_group_id TEXT NOT NULL,
+            title TEXT,
+            kind TEXT,
+            PRIMARY KEY (audio_hash, recording_id, release_group_id)
+        )",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_acoustid_group_group ON acoustid_group(release_group_id)",
+    )
+    .execute(&pool)
+    .await?;
+
     // ── Track artist credits ──────────────────────────────────────────
     // Ordered credit list per track (the effective `credits` field): main
     // artist(s) first, then features. name is the as-credited text;
@@ -857,6 +943,13 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     )
     .execute(&pool)
     .await?;
+    // By artist: the metadata page's per-artist counts (credits, evidence)
+    // and the clusters walk every artist with a correlated lookup here —
+    // 1.7k artists × 13k rows unindexed was most of a 4-second refresh
+    // (2026-10-20).
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_track_credit_artist ON track_credit(artist_id)")
+        .execute(&pool)
+        .await?;
 
     // ── MusicBrainz artist lookup cache ───────────────────────────────
     // One row per credit/artist name ever looked up (lowercased key), so the
@@ -1138,6 +1231,29 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .execute(&pool)
     .await?;
 
+    // The pass's release resolution (music_mb::resolve_releases) for a
+    // version it did NOT pin: how the group's releases fit the files, for
+    // the picker. kind: 'equivalent' (several fit with identical track
+    // lists — one click), 'narrowed' (several fit, ranked), 'none', or
+    // 'declined' (the person unmatched a release here — the pass leaves
+    // the version alone). signature = the files + the group's release
+    // list the verdict was reached on; a different one re-resolves.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS release_resolve (
+            album_id INTEGER NOT NULL,
+            folder_path TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            signature TEXT NOT NULL,
+            candidates_json TEXT NOT NULL,
+            preselect TEXT,
+            evaluated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (album_id, folder_path),
+            FOREIGN KEY (album_id) REFERENCES album(id) ON DELETE CASCADE
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
     // Disc names as resolved per track (the effective disc_subtitle field:
     // user rename, else the pinned pressing's medium title, else the
     // DISCSUBTITLE tag), rebuilt with the release rows they hang off.
@@ -1217,6 +1333,12 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     )
     .execute(&pool)
     .await?;
+    // By artist, for the same per-artist lookups as track_credit's.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_album_artist_credit_artist ON album_artist_credit(artist_id)",
+    )
+    .execute(&pool)
+    .await?;
 
     // Per-library settings — key/value like the app-wide `settings` table,
     // scoped to one library. Keys: 'online_metadata' ("on"/"off", absent =
@@ -1278,6 +1400,22 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
         "CREATE TABLE IF NOT EXISTS mb_derive_exhausted (
             entity_id INTEGER NOT NULL,
             evidence_key TEXT NOT NULL,
+            PRIMARY KEY (entity_id, evidence_key)
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // What a fruitless evidence walk SAW: the credit (name, MBID, canonical
+    // name) of the matched group/release that failed to prove the artist.
+    // The unmatched-artist row turns one unambiguous credit into a yes/no
+    // ("MusicBrainz credits this album to X — Accept / Not the same")
+    // instead of a hint to go searching (their ask, 2026-10-25).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS mb_evidence_credit (
+            entity_id INTEGER NOT NULL,
+            evidence_key TEXT NOT NULL,
+            credits_json TEXT NOT NULL,
             PRIMARY KEY (entity_id, evidence_key)
         )",
     )
@@ -1472,7 +1610,7 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     // rather than altered — nothing in it is the person's.
     let shape_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
         sqlx::query_as("PRAGMA table_info(album_shape_hint)").fetch_all(&pool).await?;
-    let shape_current = ["title", "disc_map"].iter().all(|want| shape_cols.iter().any(|c| &c.1 == want));
+    let shape_current = ["disc_map"].iter().all(|want| shape_cols.iter().any(|c| &c.1 == want));
     if !shape_cols.is_empty() && !shape_current {
         sqlx::query("DROP TABLE album_shape_hint").execute(&pool).await?;
     }
@@ -1485,7 +1623,6 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
             confidence TEXT NOT NULL,
             reason TEXT NOT NULL,
             album_artist TEXT,
-            title TEXT,
             disc_map TEXT,
             folder TEXT NOT NULL DEFAULT '',
             member_ids TEXT NOT NULL,

@@ -1,6 +1,7 @@
 //! Editing — the user's tier of tags.
 //!
-//! Every edit lands in `field_override` at the 'user' tier and then runs a
+//! Every edit lands in `field_override` at the 'user' tier ('prematch'
+//! while the entity is unmatched — see edit_tier) and then runs a
 //! SCOPED RESCAN of the albums it touched (music::rescan_music_library with
 //! a scope): the scanner reads those folders again with the layer on top
 //! and re-derives everything — titles, numbers, credits, which album and
@@ -13,12 +14,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use tauri::{Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::commands::generate_sort_title;
 use crate::tag_fields;
@@ -36,10 +37,106 @@ const ARTIST_FIELDS: &[&str] = &["title"];
 
 /// The value tiers. field_override is a TIERED VALUE STORE: the scanner
 /// writes what the files say at 'tag', matching writes what MusicBrainz says
-/// at 'mb', edits write 'user'. The effective value is user, else a
-/// non-empty mb, else tag — resolved by the overlay before grouping for
-/// tracks, and by resolve_album_fields for the album-level fields.
+/// at 'mb', edits write 'user' — or 'prematch' when the entity wasn't
+/// matched yet (edit_tier). The effective value is user, else a non-empty
+/// mb, else prematch, else tag — resolved by the overlay before grouping
+/// for tracks, and by resolve_album_fields for the album-level fields. A
+/// person holds ONE value per field: writing at either person tier drops
+/// the row at the other.
 pub(crate) const TIER_TAG: &str = "tag";
+
+/// The person tiers, strongest first.
+const PERSON_TIERS: [&str; 2] = [crate::music_mb::TIER_USER, crate::music_mb::TIER_PREMATCH];
+
+/// The tier a person's edit of this entity lands at right now: 'user' when
+/// the entity is matched (an album with a release group, an artist with an
+/// MB id, a track whose release is pinned), 'prematch' otherwise — the
+/// first match then replaces it. Unknown entities (a loose track's
+/// container) count as unmatched. App-only fields (release membership,
+/// identity) are structural and always 'user': a match never writes them,
+/// and a combine must survive its first pass.
+pub(crate) async fn edit_tier(pool: &SqlitePool, entity_id: i64, field: &str) -> Result<&'static str, String> {
+    if tag_fields::field(field).is_some_and(|d| d.app_only) {
+        return Ok(crate::music_mb::TIER_USER);
+    }
+    Ok(if entity_matched(pool, entity_id).await? {
+        crate::music_mb::TIER_USER
+    } else {
+        crate::music_mb::TIER_PREMATCH
+    })
+}
+
+/// Whether MusicBrainz has an answer for this entity — the line between a
+/// prematch and a user edit.
+pub(crate) async fn entity_matched(pool: &SqlitePool, entity_id: i64) -> Result<bool, String> {
+    let kind: Option<(String,)> = sqlx::query_as(
+        "SELECT CASE
+                  WHEN EXISTS (SELECT 1 FROM artist WHERE id = ?1) THEN 'artist'
+                  WHEN EXISTS (SELECT 1 FROM album WHERE id = ?1) THEN 'album'
+                  WHEN EXISTS (SELECT 1 FROM track WHERE id = ?1) THEN 'track'
+                  ELSE ''
+                END",
+    )
+    .bind(entity_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let matched = match kind.as_ref().map(|(k,)| k.as_str()) {
+        Some("artist") => crate::music_mb::mb_id(pool, entity_id, crate::music_mb::MB_ARTIST).await?.is_some(),
+        Some("album") => {
+            crate::music_mb::mb_id(pool, entity_id, crate::music_mb::MB_RELEASE_GROUP).await?.is_some()
+        }
+        Some("track") => {
+            // Pinned release = a release_match row for the folder of the
+            // release the track sits in, naming an MB release.
+            sqlx::query_as::<_, (i64,)>(
+                "SELECT EXISTS (
+                    SELECT 1 FROM track_release tr
+                    JOIN album_release ar ON ar.id = tr.release_id
+                    JOIN release_match rm ON rm.album_id = ar.album_id
+                                         AND LOWER(rm.folder_path) = LOWER(ar.folder_path)
+                    WHERE tr.track_id = ? AND rm.mb_release_id <> '')",
+            )
+            .bind(entity_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .0 != 0
+        }
+        _ => false,
+    };
+    Ok(matched)
+}
+
+/// Whether an edit of these entities would land at 'prematch' in a library
+/// that matches online — the edit dialogs' warning. False when online
+/// metadata is off (nothing will ever replace the edit) or every entity is
+/// matched.
+#[tauri::command]
+pub async fn prematch_warning(
+    state: State<'_, AppState>,
+    entity_ids: Vec<i64>,
+) -> Result<bool, String> {
+    let pool = &state.app_db;
+    let Some(first) = entity_ids.first() else { return Ok(false) };
+    let library_id = library_of(pool, *first).await?;
+    if !crate::commands::library_online_metadata(pool, &library_id).await? {
+        return Ok(false);
+    }
+    for id in &entity_ids {
+        if !entity_matched(pool, *id).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The same question for one entity, with a pool — the edit views.
+async fn prematch_flag(pool: &SqlitePool, entity_id: i64) -> Result<bool, String> {
+    let library_id = library_of(pool, entity_id).await?;
+    Ok(crate::commands::library_online_metadata(pool, &library_id).await?
+        && !entity_matched(pool, entity_id).await?)
+}
 
 pub(crate) fn album_fields() -> &'static [&'static str] {
     ALBUM_FIELDS
@@ -85,14 +182,14 @@ pub(crate) async fn store_tag_tier(
     Ok(changed)
 }
 
-/// Drop one field's MB and user tiers — the base beneath them moved.
+/// Drop one field's MB and person tiers — the base beneath them moved.
 pub(crate) async fn invalidate_field(
     pool: &SqlitePool,
     entity_id: i64,
     field: &str,
 ) -> Result<(), String> {
     sqlx::query(
-        "DELETE FROM field_override WHERE entity_id = ? AND field = ? AND tier IN ('mb', 'user')",
+        "DELETE FROM field_override WHERE entity_id = ? AND field = ? AND tier IN ('mb', 'user', 'prematch')",
     )
     .bind(entity_id)
     .bind(field)
@@ -139,7 +236,7 @@ pub(crate) async fn drop_redundant_user_edits(
     entity_id: i64,
     fields: &[&str],
 ) -> Result<Vec<String>, String> {
-    let user = tier_values(pool, entity_id, crate::music_mb::TIER_USER).await?;
+    let user = user_overrides(pool, entity_id).await?;
     let mb = tier_values(pool, entity_id, crate::music_mb::TIER_MB).await?;
     let tag = tier_values(pool, entity_id, TIER_TAG).await?;
     let mut dropped = Vec::new();
@@ -153,24 +250,45 @@ pub(crate) async fn drop_redundant_user_edits(
         if !mb_agrees {
             continue;
         }
-        sqlx::query("DELETE FROM field_override WHERE entity_id = ? AND field = ? AND tier = 'user'")
-            .bind(entity_id)
-            .bind(field)
-            .execute(pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        delete_override(pool, entity_id, field).await?;
         dropped.push(field.to_string());
     }
     Ok(dropped)
 }
 
-/// User-tier override values for an entity, keyed by field. Values are the
-/// stored form (lists as JSON arrays).
+/// The person's override values for an entity, keyed by field — the 'user'
+/// row, else the 'prematch' one (there is only ever one of the two per
+/// field). Values are the stored form (lists as JSON arrays).
 pub(crate) async fn user_overrides(
     pool: &SqlitePool,
     entity_id: i64,
 ) -> Result<HashMap<String, String>, String> {
-    tier_values(pool, entity_id, crate::music_mb::TIER_USER).await
+    Ok(person_overrides(pool, entity_id)
+        .await?
+        .into_iter()
+        .map(|(f, (_, v))| (f, v))
+        .collect())
+}
+
+/// The person's override values with the tier each sits at.
+pub(crate) async fn person_overrides(
+    pool: &SqlitePool,
+    entity_id: i64,
+) -> Result<HashMap<String, (String, String)>, String> {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT field, tier, value FROM field_override
+         WHERE entity_id = ? AND tier IN ('user', 'prematch')
+         ORDER BY CASE tier WHEN 'user' THEN 0 ELSE 1 END",
+    )
+    .bind(entity_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut out = HashMap::new();
+    for (field, tier, value) in rows {
+        out.entry(field).or_insert((tier, value.unwrap_or_default()));
+    }
+    Ok(out)
 }
 
 /// One tier's stored values for an entity, keyed by field.
@@ -193,11 +311,13 @@ pub(crate) async fn tier_values(
         .collect())
 }
 
-/// Every tier of an entity at once: field → (tag, mb, user).
+/// Every tier of an entity at once: field → (tag, mb, user, prematch).
+pub(crate) type Tiers = (Option<String>, Option<String>, Option<String>, Option<String>);
+
 pub(crate) async fn all_tiers(
     pool: &SqlitePool,
     entity_id: i64,
-) -> Result<HashMap<String, (Option<String>, Option<String>, Option<String>)>, String> {
+) -> Result<HashMap<String, Tiers>, String> {
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT field, tier, value FROM field_override WHERE entity_id = ?",
     )
@@ -205,7 +325,7 @@ pub(crate) async fn all_tiers(
     .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let mut out: HashMap<String, (Option<String>, Option<String>, Option<String>)> = HashMap::new();
+    let mut out: HashMap<String, Tiers> = HashMap::new();
     for (field, tier, value) in rows {
         let slot = out.entry(field).or_default();
         let v = Some(value.unwrap_or_default());
@@ -213,6 +333,7 @@ pub(crate) async fn all_tiers(
             "tag" => slot.0 = v,
             "mb" => slot.1 = v,
             "user" => slot.2 = v,
+            "prematch" => slot.3 = v,
             _ => {}
         }
     }
@@ -220,14 +341,20 @@ pub(crate) async fn all_tiers(
 }
 
 /// The effective value of a field from its tiers: user, else a non-empty
-/// mb, else tag, else "".
-pub(crate) fn effective(tiers: &(Option<String>, Option<String>, Option<String>)) -> String {
+/// mb, else prematch, else tag, else "".
+pub(crate) fn effective(tiers: &Tiers) -> String {
     tiers
         .2
         .clone()
         .or_else(|| tiers.1.clone().filter(|v| !v.is_empty()))
+        .or_else(|| tiers.3.clone())
         .or_else(|| tiers.0.clone())
         .unwrap_or_default()
+}
+
+/// The person's value from a tier tuple, whichever strength it has.
+pub(crate) fn person_value(tiers: &Tiers) -> Option<&String> {
+    tiers.2.as_ref().or(tiers.3.as_ref())
 }
 
 pub(crate) async fn has_override(
@@ -246,31 +373,61 @@ pub(crate) async fn has_override(
     Ok(row.is_some())
 }
 
+/// Write the person's value for a field — at 'user' or 'prematch' as the
+/// entity's matched state decides (edit_tier). The row at the other person
+/// tier goes: one value per person per field, so a stale strong edit never
+/// shadows a newer weak one (or the reverse).
 pub(crate) async fn upsert_override(
     pool: &SqlitePool,
     entity_id: i64,
     field: &str,
     value: &str,
 ) -> Result<(), String> {
+    let tier = edit_tier(pool, entity_id, field).await?;
+    upsert_override_at(pool, entity_id, field, value, tier).await
+}
+
+/// upsert_override with the tier decided by the caller (an undo restoring
+/// the tier a value sat at).
+pub(crate) async fn upsert_override_at(
+    pool: &SqlitePool,
+    entity_id: i64,
+    field: &str,
+    value: &str,
+    tier: &str,
+) -> Result<(), String> {
     sqlx::query(
-        "INSERT INTO field_override (entity_id, field, tier, value) VALUES (?, ?, 'user', ?)
+        "INSERT INTO field_override (entity_id, field, tier, value) VALUES (?, ?, ?, ?)
          ON CONFLICT(entity_id, field, tier) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
     )
     .bind(entity_id)
     .bind(field)
+    .bind(tier)
     .bind(value)
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
+    for other in PERSON_TIERS {
+        if other != tier {
+            sqlx::query("DELETE FROM field_override WHERE entity_id = ? AND field = ? AND tier = ?")
+                .bind(entity_id)
+                .bind(field)
+                .bind(other)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 
+/// Drop the person's value for a field, whichever strength it has.
 pub(crate) async fn delete_override(
     pool: &SqlitePool,
     entity_id: i64,
     field: &str,
 ) -> Result<(), String> {
-    sqlx::query("DELETE FROM field_override WHERE entity_id = ? AND field = ? AND tier = 'user'")
+    sqlx::query("DELETE FROM field_override WHERE entity_id = ? AND field = ? AND tier IN ('user', 'prematch')")
         .bind(entity_id)
         .bind(field)
         .execute(pool)
@@ -279,10 +436,10 @@ pub(crate) async fn delete_override(
     Ok(())
 }
 
-/// Per field, the highest tier holding a usable value: user > mb > tag. An
-/// EMPTY mb value is MusicBrainz's "has none" marker (a dateless group) and
-/// yields to the tag tier; an empty user or tag value is a real "none" (a
-/// cleared date). The tag tier is consulted only on request.
+/// Per field, the highest tier holding a usable value: user > mb > prematch
+/// > tag. An EMPTY mb value is MusicBrainz's "has none" marker (a dateless
+/// group) and yields to the tiers below; an empty person or tag value is a
+/// real "none" (a cleared date). The tag tier is consulted only on request.
 async fn resolved_values(
     pool: &SqlitePool,
     entity_id: i64,
@@ -290,6 +447,7 @@ async fn resolved_values(
     from_tag: bool,
 ) -> Result<HashMap<String, String>, String> {
     let user = tier_values(pool, entity_id, crate::music_mb::TIER_USER).await?;
+    let prematch = tier_values(pool, entity_id, crate::music_mb::TIER_PREMATCH).await?;
     let mb = tier_values(pool, entity_id, crate::music_mb::TIER_MB).await?;
     let tag = if from_tag { tier_values(pool, entity_id, TIER_TAG).await? } else { HashMap::new() };
     let mut out = HashMap::new();
@@ -298,6 +456,7 @@ async fn resolved_values(
             .get(*field)
             .cloned()
             .or_else(|| mb.get(*field).filter(|v| !v.is_empty()).cloned())
+            .or_else(|| prematch.get(*field).cloned())
             .or_else(|| tag.get(*field).cloned());
         if let Some(v) = v {
             out.insert(field.to_string(), v);
@@ -428,6 +587,9 @@ pub(crate) async fn rescan_albums(
     pool: &SqlitePool,
     library_id: &str,
     album_ids: &[i64],
+    // Where the run reports: Silent for an edit; the pass's apply stage
+    // hands a callback into the match strip (music_mb::flush_regroup).
+    report: crate::music::RescanReport<'_>,
 ) -> Result<(), String> {
     if album_ids.is_empty() {
         return Ok(());
@@ -440,7 +602,7 @@ pub(crate) async fn rescan_albums(
     let lock = scan_lock(library_id);
     let _guard = lock.lock().await;
     let cancel = AtomicBool::new(false);
-    crate::music::rescan_music_library(None, pool, library_id, &bases, &cache_base, &cancel, Some(&scope))
+    crate::music::rescan_music_library(report, pool, library_id, &bases, &cache_base, &cancel, Some(&scope))
         .await
 }
 
@@ -493,22 +655,38 @@ pub(crate) async fn apply_layer_edits(
     let mut after: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     let mut changed_any = false;
     for (track_id, fields) in &edits {
-        let current = user_overrides(pool, *track_id).await?;
+        let current = person_overrides(pool, *track_id).await?;
+        // The strength this track's edits land at (edit_tier, hoisted: one
+        // matched lookup per track, not per field).
+        let matched = entity_matched(pool, *track_id).await?;
         let mut b = serde_json::Map::new();
         let mut a = serde_json::Map::new();
         for (field, value) in fields {
-            let old = current.get(field).cloned();
-            if old == *value {
-                continue;
+            let target = if matched || tag_fields::field(field).is_some_and(|d| d.app_only) {
+                crate::music_mb::TIER_USER
+            } else {
+                crate::music_mb::TIER_PREMATCH
+            };
+            let old = current.get(field);
+            // Same value at the same strength = nothing to do. The same
+            // value re-entered after a match is a change: it moves from
+            // prematch to user and now outranks MusicBrainz.
+            match (old, value) {
+                (None, None) => continue,
+                (Some((tier, v)), Some(new)) if v == new && tier == target => continue,
+                _ => {}
             }
             changed_any = true;
-            b.insert(field.clone(), old.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null));
+            b.insert(
+                field.clone(),
+                old.map(|(_, v)| serde_json::Value::String(v.clone())).unwrap_or(serde_json::Value::Null),
+            );
             a.insert(
                 field.clone(),
                 value.clone().map(serde_json::Value::String).unwrap_or(serde_json::Value::Null),
             );
             match value {
-                Some(v) => upsert_override(pool, *track_id, field, v).await?,
+                Some(v) => upsert_override_at(pool, *track_id, field, v, target).await?,
                 None => delete_override(pool, *track_id, field).await?,
             }
         }
@@ -540,7 +718,7 @@ pub(crate) async fn apply_layer_edits(
             albums.push(id);
         }
     }
-    rescan_albums(pool, library_id, &albums).await?;
+    rescan_albums(pool, library_id, &albums, crate::music::RescanReport::Silent).await?;
     Ok(())
 }
 
@@ -577,7 +755,7 @@ pub(crate) async fn undo_layer_edit(
             albums.push(id);
         }
     }
-    rescan_albums(pool, library_id, &albums).await
+    rescan_albums(pool, library_id, &albums, crate::music::RescanReport::Silent).await
 }
 
 /// A fresh identity token — what sets an album apart (or binds a combine).
@@ -696,6 +874,27 @@ pub async fn open_release_folder(state: State<'_, AppState>, release_id: i64) ->
         .map_err(|e| e.to_string())
 }
 
+/// Open a library-relative folder in Explorer — the review dialog's folder
+/// lines (an album folder, or the disc subfolder its files sit in).
+/// Resolved under the library's music folders like a track's file; only a
+/// plain relative path inside the library is accepted.
+#[tauri::command]
+pub async fn open_library_folder(state: State<'_, AppState>, library_id: String, rel: String) -> Result<(), String> {
+    let rel_path = Path::new(&rel);
+    let inside = !rel.trim().is_empty()
+        && !rel_path.is_absolute()
+        && rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !inside {
+        return Err("Not a folder inside the library".to_string());
+    }
+    let abs = resolve_abs(&state.app_db, &library_id, &rel).await?;
+    if !abs.is_dir() {
+        return Err("Folder not found under the library's music folders".to_string());
+    }
+    tauri_plugin_opener::open_path(abs.to_string_lossy().to_string(), None::<String>)
+        .map_err(|e| e.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // The registry, for the frontend
 // ---------------------------------------------------------------------------
@@ -721,12 +920,15 @@ pub struct TrackEditView {
     pub file_values: HashMap<String, String>,
     /// field → what MusicBrainz said (absent = nothing).
     pub mb_values: HashMap<String, String>,
-    /// Fields with a user override.
+    /// Fields with a person's override (either strength).
     pub overridden: Vec<String>,
     pub album_id: Option<i64>,
     pub release_id: Option<i64>,
     /// The owning library — what the editor's write is scoped to.
     pub library_id: String,
+    /// An edit here lands at 'prematch': the library matches online and
+    /// this track's release isn't pinned yet — the dialog's warning line.
+    pub prematch: bool,
 }
 
 #[tauri::command]
@@ -747,16 +949,17 @@ pub async fn get_track_edit(
         if !eff.is_empty() {
             values.insert(key.to_string(), eff);
         }
+        if person_value(&t).is_some() {
+            overridden.push(key.to_string());
+        }
         if let Some(v) = t.0.filter(|v| !v.is_empty()) {
             file_values.insert(key.to_string(), v);
         }
         if let Some(v) = t.1.filter(|v| !v.is_empty()) {
             mb_values.insert(key.to_string(), v);
         }
-        if t.2.is_some() {
-            overridden.push(key.to_string());
-        }
     }
+    let prematch = prematch_flag(pool, track_id).await?;
     let parent: Option<(Option<i64>,)> =
         sqlx::query_as("SELECT parent_id FROM media_entry WHERE id = ?")
             .bind(track_id)
@@ -783,6 +986,7 @@ pub async fn get_track_edit(
         album_id,
         release_id: release_id.map(|(r,)| r),
         library_id,
+        prematch,
     })
 }
 
@@ -988,7 +1192,7 @@ pub(crate) async fn split_artist_inner(
         batch,
     )
     .await?;
-    rescan_albums(pool, &library_id, &albums).await?;
+    rescan_albums(pool, &library_id, &albums, crate::music::RescanReport::Silent).await?;
     Ok(library_id)
 }
 
@@ -1056,7 +1260,7 @@ pub(crate) async fn undo_artist_split(
             }
         }
     }
-    rescan_albums(pool, library_id, &albums).await
+    rescan_albums(pool, library_id, &albums, crate::music::RescanReport::Silent).await
 }
 
 /// Existing-artist suggestions scoped by an ARTIST's library (the split
@@ -1777,6 +1981,9 @@ pub struct TierValue {
     pub tag: Option<String>,
     pub mb: Option<String>,
     pub user: Option<String>,
+    /// The person's pre-match edit: shown in the Edits column, outranked
+    /// by a non-empty mb value.
+    pub prematch: Option<String>,
 }
 
 /// One release (version) of an album on the view: its own tag title and
@@ -1913,7 +2120,7 @@ pub async fn get_tier_matrix(
     let rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
         "SELECT f.entity_id, f.field, f.tier, f.value FROM field_override f
          JOIN media_entry me ON me.id = f.entity_id
-         WHERE me.library_id = ? AND f.tier IN ('tag', 'mb', 'user')",
+         WHERE me.library_id = ? AND f.tier IN ('tag', 'mb', 'user', 'prematch')",
     )
     .bind(&library_id)
     .fetch_all(pool)
@@ -1945,6 +2152,7 @@ pub async fn get_tier_matrix(
             "tag" => slot.tag = Some(v),
             "mb" => slot.mb = Some(v),
             "user" => slot.user = Some(v),
+            "prematch" => slot.prematch = Some(v),
             _ => {}
         }
     }
@@ -2043,23 +2251,23 @@ pub async fn get_tier_matrix(
         let declared_none = pin_tier.as_deref() == Some(crate::music_mb::TIER_NONE);
         fields.insert(
             "title".into(),
-            TierValue { tag: non_empty(tag_title), mb: non_empty(pin_title), user: None },
+            TierValue { tag: non_empty(tag_title), mb: non_empty(pin_title), ..Default::default() },
         );
         fields.insert(
             "release_date".into(),
-            TierValue { tag: non_empty(date), mb: None, user: None },
+            TierValue { tag: non_empty(date), ..Default::default() },
         );
         fields.insert(
             "mb_release_id".into(),
             TierValue {
                 tag: non_empty(tag_mbid),
                 mb: if declared_none { None } else { non_empty(pin_mbid) },
-                user: None,
+                ..Default::default()
             },
         );
         fields.insert(
             "label".into(),
-            TierValue { tag: None, mb: None, user: non_empty(pref_label) },
+            TierValue { user: non_empty(pref_label), ..Default::default() },
         );
         fields.retain(|_, v| v.tag.is_some() || v.mb.is_some() || v.user.is_some());
         let leaf = folder.rsplit(['\\', '/']).next().unwrap_or(&folder).to_string();
@@ -2289,7 +2497,9 @@ pub async fn get_tier_matrix(
             || !g.identity.is_empty()
             || g.artist_fields
                 .get("title")
-                .is_some_and(|t| t.mb.as_deref().is_some_and(|v| !v.is_empty()) || t.user.is_some())
+                .is_some_and(|t| {
+                    t.mb.as_deref().is_some_and(|v| !v.is_empty()) || t.user.is_some() || t.prematch.is_some()
+                })
     });
     // The artist-less group leads the page: loose tracks sit at the top,
     // above the artists (his call), not trailing after them.
@@ -2312,11 +2522,14 @@ pub struct AlbumEditView {
     pub genres: Vec<String>,
     /// Current artist credit: the album_artist_credit rows.
     pub artist_credits: Vec<String>,
-    /// Fields with a user override: the album-level ones, plus "genres" and
-    /// "artist_credits" when any track carries the corresponding edit.
+    /// Fields with a person's override: the album-level ones, plus "genres"
+    /// and "artist_credits" when any track carries the corresponding edit.
     pub overridden: Vec<String>,
     /// Every release, for the per-release pre-emphasis switch.
     pub releases: Vec<ReleaseEditRow>,
+    /// An edit here lands at 'prematch': the library matches online and the
+    /// album has no release group yet — the dialog's warning line.
+    pub prematch: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -2368,7 +2581,7 @@ pub async fn get_album_edit(
     let track_edited: Vec<(String,)> = sqlx::query_as(
         "SELECT DISTINCT f.field FROM field_override f
          JOIN media_entry me ON me.id = f.entity_id
-         WHERE me.parent_id = ? AND f.tier = 'user' AND f.field IN ('genres', 'album_artists')",
+         WHERE me.parent_id = ? AND f.tier IN ('user', 'prematch') AND f.field IN ('genres', 'album_artists')",
     )
     .bind(album_id)
     .fetch_all(pool)
@@ -2397,6 +2610,7 @@ pub async fn get_album_edit(
             pre_emphasis_pref,
         });
     }
+    let prematch = prematch_flag(pool, album_id).await?;
     Ok(AlbumEditView {
         id: album_id,
         title,
@@ -2406,6 +2620,7 @@ pub async fn get_album_edit(
         artist_credits,
         overridden,
         releases,
+        prematch,
     })
 }
 
@@ -2421,7 +2636,16 @@ pub async fn set_album_fields(
     fields: HashMap<String, serde_json::Value>,
 ) -> Result<(), String> {
     crate::music_mb::ensure_entity_not_matching(&state.app_db, album_id).await?;
-    let pool = &state.app_db;
+    set_album_fields_inner(&state.app_db, album_id, fields).await
+}
+
+/// The write behind set_album_fields — for the command and for a combine
+/// job (the combined album's title) alike.
+pub(crate) async fn set_album_fields_inner(
+    pool: &SqlitePool,
+    album_id: i64,
+    fields: HashMap<String, serde_json::Value>,
+) -> Result<(), String> {
     let library_id = library_of(pool, album_id).await?;
     let (title_before,): (String,) = sqlx::query_as("SELECT title FROM album WHERE id = ?")
         .bind(album_id)
@@ -2432,7 +2656,9 @@ pub async fn set_album_fields(
 
     let mut album_before = serde_json::Map::new();
     let mut album_after = serde_json::Map::new();
-    let current = user_overrides(pool, album_id).await?;
+    let current = person_overrides(pool, album_id).await?;
+    let matched = entity_matched(pool, album_id).await?;
+    let target = if matched { crate::music_mb::TIER_USER } else { crate::music_mb::TIER_PREMATCH };
     let mut track_fields: Vec<(String, Option<String>)> = Vec::new();
     for (field, value) in &fields {
         match field.as_str() {
@@ -2452,18 +2678,25 @@ pub async fn set_album_fields(
                 if f == "title" && s.is_empty() {
                     return Err("Title cannot be empty".to_string());
                 }
-                let old = current.get(f).cloned();
-                if old.as_deref() == Some(s.as_str()) {
+                // Same value at the same strength = nothing to do; the same
+                // value re-entered after a match moves it from prematch to
+                // user (now outranking MusicBrainz).
+                let old = current.get(f);
+                if old.is_some_and(|(tier, v)| v == &s && tier == target) {
                     continue;
                 }
-                album_before.insert(f.to_string(), old.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null));
+                album_before.insert(
+                    f.to_string(),
+                    old.map(|(_, v)| serde_json::Value::String(v.clone())).unwrap_or(serde_json::Value::Null),
+                );
                 album_after.insert(f.to_string(), serde_json::Value::String(s.clone()));
-                upsert_override(pool, album_id, f, &s).await?;
+                upsert_override_at(pool, album_id, f, &s, target).await?;
             }
             other => return Err(format!("Unknown album field: {other}")),
         }
     }
-    if !album_before.is_empty() {
+    let album_changed = !album_before.is_empty();
+    if album_changed {
         resolve_album_fields(pool, album_id, true).await?;
         let batch = crate::music_mb::next_batch(pool).await?;
         crate::music_mb::log_change(
@@ -2498,6 +2731,13 @@ pub async fn set_album_fields(
         if title_after != title_before {
             crate::music_mb::forget_album_notfound(pool, album_id).await?;
         }
+    }
+    // The shape detector reads titles and dates: an album-level edit
+    // changes what it would pair, and no rescan runs for one (a renamed
+    // box kept its editions card until Recompute, 2026-10-20). The
+    // track-field edits above rescan, which recomputes on its own.
+    if album_changed {
+        crate::music_shape::refresh_hints(pool, &library_id).await?;
     }
     Ok(())
 }
@@ -2593,6 +2833,9 @@ pub struct ArtistEditView {
     pub title: String,
     pub biography: Option<String>,
     pub overridden: Vec<String>,
+    /// A rename here lands at 'prematch': the library matches online and
+    /// the artist has no MusicBrainz id yet — the dialog's warning line.
+    pub prematch: bool,
 }
 
 #[tauri::command]
@@ -2608,11 +2851,13 @@ pub async fn get_artist_edit(
             .await
             .map_err(|e| e.to_string())?;
     let overrides = user_overrides(pool, artist_id).await?;
+    let prematch = prematch_flag(pool, artist_id).await?;
     Ok(ArtistEditView {
         id: artist_id,
         title,
         biography,
         overridden: overrides.keys().filter(|f| ARTIST_FIELDS.contains(&f.as_str())).cloned().collect(),
+        prematch,
     })
 }
 
@@ -2816,7 +3061,8 @@ pub async fn get_combine_info(
                                 WHERE f.album_id = al.id AND f.status = 'matched'),
                         EXISTS (SELECT 1 FROM field_override fo
                                 JOIN media_entry tme ON tme.id = fo.entity_id
-                                WHERE tme.parent_id = al.id AND fo.field = 'album_artists' AND fo.tier = 'user')
+                                WHERE tme.parent_id = al.id AND fo.field = 'album_artists'
+                                  AND fo.tier IN ('user', 'prematch'))
                  FROM album al
                  JOIN media_entry me ON me.id = al.id
                  WHERE al.id = ?",
@@ -2988,7 +3234,7 @@ pub async fn get_combine_info(
         .map_err(|e| e.to_string())?;
         let edited_fields: Vec<String> = sqlx::query_scalar(
             "SELECT field FROM field_override
-             WHERE entity_id = ? AND tier = 'user' AND field IN ('title', 'release_date', 'album_type')
+             WHERE entity_id = ? AND tier IN ('user', 'prematch') AND field IN ('title', 'release_date', 'album_type')
              ORDER BY field",
         )
         .bind(id)
@@ -3045,20 +3291,16 @@ pub async fn get_combine_info(
 }
 
 /// The (disc, track) slots one release occupies — the merge gate's input.
-async fn slots_of_release(pool: &SqlitePool, release_id: i64) -> Result<HashSet<(i64, i64)>, String> {
-    let rows: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT t.disc_number, t.track_number FROM track t
+async fn slots_of_release(pool: &SqlitePool, release_id: i64) -> Result<Vec<(i64, Option<i64>, Option<i64>)>, String> {
+    sqlx::query_as(
+        "SELECT t.id, t.disc_number, t.track_number FROM track t
          JOIN track_release tr ON tr.track_id = t.id
          WHERE tr.release_id = ?",
     )
     .bind(release_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(d, n)| n.map(|n| (d.unwrap_or(1), n)))
-        .collect())
+    .map_err(|e| e.to_string())
 }
 
 /// One disc name the combine dialog asks for (mode 'merge').
@@ -3177,6 +3419,39 @@ pub async fn combine_albums_multi(
     source_ids: Vec<i64>,
     target_id: i64,
     mode: String,
+    target_release_folder: Option<String>,
+    album_artist: Option<String>,
+    disc_names: Option<Vec<DiscNameArg>>,
+    disc_by_source: Option<Vec<DiscAssignArg>>,
+    track_slots: Option<Vec<crate::music_mb::TrackSlotArg>>,
+) -> Result<(), String> {
+    crate::music_mb::ensure_not_matching(&state.app_db, &library_id).await?;
+    let mut all = source_ids.clone();
+    all.push(target_id);
+    crate::music_mb::ensure_albums_not_held(&state.app_db, &all).await?;
+    combine_albums_multi_inner(
+        &state.app_db,
+        library_id,
+        source_ids,
+        target_id,
+        mode,
+        target_release_folder,
+        album_artist,
+        disc_names,
+        disc_by_source,
+        track_slots,
+    )
+    .await
+}
+
+/// The combine behind the command — also what a queued combine job runs
+/// (enqueue_combine_job). Parameters as the command's.
+pub(crate) async fn combine_albums_multi_inner(
+    pool: &SqlitePool,
+    library_id: String,
+    source_ids: Vec<i64>,
+    target_id: i64,
+    mode: String,
     // Which keeper edition a merge lands in (its folder). None = default.
     target_release_folder: Option<String>,
     // The combined album's artist credit, when the dialog's Album-artist
@@ -3193,9 +3468,12 @@ pub async fn combine_albums_multi(
     // list (see DiscAssignArg) — the keeper's target edition or a source.
     // The collision gate judges the list as it will be after these.
     disc_by_source: Option<Vec<DiscAssignArg>>,
+    // mode 'merge': a disc AND track number per track, from a release plan
+    // (music_boxmatch) — the release is the template, so the pin that
+    // follows pairs every track by construction. Outranks disc_by_source
+    // for the tracks it names; the gate judges the list as it will be.
+    track_slots: Option<Vec<crate::music_mb::TrackSlotArg>>,
 ) -> Result<(), String> {
-    crate::music_mb::ensure_not_matching(&state.app_db, &library_id).await?;
-    let pool = &state.app_db;
     if !matches!(mode.as_str(), "merge" | "versions") {
         return Err(format!("Invalid combine mode: {mode}"));
     }
@@ -3221,6 +3499,17 @@ pub async fn combine_albums_multi(
     // first disc it has). Filled in the merge gate below, where each
     // album's edition is in hand.
     let mut shifts: HashMap<i64, i64> = HashMap::new();
+    // Per track: the (disc, number) a release plan gave it.
+    let overrides: HashMap<i64, (i64, i64)> = if mode == "merge" {
+        track_slots
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.disc_no > 0 && s.track_no > 0)
+            .map(|s| (s.track_id, (s.disc_no, s.track_no)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
     let title_of = |id: i64| async move {
         sqlx::query_as::<_, (String,)>("SELECT title FROM album WHERE id = ?")
@@ -3283,14 +3572,21 @@ pub async fn combine_albums_multi(
         if let Some(first) = assign.get(&target_id) {
             shifts.insert(target_id, first - first_disc_of_release(pool, keeper_release.0).await?);
         }
-        let shifted = |shifts: &HashMap<i64, i64>, album_id: i64, (d, n): (i64, i64)| -> (i64, i64) {
-            (d + shifts.get(&album_id).copied().unwrap_or(0), n)
+        // A track's slot as the merged list will have it: the plan's, else
+        // its own numbers moved by its album's shift. Untagged numbers
+        // take no slot (nothing to collide on) unless the plan names one.
+        let slot_of = |shifts: &HashMap<i64, i64>, album_id: i64, (id, d, n): (i64, Option<i64>, Option<i64>)| {
+            overrides
+                .get(&id)
+                .copied()
+                .or_else(|| n.map(|n| (d.unwrap_or(1) + shifts.get(&album_id).copied().unwrap_or(0), n)))
         };
-        let mut claimed: HashMap<(i64, i64), i64> = slots_of_release(pool, keeper_release.0)
-            .await?
-            .into_iter()
-            .map(|slot| (shifted(&shifts, target_id, slot), target_id))
-            .collect();
+        let mut claimed: HashMap<(i64, i64), i64> = HashMap::new();
+        for row in slots_of_release(pool, keeper_release.0).await? {
+            if let Some(slot) = slot_of(&shifts, target_id, row) {
+                claimed.insert(slot, target_id);
+            }
+        }
         for src in &sources {
             let src_editions = editions_of(*src).await?;
             if src_editions.len() > 1 {
@@ -3304,8 +3600,8 @@ pub async fn combine_albums_multi(
                 if let Some(first) = assign.get(src) {
                     shifts.insert(*src, first - first_disc_of_release(pool, *release_id).await?);
                 }
-                for slot in slots_of_release(pool, *release_id).await? {
-                    let slot = shifted(&shifts, *src, slot);
+                for row in slots_of_release(pool, *release_id).await? {
+                    let Some(slot) = slot_of(&shifts, *src, row) else { continue };
                     if let Some(other) = claimed.insert(slot, *src) {
                         let (d, n) = slot;
                         return Err(format!(
@@ -3397,7 +3693,7 @@ pub async fn combine_albums_multi(
     // Where each track's disc lands: its own number, moved by its album's
     // shift (a box ripped with every disc tagged 1, numbered by the folder
     // order or by hand). The names below are keyed on the landing number.
-    let renumbered = shifts.values().any(|s| *s != 0);
+    let renumbered = shifts.values().any(|s| *s != 0) || !overrides.is_empty();
     let names: HashMap<i64, String> = if mode == "merge" {
         disc_names
             .unwrap_or_default()
@@ -3413,9 +3709,16 @@ pub async fn combine_albums_multi(
         for e in edits.iter_mut() {
             let Some(album) = album_of.get(&e.0) else { continue };
             let shift = shifts.get(album).copied().unwrap_or(0);
-            let disc = discs.get(&e.0).copied().unwrap_or(1) + shift;
-            if shift != 0 {
+            // The plan's slot outranks the shift: both numbers written.
+            let (disc, number) = match overrides.get(&e.0) {
+                Some((d, n)) => (*d, Some(*n)),
+                None => (discs.get(&e.0).copied().unwrap_or(1) + shift, None),
+            };
+            if shift != 0 || number.is_some() {
                 e.1.push(("disc_number".to_string(), Some(disc.to_string())));
+            }
+            if let Some(n) = number {
+                e.1.push(("track_number".to_string(), Some(n.to_string())));
             }
             if let Some(title) = names.get(&disc) {
                 e.1.push(("disc_subtitle".to_string(), Some(title.clone())));
@@ -3439,6 +3742,188 @@ pub async fn combine_albums_multi(
         // renames (user's call, 2026-10-18: the "Match X · Unmatch" line
         // for an unmatched album made no sense).
         crate::music_mb::forget_album_notfound(pool, target_id).await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Queued combines — the dialog closes on the click, the work runs behind a
+// sidebar line (user's call, 2026-10-19: "put it in a queue so the user can
+// continue in the app"). One job at a time per library; a job holds its
+// albums (the grid dims them) until it lands or fails.
+// ---------------------------------------------------------------------------
+
+/// The matching half of a "Match as one release" job: pin this release on
+/// the combined album, declare it partial (a medium nothing of ours fills),
+/// and confirm the slots the pin's witnesses won't pair (likely and
+/// hand-placed tracks) — as the dialog did step by step before.
+#[derive(Deserialize)]
+pub struct CombineMatchArg {
+    pub mb_release_id: String,
+    pub partial: bool,
+    pub forced: Vec<(i64, i64)>,
+}
+
+static JOB_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn job_lock(library_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = JOB_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(library_id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+}
+
+/// Queue a combine (and, with `matching`, the release match that follows
+/// it). Returns at once with the job's id; the sidebar shows the job, the
+/// grid dims the albums it holds, and `music-job-done` / `music-job-failed`
+/// (library_id, label, error) say how it ended.
+#[tauri::command]
+pub async fn enqueue_combine_job(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    library_id: String,
+    source_ids: Vec<i64>,
+    target_id: i64,
+    mode: String,
+    target_release_folder: Option<String>,
+    album_artist: Option<String>,
+    disc_names: Option<Vec<DiscNameArg>>,
+    disc_by_source: Option<Vec<DiscAssignArg>>,
+    track_slots: Option<Vec<crate::music_mb::TrackSlotArg>>,
+    // A user-tier title for the keeper's row, written before the combine
+    // (the dialog's title field).
+    title: Option<String>,
+    // The sidebar line: "Combining 2 albums into one track list".
+    label: String,
+    matching: Option<CombineMatchArg>,
+) -> Result<String, String> {
+    crate::music_mb::ensure_not_matching(&state.app_db, &library_id).await?;
+    if source_ids.iter().all(|s| *s == target_id) {
+        return Err("Pick at least two albums to combine".to_string());
+    }
+    // An album another job already holds can't be queued twice.
+    let mut all = source_ids.clone();
+    all.push(target_id);
+    crate::music_mb::ensure_albums_not_held(&state.app_db, &all).await?;
+    let pool = state.app_db.clone();
+    let id = format!("combine:{library_id}:{}", JOB_SEQ.fetch_add(1, Ordering::SeqCst));
+    let kind = if matching.is_some() { "release-match" } else { "combine" };
+    let Some(job) = crate::jobs::start(&app, &id, kind, &label, Some(library_id.clone()), 0) else {
+        return Err("That job is already running".to_string());
+    };
+    let mut held = source_ids.clone();
+    held.push(target_id);
+    job.hold(held);
+    job.progress(0, 0, Some("waiting".to_string()));
+    let job_id = id.clone();
+    tauri::async_runtime::spawn(async move {
+        let lock = job_lock(&library_id);
+        let _guard = lock.lock().await;
+        let outcome = run_combine_job(
+            &app,
+            &pool,
+            &library_id,
+            source_ids,
+            target_id,
+            mode,
+            target_release_folder,
+            album_artist,
+            disc_names,
+            disc_by_source,
+            track_slots,
+            title,
+            matching,
+            &job,
+        )
+        .await;
+        match outcome {
+            Ok(()) => {
+                let _ = app.emit(
+                    "music-job-done",
+                    serde_json::json!({ "libraryId": library_id, "jobId": job_id, "label": label }),
+                );
+            }
+            Err(error) => {
+                let _ = app.emit(
+                    "music-job-failed",
+                    serde_json::json!({ "libraryId": library_id, "jobId": job_id, "label": label, "error": error }),
+                );
+            }
+        }
+        job.finish();
+    });
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_combine_job(
+    app: &AppHandle,
+    pool: &SqlitePool,
+    library_id: &str,
+    source_ids: Vec<i64>,
+    target_id: i64,
+    mode: String,
+    target_release_folder: Option<String>,
+    album_artist: Option<String>,
+    disc_names: Option<Vec<DiscNameArg>>,
+    disc_by_source: Option<Vec<DiscAssignArg>>,
+    track_slots: Option<Vec<crate::music_mb::TrackSlotArg>>,
+    title: Option<String>,
+    matching: Option<CombineMatchArg>,
+    job: &crate::jobs::JobHandle,
+) -> Result<(), String> {
+    // A pass may have started while this waited its turn.
+    crate::music_mb::ensure_not_matching(pool, library_id).await?;
+    job.progress(0, 0, Some("combining".to_string()));
+    if let Some(t) = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+        let mut fields = HashMap::new();
+        fields.insert("title".to_string(), serde_json::Value::String(t));
+        set_album_fields_inner(pool, target_id, fields).await?;
+    }
+    combine_albums_multi_inner(
+        pool,
+        library_id.to_string(),
+        source_ids,
+        target_id,
+        mode,
+        target_release_folder,
+        album_artist,
+        disc_names,
+        disc_by_source,
+        track_slots,
+    )
+    .await?;
+    if let Some(m) = matching {
+        job.progress(0, 0, Some("matching".to_string()));
+        // No regroup flush here: the combine's own scoped rescan just ran,
+        // and the pin writes its facts onto the tracks directly.
+        crate::music_mb::apply_album_match_inner(
+            app,
+            pool,
+            library_id.to_string(),
+            target_id,
+            m.mb_release_id,
+            None,
+            false,
+        )
+        .await?;
+        if m.partial {
+            crate::music_mb::set_partial_inner(pool, target_id, true).await?;
+        }
+        if !m.forced.is_empty() {
+            job.progress(0, 0, Some("confirming tracks".to_string()));
+            let folder = crate::music_mb::default_release_folder(pool, target_id)
+                .await?
+                .ok_or_else(|| "the combined album has no release".to_string())?;
+            crate::music_mb::accept_slots(pool, target_id, &folder, &m.forced).await?;
+        }
+        // The pin's facts (medium titles → disc names, numbers, label) are
+        // tiers the SCANNER turns into columns and the per-release disc
+        // table; the combine's rescan ran before the pin existed. One more
+        // scoped pass over the combined album brings them through (the
+        // Star Wars box came out with bare "Disc N" headings, 2026-10-24).
+        job.progress(0, 0, Some("applying the release".to_string()));
+        rescan_albums(pool, library_id, &[target_id], crate::music::RescanReport::Silent).await?;
     }
     Ok(())
 }
@@ -3517,8 +4002,11 @@ pub async fn merge_album_release(
 
     // Same gate as the combine dialog's merge: one track list can't hold two
     // tracks at the same disc & track number.
-    let keeper_slots = slots_of_release(pool, into_release_id).await?;
-    if let Some((d, n)) = slots_of_release(pool, release_id).await?.into_iter().find(|s| keeper_slots.contains(s)) {
+    let numbered = |rows: Vec<(i64, Option<i64>, Option<i64>)>| -> HashSet<(i64, i64)> {
+        rows.into_iter().filter_map(|(_, d, n)| n.map(|n| (d.unwrap_or(1), n))).collect()
+    };
+    let keeper_slots = numbered(slots_of_release(pool, into_release_id).await?);
+    if let Some((d, n)) = numbered(slots_of_release(pool, release_id).await?).into_iter().find(|s| keeper_slots.contains(s)) {
         return Err(format!(
             "Both releases have a Disc {d}, Track {n} — renumber one of them first"
         ));

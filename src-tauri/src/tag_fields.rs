@@ -477,6 +477,8 @@ pub struct PathLayer {
     pub tag: HashMap<String, String>,
     pub mb: HashMap<String, String>,
     pub user: HashMap<String, String>,
+    /// The person's pre-match edits — under mb, above tag.
+    pub prematch: HashMap<String, String>,
 }
 
 impl PathLayer {
@@ -491,10 +493,11 @@ pub struct ScanLayer {
 }
 
 /// Put the track's upper tiers onto its freshly read values: user, else a
-/// non-empty MusicBrainz value. A field whose FILE tag changed since the
-/// last scan keeps the file's value — the store drops that field's upper
-/// tiers when the track is written (store_tag_tier), and this keeps the
-/// grouping that runs in between consistent with that outcome.
+/// non-empty MusicBrainz value, else a pre-match edit. A field whose FILE
+/// tag changed since the last scan keeps the file's value — the store drops
+/// that field's upper tiers when the track is written (store_tag_tier), and
+/// this keeps the grouping that runs in between consistent with that
+/// outcome.
 pub fn overlay(t: &mut ScannedTrack, layer: &PathLayer) {
     let stamped = layer.stamped();
     for def in FIELDS {
@@ -503,7 +506,8 @@ pub fn overlay(t: &mut ScannedTrack, layer: &PathLayer) {
             .user
             .get(key)
             .cloned()
-            .or_else(|| layer.mb.get(key).filter(|v| !v.is_empty()).cloned());
+            .or_else(|| layer.mb.get(key).filter(|v| !v.is_empty()).cloned())
+            .or_else(|| layer.prematch.get(key).cloned());
         let Some(value) = upper else { continue };
         if !def.app_only && stamped {
             let raw = get(t, key);

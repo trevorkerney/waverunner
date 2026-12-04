@@ -23,6 +23,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { Switch } from "@/components/ui/switch";
+import { MatchModeCards, type MatchMode } from "@/components/MatchModeCards";
 import { useLibraryRuns } from "@/hooks/libraryRuns";
 import { BookOpen, FolderOpen, Film, Music, Server, HardDrive, Plus, Tv, X } from "lucide-react";
 
@@ -55,6 +56,10 @@ export function CreateLibraryDialog({ open: isOpen, onOpenChange }: CreateLibrar
   // Per-library opt-out of online metadata (MusicBrainz / TMDB+OMDB),
   // recorded at creation. Default ON; "off" is the stored choice.
   const [onlineMetadata, setOnlineMetadata] = useState(true);
+  // Music + online metadata: how far the matching pass decides on its own.
+  // Careful by default — their stance: slow and correct for themselves,
+  // quick for people who'd rather not be asked.
+  const [matchMode, setMatchMode] = useState<MatchMode>("careful");
   // Create stays locked until the user has seen the whole form: it unlocks
   // once the body is scrolled to the bottom (or doesn't overflow at all),
   // and locks again on a format change, since the fields below it change.
@@ -71,6 +76,7 @@ export function CreateLibraryDialog({ open: isOpen, onOpenChange }: CreateLibrar
     setFormat("video");
     setSource("local");
     setOnlineMetadata(true);
+    setMatchMode("careful");
     setSeenAll(false);
   }, [isOpen]);
 
@@ -139,7 +145,7 @@ export function CreateLibraryDialog({ open: isOpen, onOpenChange }: CreateLibrar
             ...validShowPaths.map((path) => ({ path, kind: "show" })),
           ];
     // The controller owns the scan from here (it reports failures itself).
-    void createLibrary({ name, paths, format, source, onlineMetadata });
+    void createLibrary({ name, paths, format, source, onlineMetadata, matchMode });
     onOpenChange(false);
   }
 
@@ -316,6 +322,14 @@ export function CreateLibraryDialog({ open: isOpen, onOpenChange }: CreateLibrar
               </div>
               <Switch checked={onlineMetadata} onCheckedChange={setOnlineMetadata} />
             </div>
+            {/* Music with online metadata on: the pass's bar for deciding
+                alone. Video has no release question, so no choice there. */}
+            {format === "music" && onlineMetadata && (
+              <div className="grid gap-3">
+                <Label>Matching</Label>
+                <MatchModeCards value={matchMode} onChange={setMatchMode} />
+              </div>
+            )}
             </div>
             </DialogTransition>
           </div>

@@ -46,9 +46,6 @@ export interface ShapeHintLite {
   /** The album artist the evidence names (a shared main artist, Various
    *  Artists), or null for the keeper's own. */
   album_artist: string | null;
-  /** A title for the combined album (a box folder's name) when the
-   *  members' titles can't supply one; null = the dialog's own vote. */
-  title: string | null;
   /** Mode merge: the disc number each member's tracks take with the
    *  combine (a box tagged all disc 1, numbered by folder order); null =
    *  the discs as tagged. */

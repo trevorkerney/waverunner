@@ -30,6 +30,27 @@ export interface GroupRelease {
   disambiguation: string | null;
 }
 
+/** One release against the files, as the pass judged it (music_mb's
+ *  release resolution): how many tracks the prints place on it, out of how
+ *  many have prints, and whether its layout equals the files'. */
+export interface ReleaseFitInfo {
+  release_id: string;
+  hits: number;
+  identified: number;
+  tracks: number;
+  exact: boolean;
+  unpaired: number;
+}
+
+/** The pass's verdict for one album version: 'equivalent' (several
+ *  releases fit with identical track lists — one click), 'narrowed'
+ *  (several fit, ranked), 'none', or 'declined' (unmatched by hand). */
+export interface ReleaseResolveInfo {
+  kind: string;
+  candidates: ReleaseFitInfo[];
+  preselect: string | null;
+}
+
 /** Title, the date · flags · format line, and the id line. */
 const ROW_ESTIMATE = 68;
 
@@ -82,8 +103,11 @@ const ReleaseRow = memo(function ReleaseRow({
   expanded,
   held,
   applying,
+  applyLabel,
+  viewLabel,
   onApply,
   onToggleCountries,
+  fit = null,
 }: {
   r: GroupRelease;
   /** This is the matched release. */
@@ -95,8 +119,16 @@ const ReleaseRow = memo(function ReleaseRow({
   expanded: boolean;
   held: boolean;
   applying: boolean;
+  /** The button's word — "Apply" (a match) or what the host's flow does
+   *  with the pick ("Use", for the match-as-one-release plan). */
+  applyLabel: string;
+  /** The MusicBrainz link's word ("view" here; "view on MB" in that plan). */
+  viewLabel: string;
   onApply: (releaseId: string) => void;
   onToggleCountries: (releaseId: string) => void;
+  /** The pass's verdict on this release against the files, if it judged
+   *  the version (mb_release_resolve). */
+  fit?: ReleaseFitInfo | null;
 }) {
   const tail = [
     r.format ? compactFormat(r.format) : null,
@@ -136,6 +168,15 @@ const ReleaseRow = memo(function ReleaseRow({
             </>
           )}
           {tail.map((p, j) => (hasHead || j > 0 ? ` · ${p}` : `${p}`)).join("")}
+          {/* The pass's count for this release: how many of the files'
+              tracks the prints place on it. In the accent when it fits. */}
+          {fit && (
+            <span className={fit.hits > 0 ? " text-primary" : ""}>
+              {hasHead || tail.length > 0 ? " · " : ""}
+              {fit.hits} of {fit.tracks} tracks by fingerprint
+              {!fit.exact ? " · more tracks than your files" : ""}
+            </span>
+          )}
         </span>
         <span className="block break-all font-mono text-[10px] text-muted-foreground/70">
           {r.release_id}
@@ -147,7 +188,7 @@ const ReleaseRow = memo(function ReleaseRow({
           onClick={() => void openUrl(`https://musicbrainz.org/release/${r.release_id}`)}
           className="text-[11px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
         >
-          view
+          {viewLabel}
         </button>
         <Button
           size="sm"
@@ -157,7 +198,7 @@ const ReleaseRow = memo(function ReleaseRow({
           onClick={() => onApply(r.release_id)}
         >
           {applying && <Spinner className="size-3" />}
-          Apply
+          {applyLabel}
         </Button>
       </span>
     </div>
@@ -172,6 +213,9 @@ export const GroupReleaseBrowser = memo(function GroupReleaseBrowser({
   held,
   applyingId,
   onApply,
+  applyLabel = "Apply",
+  viewLabel = "view",
+  fit,
 }: {
   /** The group's releases, current one first; null until a list lands. */
   releases: GroupRelease[] | null;
@@ -182,6 +226,13 @@ export const GroupReleaseBrowser = memo(function GroupReleaseBrowser({
   held: boolean;
   applyingId: string | null;
   onApply: (releaseId: string) => void;
+  /** The row button's word; "Apply" unless the host says otherwise. */
+  applyLabel?: string;
+  /** The row's MusicBrainz link word; "view" unless the host says otherwise. */
+  viewLabel?: string;
+  /** Per release id, the pass's verdict against the files (see
+   *  ReleaseFitInfo) — rows carry their count; absent = not judged. */
+  fit?: Record<string, ReleaseFitInfo>;
 }) {
   // Free text plus country/format/track-count/year dropdowns built from the
   // fetched list — a 77-release group (Brothers in Arms) is unfindable
@@ -266,11 +317,14 @@ export const GroupReleaseBrowser = memo(function GroupReleaseBrowser({
         expanded={expanded.has(r.release_id)}
         held={held}
         applying={applyingId === r.release_id}
+        applyLabel={applyLabel}
+        viewLabel={viewLabel}
         onApply={applyStable}
         onToggleCountries={toggleCountries}
+        fit={fit?.[r.release_id] ?? null}
       />
     ),
-    [currentId, hasCurrent, expanded, held, applyingId, applyStable, toggleCountries],
+    [currentId, hasCurrent, expanded, held, applyingId, applyLabel, viewLabel, applyStable, toggleCountries, fit],
   );
 
   const showSkeleton = useSkeletonDelay(loading);

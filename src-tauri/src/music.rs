@@ -694,6 +694,25 @@ fn assemble_albums(
     preferred_defaults: &HashSet<String>,
 ) -> ScanOutput {
     let mut loose = Vec::new();
+    // A poured track (release_key = another folder's release) joins the
+    // release of THAT folder that shares its identity token — the keeper's
+    // own tracks — under the keeper's tag key, not a release of its own
+    // under its own tag key. Keyed by (folder, token) and, as a fallback,
+    // by folder alone. Found 2026-10-19: a nine-album box merge came out as
+    // one album with nine "versions" (nine tag keys on one folder); the
+    // pin then landed on an arbitrary default and the regroup dropped it.
+    let mut native_key: HashMap<(String, Option<String>), String> = HashMap::new();
+    let mut native_any: HashMap<String, String> = HashMap::new();
+    for (t, folder_rel, _) in &tracks {
+        if t.album.is_empty() || t.release_key.as_deref().is_some_and(|k| !k.is_empty()) {
+            continue;
+        }
+        let key = album_key(&t.album_artist, &t.album);
+        native_key
+            .entry((folder_rel.clone(), t.identity_key.clone()))
+            .or_insert_with(|| key.clone());
+        native_any.entry(folder_rel.clone()).or_insert(key);
+    }
     // (release folder, album key) → release
     let mut releases: HashMap<(String, String), ScannedRelease> = HashMap::new();
     for (t, folder_rel, folder_abs) in tracks {
@@ -701,11 +720,19 @@ fn assemble_albums(
             loose.push(t);
             continue;
         }
-        let (rel_folder, rel_abs) = match t.release_key.as_deref().filter(|k| !k.is_empty()) {
-            Some(k) => (k.to_string(), if k.is_empty() { base.to_path_buf() } else { base.join(k) }),
-            None => (folder_rel, folder_abs),
+        let own_key = album_key(&t.album_artist, &t.album);
+        let (rel_folder, rel_abs, akey) = match t.release_key.as_deref().filter(|k| !k.is_empty()) {
+            Some(k) => {
+                let akey = native_key
+                    .get(&(k.to_string(), t.identity_key.clone()))
+                    .or_else(|| native_any.get(k))
+                    .cloned()
+                    .unwrap_or(own_key);
+                (k.to_string(), base.join(k), akey)
+            }
+            None => (folder_rel, folder_abs, own_key),
         };
-        let key = (rel_folder.clone(), album_key(&t.album_artist, &t.album));
+        let key = (rel_folder.clone(), akey);
         releases
             .entry(key)
             .or_insert_with(|| ScannedRelease {
@@ -725,9 +752,6 @@ fn assemble_albums(
 
     let mut albums: Vec<ScannedAlbum> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
-    // (tag key → album index) for every release filed under a group key —
-    // the join target for a tag-keyed sibling.
-    let mut tag_keys_of_grouped: HashMap<String, usize> = HashMap::new();
     let mut tag_keyed: Vec<(String, ScannedRelease)> = Vec::new();
     for ((_, album_key), release) in rels {
         match release_group_key(&release) {
@@ -740,29 +764,30 @@ fn assemble_albums(
                         albums.len() - 1
                     }
                 };
-                // Only a release-group album absorbs same-tag siblings; an
-                // identity token sets its album apart on purpose.
-                if albums[idx].key.starts_with("rg:") {
-                    tag_keys_of_grouped.entry(album_key).or_insert(idx);
-                }
                 albums[idx].releases.push(release);
             }
             None => tag_keyed.push((album_key, release)),
         }
     }
+    // Tag-keyed releases: ONE ALBUM PER FOLDER (user's call, 2026-10-19:
+    // "stop auto combining entirely and just suggest everything"). Two
+    // folders tagged alike used to fuse into one album with two editions,
+    // and a matched album absorbed an unmatched folder with its tags — both
+    // guesses, and wrong for So Far Gone, whose EP and mixtape share a
+    // title. They're shape hints now (music_shape: "same title in separate
+    // folders"), accepted with a click and undone from History. What still
+    // groups on its own is evidence: a combine's identity token, or a
+    // MusicBrainz group the tracks carry. The folder rides in the key so
+    // the next rescan files old fusions apart by the same rule (no
+    // migration): claim_album then matches them to their rows by folder.
     for (album_key, release) in tag_keyed {
-        let idx = match tag_keys_of_grouped.get(&album_key) {
+        let group_key = format!("key:{album_key}\u{1f}{}", release.folder_rel.to_lowercase());
+        let idx = match index.get(&group_key) {
             Some(&i) => i,
             None => {
-                let group_key = format!("key:{album_key}");
-                match index.get(&group_key) {
-                    Some(&i) => i,
-                    None => {
-                        albums.push(ScannedAlbum { key: group_key.clone(), ..Default::default() });
-                        index.insert(group_key, albums.len() - 1);
-                        albums.len() - 1
-                    }
-                }
+                albums.push(ScannedAlbum { key: group_key.clone(), ..Default::default() });
+                index.insert(group_key, albums.len() - 1);
+                albums.len() - 1
             }
         };
         albums[idx].releases.push(release);
@@ -1500,13 +1525,25 @@ pub(crate) async fn write_track_side_tables(
 /// and user edit (store_tag_tier). A change to the album's IDENTITY — its
 /// title or artist credits — also forgets its MusicBrainz match outright:
 /// the group and pins were claims about what this album was.
+///
+/// `retagged`: a member FILE changed since the last scan. The album's
+/// values are DERIVED from its membership, which waverunner itself moves
+/// with every combine, split and regrouping edit — a derived title that
+/// changed with no file changing is not the base moving, so the tiers
+/// above it and the match stand, and the derivation is stored quietly
+/// (2026-10-20: merges were losing the title the combine had just
+/// written, and a keeper's match could go the same way).
 async fn write_album_tag_tier(
     pool: &SqlitePool,
     library_id: &str,
     album_id: i64,
     album: &ScannedAlbum,
+    retagged: bool,
 ) -> Result<(), String> {
     let pairs = album_tag_values(album)?;
+    if !retagged {
+        return crate::music_edit::set_tag_tier_quiet(pool, album_id, &pairs).await;
+    }
     let changed = crate::music_edit::store_tag_tier(pool, album_id, &pairs).await?;
     if changed.iter().any(|f| f == "title" || f == "artist_credits") {
         crate::music_mb::forget_album_match(pool, library_id, album_id).await?;
@@ -1711,7 +1748,9 @@ async fn insert_album(
 
     write_album_credits(pool, album_entry_id, album).await?;
     link_album_genres(pool, album_entry_id, album).await?;
-    write_album_tag_tier(pool, library_id, album_entry_id, album).await?;
+    // A fresh entity has no stored tier to compare against: nothing can
+    // invalidate, whatever is passed.
+    write_album_tag_tier(pool, library_id, album_entry_id, album, true).await?;
     write_album_identity(pool, album_entry_id, album).await?;
     sync_music_covers(
         pool,
@@ -1855,6 +1894,124 @@ pub(crate) async fn resolved_disc_titles(
     Ok(disc_titles)
 }
 
+/// What the database holds for a track, read once per rescan (one query
+/// over the library) so reconcile can tell an UNCHANGED track — same file
+/// stamp, same effective values, same home — and skip rewriting its rows.
+/// On a steady library that is nearly every track, and the rewrite was six
+/// to eight autocommitted statements per track plus the tag-tier compare
+/// (2026-10-19: a full rescan crawled through the build stage).
+pub(crate) struct TrackSnapshot {
+    title: String,
+    track_number: Option<i64>,
+    disc_number: Option<i64>,
+    runtime: Option<i64>,
+    audio_hash: Option<String>,
+    content_size: Option<i64>,
+    content_mtime: Option<i64>,
+    sort_order: Option<i64>,
+    parent_id: Option<i64>,
+    artist_name: Option<String>,
+    mb_recording_id: Option<String>,
+    /// The ordered credit names joined by U+001F; None = no rows.
+    credits: Option<String>,
+    /// Its tag tier has been stored (every track inserted by the scanner
+    /// has one — the guard keeps a never-stamped row on the full path).
+    tag_tier_stamped: bool,
+}
+
+pub(crate) async fn load_track_snapshots(
+    pool: &SqlitePool,
+    library_id: &str,
+) -> Result<HashMap<i64, TrackSnapshot>, String> {
+    type Row = (
+        i64,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT t.id, t.title, t.track_number, t.disc_number, t.runtime, t.audio_hash,
+                t.content_size, t.content_mtime, t.sort_order, me.parent_id,
+                m.artist_name, m.mb_recording_id,
+                (SELECT GROUP_CONCAT(name, char(31)) FROM
+                    (SELECT c.name FROM track_credit c WHERE c.track_id = t.id ORDER BY c.position)),
+                EXISTS (SELECT 1 FROM field_override f
+                        WHERE f.entity_id = t.id AND f.field = 'title' AND f.tier = 'tag')
+         FROM track t
+         JOIN media_entry me ON me.id = t.id
+         LEFT JOIN track_meta m ON m.track_id = t.id
+         WHERE me.library_id = ?",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, title, track_number, disc_number, runtime, audio_hash, content_size, content_mtime, sort_order, parent_id, artist_name, mb_recording_id, credits, stamped)| {
+            (
+                id,
+                TrackSnapshot {
+                    title,
+                    track_number,
+                    disc_number,
+                    runtime,
+                    audio_hash,
+                    content_size,
+                    content_mtime,
+                    sort_order,
+                    parent_id,
+                    artist_name,
+                    mb_recording_id,
+                    credits,
+                    tag_tier_stamped: stamped != 0,
+                },
+            )
+        })
+        .collect())
+}
+
+/// The file itself is as the last scan saw it: a known, identical stamp
+/// (size and mtime), so its tags are too. Narrower than track_unchanged —
+/// a track a combine poured onto another album has a new home and a new
+/// position, but its file never moved.
+fn file_unchanged(t: &ScannedTrack, s: &TrackSnapshot) -> bool {
+    s.tag_tier_stamped
+        && t.content_size.is_some()
+        && t.content_mtime.is_some()
+        && s.content_size == t.content_size
+        && s.content_mtime == t.content_mtime
+}
+
+/// An unchanged track: the file's stamp is known and the same (so its tags,
+/// codec and hash are too), every effective value the columns cache is the
+/// same (so no tier moved under it either), and it already lives on this
+/// album at this position.
+fn track_unchanged(t: &ScannedTrack, s: &TrackSnapshot, album_id: i64, sort_order: i64) -> bool {
+    let credits = if t.credits.is_empty() { None } else { Some(t.credits.join("\u{1f}")) };
+    file_unchanged(t, s)
+        && s.title == t.title
+        && s.track_number == t.track_number
+        && s.disc_number == Some(t.disc_number)
+        && s.runtime == Some(t.duration_secs)
+        && s.audio_hash == t.audio_hash
+        && s.sort_order == Some(sort_order)
+        && s.parent_id == Some(album_id)
+        && s.artist_name.as_deref() == Some(t.artist.as_deref().unwrap_or(&t.album_artist))
+        && s.mb_recording_id == t.mb_recording_id
+        && s.credits == credits
+}
+
 /// Reconcile an existing album entry against a fresh scan: update the album
 /// row (including the canonical folder — the default edition can change when
 /// siblings merge), rebuild the release rows, upsert tracks by file_path.
@@ -1869,12 +2026,27 @@ async fn reconcile_album(
     album_entry_id: i64,
     album: &ScannedAlbum,
     existing_tracks: &mut HashMap<String, i64>,
+    // What the rows held before this run (load_track_snapshots); a track
+    // that matches its snapshot keeps its rows. Empty = rewrite everything.
+    snapshots: &HashMap<i64, TrackSnapshot>,
 ) -> Result<(), String> {
     let track_type = entry_type_id(pool, "track").await?;
 
+    // Did any member FILE change since the last scan — new to the library,
+    // or a different size or mtime? Only then can a change in the album's
+    // derived title or credits be a retag at the source (see
+    // write_album_tag_tier). Empty snapshots = everything rewritten = the
+    // old rule.
+    let retagged = album.releases.iter().flat_map(|r| r.tracks.iter()).any(|t| {
+        !existing_tracks
+            .get(&t.rel)
+            .and_then(|id| snapshots.get(id))
+            .is_some_and(|s| file_unchanged(t, s))
+    });
+
     // Tag tier FIRST: a changed identity tag forgets the album's match here,
     // so this same rescan rebuilds everything from tags — not one cycle late.
-    write_album_tag_tier(pool, library_id, album_entry_id, album).await?;
+    write_album_tag_tier(pool, library_id, album_entry_id, album, retagged).await?;
     write_album_identity(pool, album_entry_id, album).await?;
 
     // Folder placement is re-derived every rescan — retyping a folder
@@ -1922,6 +2094,22 @@ async fn reconcile_album(
         for (ti, t) in release.tracks.iter().enumerate() {
             let sort_order = track_sort_order(t, ti);
             if let Some(track_id) = existing_tracks.remove(&t.rel) {
+                // Unchanged (see track_unchanged): the releases were just
+                // rebuilt, so the membership row is the one thing it still
+                // needs. Everything else — the track row, its parent, its
+                // codec row, its credits, the tag-tier compare — is as it was.
+                if snapshots.get(&track_id).is_some_and(|s| track_unchanged(t, s, album_entry_id, sort_order)) {
+                    sqlx::query(
+                        "INSERT INTO track_release (track_id, release_id) VALUES (?, ?)
+                         ON CONFLICT(track_id) DO UPDATE SET release_id = excluded.release_id",
+                    )
+                    .bind(track_id)
+                    .bind(release_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    continue;
+                }
                 sqlx::query(
                     "UPDATE track SET title = ?, sort_title = ?, sort_order = ?, track_number = ?, disc_number = ?, runtime = ?, audio_hash = ?, content_size = ?, content_mtime = ?
                      WHERE id = ?",
@@ -3680,9 +3868,9 @@ pub async fn scan_music_library(
 }
 
 /// The tag layer of a library as the scan reads it: every track's upper
-/// tiers (user, mb) and, for the fields those cover, the stored tag tier
-/// (the stale check), plus the tag-tier title as the "scanned before" stamp.
-/// Keyed by file path — the scan reads files, not rows.
+/// tiers (user, mb, prematch) and, for the fields those cover, the stored
+/// tag tier (the stale check), plus the tag-tier title as the "scanned
+/// before" stamp. Keyed by file path — the scan reads files, not rows.
 pub(crate) async fn load_scan_layer(
     pool: &SqlitePool,
     library_id: &str,
@@ -3693,11 +3881,11 @@ pub(crate) async fn load_scan_layer(
          JOIN track t ON t.id = f.entity_id
          JOIN media_entry me ON me.id = t.id
          WHERE me.library_id = ?
-           AND (f.tier IN ('user', 'mb')
+           AND (f.tier IN ('user', 'mb', 'prematch')
                 OR (f.tier = 'tag' AND (f.field = 'title'
                     OR EXISTS (SELECT 1 FROM field_override u
                                WHERE u.entity_id = f.entity_id AND u.field = f.field
-                                 AND u.tier IN ('user', 'mb')))))",
+                                 AND u.tier IN ('user', 'mb', 'prematch')))))",
     )
     .bind(library_id)
     .fetch_all(pool)
@@ -3714,6 +3902,9 @@ pub(crate) async fn load_scan_layer(
             }
             "mb" => {
                 entry.mb.insert(field, value);
+            }
+            "prematch" => {
+                entry.prematch.insert(field, value);
             }
             "tag" => {
                 entry.tag.insert(field, value);
@@ -3777,7 +3968,8 @@ pub(crate) async fn rescan_scope_for_albums(
     let rank = |t: &str| match t {
         "user" => 0,
         "mb" => 1,
-        _ => 2,
+        "prematch" => 2,
+        _ => 3,
     };
     let mut effective: HashMap<(i64, String), (u8, String)> = HashMap::new();
     for (id, field, tier, value) in rows {
@@ -3852,8 +4044,17 @@ pub(crate) async fn rescan_scope_for_albums(
 /// play history survive merges, splits, and artist renames. Whatever nothing
 /// claims is swept at the end. A scoped run is quiet (no progress beacons)
 /// and sweeps only inside its scope.
+/// Where a rescan reports its progress: the scan UI (a full rescan), some
+/// other surface through a callback (the match strip, for the pass's
+/// apply stage), or nowhere (an edit's scoped rescan).
+pub(crate) enum RescanReport<'a> {
+    Scan(&'a tauri::AppHandle),
+    Callback(&'a (dyn Fn(&str, &str, usize, usize) + Sync)),
+    Silent,
+}
+
 pub async fn rescan_music_library(
-    app: Option<&tauri::AppHandle>,
+    report: RescanReport<'_>,
     pool: &SqlitePool,
     library_id: &str,
     // (base, is_sounds) — sounds-typed bases sound-mark everything they yield.
@@ -3862,10 +4063,12 @@ pub async fn rescan_music_library(
     cancel: &AtomicBool,
     scope: Option<&ScanScope>,
 ) -> Result<(), String> {
-    let progress = |folder: &str, phase: &str, done: usize, total: usize| {
-        if let Some(app) = app {
-            crate::commands::emit_scan_progress_phased(app, library_id, folder, phase, done, total);
+    let progress = |folder: &str, phase: &str, done: usize, total: usize| match &report {
+        RescanReport::Scan(app) => {
+            crate::commands::emit_scan_progress_phased(app, library_id, folder, phase, done, total)
         }
+        RescanReport::Callback(f) => f(folder, phase, done, total),
+        RescanReport::Silent => {}
     };
     // Which stored paths this run is about: everything, or the tracks under
     // the scope's folders (walk folder = the file's folder, or the one above
@@ -4066,6 +4269,8 @@ pub async fn rescan_music_library(
         .filter(|(_, p, _)| in_scope(p))
         .map(|(id, p, _)| (p, id))
         .collect();
+    // What those rows hold, so reconcile can leave unchanged tracks alone.
+    let snapshots = load_track_snapshots(pool, library_id).await?;
     // Each DB album's grouping key from its last scan (album_identity).
     let db_identity: HashMap<i64, String> = sqlx::query_as::<_, (i64, String)>(
         "SELECT ai.album_id, ai.key FROM album_identity ai
@@ -4245,7 +4450,7 @@ pub async fn rescan_music_library(
                     // No reparent: a changed album-artist tag moves the album
                     // through its CREDIT rows — reconcile_album rewrites them
                     // from tags (unless MusicBrainz already owns them).
-                    reconcile_album(pool, library_id, cache_base, album_id, album, &mut existing_tracks)
+                    reconcile_album(pool, library_id, cache_base, album_id, album, &mut existing_tracks, &snapshots)
                         .await?;
                 }
                 None => {
@@ -4298,7 +4503,7 @@ pub async fn rescan_music_library(
                     .execute(pool)
                     .await
                     .map_err(|e| e.to_string())?;
-                reconcile_album(pool, library_id, cache_base, album_id, album, &mut existing_tracks)
+                reconcile_album(pool, library_id, cache_base, album_id, album, &mut existing_tracks, &snapshots)
                     .await?;
             }
             None => {
@@ -5749,15 +5954,16 @@ pub async fn get_album_detail(
     .map_err(|e| e.to_string())?
     .0 != 0;
 
-    // A user rename or an MB-matched title wins over the releases' tag
-    // titles. The MB apply writes the group's title straight onto the album
-    // row (no 'title' override row), so "group-matched" is the MB-side
-    // signal — a matched album's title is MusicBrainz's, not the tags'.
+    // A rename (either strength) or an MB-matched title wins over the
+    // releases' tag titles. The MB apply writes the group's title straight
+    // onto the album row (no 'title' override row), so "group-matched" is
+    // the MB-side signal — a matched album's title is MusicBrainz's, not
+    // the tags'.
     let title_overridden: bool = sqlx::query_as::<_, (i64,)>(
         "SELECT EXISTS(
             SELECT 1 FROM field_override
             WHERE entity_id = ?
-              AND ((field = 'title' AND tier = 'user')
+              AND ((field = 'title' AND tier IN ('user', 'prematch'))
                 OR (field = 'mb_release_group_id' AND value <> ''))
         )",
     )
@@ -6711,9 +6917,13 @@ mod tests {
             Path::new(r"X:\m"),
             &HashSet::new(),
         );
-        assert_eq!(out.albums.len(), 2, "two groups, two albums");
+        // Three albums: the unmatched reissue no longer joins the first
+        // matched one on its tags alone (2026-10-19) — it's a shape hint.
+        assert_eq!(out.albums.len(), 3, "two groups and the unmatched folder, three albums");
         let mixtape = out.albums.iter().find(|a| a.key == "rg:rg-mixtape").expect("mixtape");
-        assert_eq!(mixtape.releases.len(), 2, "the id-less reissue joins a group album");
+        assert_eq!(mixtape.releases.len(), 1);
+        let reissue = out.albums.iter().find(|a| a.key.starts_with("key:")).expect("reissue");
+        assert_eq!(reissue.releases.len(), 1);
     }
 
     /// The tag layer's app-only fields: an identity token sets a release
@@ -6738,6 +6948,33 @@ mod tests {
         assert_eq!(release_disc_count(&main.releases[0]), 2);
         let set_apart = out.albums.iter().find(|a| a.key == "id:tok-1").expect("token album");
         assert_eq!(set_apart.releases.len(), 1);
+    }
+
+    /// A merge pours tracks whose ALBUM TAG differs from the keeper's (a
+    /// box ripped per disc, each disc tagged as its own album): they join
+    /// the keeper's release all the same — one album, one release — by the
+    /// identity token every track of the combine carries.
+    #[test]
+    fn poured_tracks_with_other_album_tags_join_the_keepers_release() {
+        let mut keeper = fake_file("Box\\06. Episode VI", "Return of the Jedi", None, "1983");
+        keeper.0.identity_key = Some("tok-box".to_string());
+        // fake_file files everything under "Artist\…" — the key names that
+        // full relative folder, as the combine writes it.
+        let mut poured_a = fake_file("Box\\01. Episode I", "The Phantom Menace", None, "1999");
+        poured_a.0.identity_key = Some("tok-box".to_string());
+        poured_a.0.release_key = Some("Artist\\Box\\06. Episode VI".to_string());
+        poured_a.0.disc_number = 1;
+        let mut poured_b = fake_file("Box\\02. Episode II", "Attack of the Clones", None, "2002");
+        poured_b.0.identity_key = Some("tok-box".to_string());
+        poured_b.0.release_key = Some("Artist\\Box\\06. Episode VI".to_string());
+        poured_b.0.disc_number = 2;
+        let out = assemble_albums(vec![keeper, poured_a, poured_b], Path::new(r"X:\m"), &HashSet::new());
+        assert_eq!(out.albums.len(), 1, "one album");
+        let album = &out.albums[0];
+        assert_eq!(album.key, "id:tok-box");
+        assert_eq!(album.releases.len(), 1, "one release, not one per album tag");
+        assert_eq!(album.releases[0].tracks.len(), 3);
+        assert_eq!(album.releases[0].folder_rel, "Artist\\Box\\06. Episode VI");
     }
 
     #[test]
@@ -6805,6 +7042,100 @@ mod tests {
         };
         album.key = format!("key:{}", album_key(&album_artist_of(&album), &album_title_of(&album)));
         album
+    }
+
+    /// A merge changes the album's DERIVED title (the first disc's majority
+    /// tag) with no file changing. That is not a retag: the title the
+    /// combine wrote — and anything else above the tag tier — survives the
+    /// rescan (2026-10-20: five combine-written titles were lost this way).
+    /// A real retag, a file whose stamp moved, still invalidates.
+    #[tokio::test]
+    async fn a_derived_title_moved_by_membership_keeps_the_edit_above_it() {
+        let dir = std::env::temp_dir().join(format!("wr-music-merge-title-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::db::create_app_pool(&dir.join("t.db")).await.unwrap();
+        sqlx::query("INSERT INTO library (id, name, format) VALUES ('lib1', 'L', 'music')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let stamp = |t: &mut ScannedTrack, mtime: i64| {
+            t.content_size = Some(1000);
+            t.content_mtime = Some(mtime);
+            t.tag_tier = tag_fields::snapshot(t);
+        };
+        async fn user_title(pool: &SqlitePool, id: i64) -> Option<String> {
+            sqlx::query_as::<_, (String,)>(
+                "SELECT value FROM field_override WHERE entity_id = ? AND field = 'title' AND tier = 'user'",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            .map(|(v,)| v)
+        }
+
+        // Two albums as the files were tagged, in one folder: disc 2's rip
+        // titled "(Disc 2)" (the keeper), disc 1's titled "(Disc 1)".
+        let mut d2 = fixture_track("Feature Test\\A1\\2-01.flac", "Two", &["Feature Test"], 1);
+        d2.album = "X (Disc 2)".to_string();
+        d2.disc_number = 2;
+        stamp(&mut d2, 10);
+        let mut d1 = fixture_track("Feature Test\\A1\\1-01.flac", "One", &["Feature Test"], 1);
+        d1.album = "X (Disc 1)".to_string();
+        stamp(&mut d1, 10);
+        let keeper = insert_album(&pool, "lib1", &dir, &fixture_album(vec![d2.clone()]), 0).await.unwrap();
+        let other = insert_album(&pool, "lib1", &dir, &fixture_album(vec![d1.clone()]), 1).await.unwrap();
+        let (keeper_track,): (i64,) = sqlx::query_as("SELECT id FROM media_entry WHERE parent_id = ?")
+            .bind(keeper)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let (other_track,): (i64,) = sqlx::query_as("SELECT id FROM media_entry WHERE parent_id = ?")
+            .bind(other)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        // The title the combine writes on the keeper.
+        sqlx::query("INSERT INTO field_override (entity_id, field, tier, value) VALUES (?, 'title', 'user', 'X')")
+            .bind(keeper)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // The merge's rescan: both files on the keeper, disc 1 first, so the
+        // derived title flips from "X (Disc 2)" to "X (Disc 1)".
+        let existing_both = || -> HashMap<String, i64> {
+            vec![
+                ("Feature Test\\A1\\1-01.flac".to_string(), other_track),
+                ("Feature Test\\A1\\2-01.flac".to_string(), keeper_track),
+            ]
+            .into_iter()
+            .collect()
+        };
+        let merged = fixture_album(vec![d1.clone(), d2.clone()]);
+        let snapshots = load_track_snapshots(&pool, "lib1").await.unwrap();
+        let mut existing = existing_both();
+        reconcile_album(&pool, "lib1", &dir, keeper, &merged, &mut existing, &snapshots).await.unwrap();
+        assert_eq!(user_title(&pool, keeper).await.as_deref(), Some("X"), "a membership move is not a retag");
+        let (tag_title,): (String,) = sqlx::query_as(
+            "SELECT value FROM field_override WHERE entity_id = ? AND field = 'title' AND tier = 'tag'",
+        )
+        .bind(keeper)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tag_title, "X (Disc 1)", "the derivation is still stored");
+
+        // A real retag: disc 1's file changed on disk and now says "Y (Disc 1)".
+        let mut d1b = d1.clone();
+        d1b.album = "Y (Disc 1)".to_string();
+        stamp(&mut d1b, 11);
+        let retagged = fixture_album(vec![d1b, d2.clone()]);
+        let snapshots = load_track_snapshots(&pool, "lib1").await.unwrap();
+        let mut existing = existing_both();
+        reconcile_album(&pool, "lib1", &dir, keeper, &retagged, &mut existing, &snapshots).await.unwrap();
+        assert!(user_title(&pool, keeper).await.is_none(), "a file retag still moves the base");
     }
 
     /// A folder rename between scans: the hash-as-hint migration must keep
@@ -6952,7 +7283,7 @@ mod tests {
         )]);
         let mut existing: HashMap<String, i64> =
             vec![("Feature Test\\A1\\01.flac".to_string(), track_id_v1)].into_iter().collect();
-        reconcile_album(&pool, "lib1", &dir, album_id, &v2, &mut existing).await.unwrap();
+        reconcile_album(&pool, "lib1", &dir, album_id, &v2, &mut existing, &HashMap::new()).await.unwrap();
 
         let credits: Vec<(String,)> = sqlx::query_as(
             "SELECT tc.name FROM track_credit tc JOIN media_entry me ON me.id = tc.track_id
@@ -7010,7 +7341,7 @@ mod tests {
         let v2_mb = overlaid(&v2, &layer);
         let mut existing: HashMap<String, i64> =
             vec![("Feature Test\\A1\\01.flac".to_string(), track_id_v1)].into_iter().collect();
-        reconcile_album(&pool, "lib1", &dir, album_id, &v2_mb, &mut existing).await.unwrap();
+        reconcile_album(&pool, "lib1", &dir, album_id, &v2_mb, &mut existing, &HashMap::new()).await.unwrap();
         let credits: Vec<(String,)> = sqlx::query_as(
             "SELECT name FROM track_credit WHERE track_id = ? ORDER BY position",
         )
@@ -7091,7 +7422,7 @@ mod tests {
         let v2_user = overlaid(&v2, &layer);
         let mut existing: HashMap<String, i64> =
             vec![("Feature Test\\A1\\01.flac".to_string(), track_id_v1)].into_iter().collect();
-        reconcile_album(&pool, "lib1", &dir, album_id, &v2_user, &mut existing).await.unwrap();
+        reconcile_album(&pool, "lib1", &dir, album_id, &v2_user, &mut existing, &HashMap::new()).await.unwrap();
         let (title, sort_title): (String, String) =
             sqlx::query_as("SELECT title, sort_title FROM track WHERE id = ?")
                 .bind(track_id_v1)
@@ -7133,7 +7464,7 @@ mod tests {
         let v3 = overlaid(&retagged, &layer);
         let mut existing: HashMap<String, i64> =
             vec![("Feature Test\\A1\\01.flac".to_string(), track_id_v1)].into_iter().collect();
-        reconcile_album(&pool, "lib1", &dir, album_id, &v3, &mut existing).await.unwrap();
+        reconcile_album(&pool, "lib1", &dir, album_id, &v3, &mut existing, &HashMap::new()).await.unwrap();
         let (title,): (String,) = sqlx::query_as("SELECT title FROM track WHERE id = ?")
             .bind(track_id_v1)
             .fetch_one(&pool)
@@ -7284,8 +7615,9 @@ mod tests {
             (t, folder.to_string(), PathBuf::from(format!(r"X:\m\{folder}")))
         };
 
-        // Same album tag in two folders (an edition pair, no MBIDs needed) +
-        // a second album artist hiding in one of the folders.
+        // Same album tag in two folders — TWO albums since 2026-10-19 (an
+        // edition pair is suggested, not assumed) — plus a second album
+        // artist hiding in one of the folders, which is its own album.
         let out = assemble_albums(
             vec![
                 mk("Radiohead\\Kid A", "Radiohead", "Kid A", "Everything", "2000"),
@@ -7297,21 +7629,17 @@ mod tests {
         );
         assert!(out.loose.is_empty());
         let albums = out.albums;
-        assert_eq!(albums.len(), 2);
-        let kid_a = albums
-            .iter()
-            .find(|a| album_title_of(a) == "Kid A")
-            .expect("Kid A album");
-        assert_eq!(kid_a.releases.len(), 2, "same tag across folders = editions");
-        // Default = earliest date; the rest get positional numbers.
-        assert!(kid_a.folder_rel.ends_with("Kid A"));
-        assert_eq!(kid_a.releases[0].label, None);
-        assert_eq!(kid_a.releases[1].label.as_deref(), Some("2"));
+        assert_eq!(albums.len(), 3);
+        let kid_as: Vec<&ScannedAlbum> = albums.iter().filter(|a| album_title_of(a) == "Kid A").collect();
+        assert_eq!(kid_as.len(), 2, "same tag across folders = two albums, a hint pairs them");
+        assert!(kid_as.iter().all(|a| a.releases.len() == 1));
+        assert!(kid_as.iter().all(|a| a.key.starts_with("key:")));
 
         // Artist grouping is by tag, wherever the files live.
         let (artists, orphans) = group_by_artist(albums, vec![]);
         assert_eq!(artists.len(), 2);
         assert_eq!(artists[0].title, "Radiohead");
+        assert_eq!(artists[0].albums.len(), 2);
         assert_eq!(artists[1].title, "Thom Yorke");
         assert!(orphans.albums.is_empty() && orphans.loose.is_empty());
     }

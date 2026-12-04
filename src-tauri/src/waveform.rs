@@ -265,7 +265,7 @@ pub async fn get_track_waveform(
 // ── Preload ────────────────────────────────────────────────────────────────
 // Opt-in whole-library backfill (Library settings): walks every music-library
 // track through ensure_waveform — cached rows skip in a millisecond, the rest
-// decode once. Politely paced, yields to matching passes, cancellable, and
+// decode once. Politely paced, runs alongside a matching pass, cancellable, and
 // reports through the background-jobs registry (crate::jobs) so the sidebar
 // shows the line and the progress window can reattach.
 
@@ -307,10 +307,10 @@ pub async fn waveform_preload_start(
             if job.cancelled() {
                 break;
             }
-            // A matching pass shares the DB and the CPU — wait it out.
-            while crate::music_mb::pass_running() && !job.cancelled() {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
+            // No yield to a matching pass (their call, 2026-10-24): the pass
+            // is network-bound and the decode is CPU-bound, their row writes
+            // are tiny, and the fingerprint job already runs alongside a
+            // pass. The old wait parked the walk at 0 for a whole pass.
             // "Artist — Track" byline: main credit first, track_meta's display
             // artist as the fallback, bare title when neither exists.
             let row: Option<(String, Option<String>)> = sqlx::query_as(

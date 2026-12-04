@@ -13,6 +13,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { Slider } from "@/components/ui/slider";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Settings, Download, Eye, EyeOff, MonitorPlay, Keyboard, Globe, Volume2 } from "lucide-react";
 import {
   SUBTITLE_DEFAULTS,
@@ -47,6 +48,34 @@ const categories = [
 ] as const;
 
 export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
+  // Storage: the AcoustID fingerprints (acoustid.rs) are keyed by file
+  // content and belong to no library, so the only place to see and
+  // reclaim the orphaned ones — deleted libraries, vanished or re-encoded
+  // files — is here (their call, 2026-10-20). Loaded whenever the dialog
+  // opens; an action, not a staged setting.
+  const [prints, setPrints] = useState<{ stored: number; unused: number; bytes: number } | null>(null);
+  const [forgetPrintsOpen, setForgetPrintsOpen] = useState(false);
+  const [forgettingPrints, setForgettingPrints] = useState(false);
+  const loadPrints = useCallback(() => {
+    invoke<{ stored: number; unused: number; bytes: number }>("acoustid_storage")
+      .then(setPrints)
+      .catch(() => setPrints(null));
+  }, []);
+  useEffect(() => {
+    if (open) loadPrints();
+  }, [open, loadPrints]);
+  const forgetPrints = async () => {
+    setForgettingPrints(true);
+    try {
+      const n = await invoke<number>("acoustid_forget_unused");
+      toast.success(`Forgot ${n} ${n === 1 ? "fingerprint" : "fingerprints"} no library uses.`);
+      loadPrints();
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setForgettingPrints(false);
+    }
+  };
   const [activeCategory, setActiveCategory] = useState<string>("general");
   // The pane on screen lags the sidebar's pick through the fade; the pane
   // scrolls back to the top as the new category lands.
@@ -344,6 +373,47 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
                     onCheckedChange={(v) => stageSetting("discord_presence", v ? "true" : "false")}
                   />
                 </div>
+              </div>
+              <div>
+                <h3 className="mb-4 text-sm font-semibold">Storage</h3>
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-sm">Fingerprints</p>
+                    <p className="text-xs text-muted-foreground">
+                      {prints
+                        ? `${prints.stored.toLocaleString()} stored, about ${
+                            prints.bytes >= 1048576
+                              ? `${(prints.bytes / 1048576).toFixed(prints.bytes >= 10485760 ? 0 : 1)} MB`
+                              : `${Math.round(prints.bytes / 1024)} KB`
+                          } · ${prints.unused.toLocaleString()} unused by any library`
+                        : "Counting…"}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      AcoustID fingerprints are kept by file content, not by library, so deleting a
+                      library leaves its fingerprints for a later reimport. Forgetting the unused
+                      ones means a reimport computes them again.
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="shrink-0"
+                    disabled={!prints || prints.unused === 0 || forgettingPrints}
+                    onClick={() => setForgetPrintsOpen(true)}
+                  >
+                    {forgettingPrints && <Spinner className="size-3" />}
+                    Forget unused
+                  </Button>
+                </div>
+                <ConfirmDialog
+                  open={forgetPrintsOpen}
+                  onOpenChange={setForgetPrintsOpen}
+                  title="Forget unused fingerprints?"
+                  message={`${(prints?.unused ?? 0).toLocaleString()} fingerprints belong to no library in waverunner. A library reimported later would compute them again.`}
+                  confirmLabel="Forget"
+                  lines={2}
+                  onConfirm={() => void forgetPrints()}
+                />
               </div>
             </div>
           )}

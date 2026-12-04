@@ -1,3 +1,4 @@
+mod acoustid;
 mod content_hash;
 mod commands;
 mod db;
@@ -12,6 +13,7 @@ mod mp3_frames;
 mod mpv;
 mod music;
 mod music_art;
+mod music_boxmatch;
 mod music_edit;
 mod music_mb;
 mod music_player;
@@ -35,13 +37,36 @@ use tauri::Manager;
 pub struct AppState {
     pub app_data_dir: PathBuf,
     pub app_db: SqlitePool,
-    pub cancel_creation: AtomicBool,
+    /// One stop flag PER LIBRARY scan. A single app-wide flag stopped every
+    /// running scan at once and a newly started scan un-stopped the others
+    /// (two libraries importing side by side, 2026-10-25).
+    pub scan_cancels: Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>,
     pub player: Mutex<Option<Arc<player::PlayerInner>>>,
     pub thumbnailer: Mutex<Option<player::Thumbnailer>>,
     /// Live interactive-title session (branch-graph driver), if one is playing.
     pub interactive: Mutex<Option<Arc<interactive_session::Session>>>,
     /// Audio-only mpv behind the now-playing bar (created on first play).
     pub music_player: Mutex<Option<Arc<music_player::MusicInner>>>,
+}
+
+impl AppState {
+    /// The stop flag for one library's scan, created on first use. A scan
+    /// clears it as it starts (a stale stop from an earlier run of the same
+    /// library must not abort the new one at its first check).
+    pub fn scan_cancel(&self, library_id: &str) -> Arc<AtomicBool> {
+        let mut map = self.scan_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(library_id.to_string())
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .clone()
+    }
+
+    /// Ask every running scan to stop (the app closing).
+    pub fn cancel_all_scans(&self) {
+        let map = self.scan_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        for flag in map.values() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -72,7 +97,7 @@ pub fn run() {
             app.manage(AppState {
                 app_data_dir,
                 app_db,
-                cancel_creation: AtomicBool::new(false),
+                scan_cancels: Mutex::new(Default::default()),
                 player: Mutex::new(None),
                 thumbnailer: Mutex::new(None),
                 interactive: Mutex::new(None),
@@ -310,6 +335,8 @@ pub fn run() {
             music::move_sound_track,
             music_edit::get_tag_fields,
             music_edit::get_track_edit,
+            music_edit::prematch_warning,
+            music_mb::mb_dismiss_credit_identity,
             music_edit::search_track_artist_options,
             music_edit::search_album_options,
             music_edit::split_artist,
@@ -323,7 +350,9 @@ pub fn run() {
             music_edit::set_artist_fields,
             music_edit::reset_artist_fields,
             music_edit::combine_albums_multi,
+            music_edit::enqueue_combine_job,
             music_edit::get_combine_info,
+            music_mb::plan_release_match,
             music_edit::split_album_release,
             music_edit::separate_merged_folders,
             music_edit::merge_album_release,
@@ -341,6 +370,7 @@ pub fn run() {
             music_mb::music_match_skip,
             music_mb::music_match_state,
             music_mb::mb_get_review,
+            music_mb::mb_recent_changes,
             music_mb::mb_search_releases,
             music_mb::mb_group_releases,
             music_mb::mb_artist_groups_cached,
@@ -354,6 +384,8 @@ pub fn run() {
             music_mb::mb_apply_album_match,
             music_mb::mb_undo_batch,
             music_mb::mb_recheck_album,
+            music_mb::mb_release_resolve,
+            music_mb::mb_release_judge,
             music_mb::mb_dismiss_gaps,
             music_mb::mb_accept_track,
             music_mb::mb_accept_tracks,
@@ -385,6 +417,7 @@ pub fn run() {
             music_mb::mb_set_release_no_mb,
             music_edit::reveal_track_file,
             music_edit::open_release_folder,
+            music_edit::open_library_folder,
             music_mb::mb_undo_change,
             music_player::music_play_track,
             music_player::music_command,
@@ -395,6 +428,11 @@ pub fn run() {
             music_player::music_track_started,
             waveform::get_track_waveform,
             waveform::waveform_preload_start,
+            acoustid::acoustid_estimate,
+            acoustid::acoustid_start,
+            acoustid::acoustid_queue_pass,
+            acoustid::acoustid_storage,
+            acoustid::acoustid_forget_unused,
             music_art::artist_images_start,
             jobs::background_jobs,
             jobs::background_job_cancel,

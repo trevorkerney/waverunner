@@ -111,6 +111,8 @@ import { PlaylistTrackList } from "@/components/music/PlaylistTrackList";
 import { NoteBlock } from "@/components/NoteBlock";
 import { HomePage } from "@/components/HomePage";
 import { CombineSelectedDialog, type AlbumSelection, type DiscName, type DiscStart } from "@/components/music/CombineSelectedDialog";
+import { ReleaseMatchDialog } from "@/components/music/ReleaseMatchDialog";
+import { useHeldAlbums } from "@/lib/backgroundJobs";
 import {
   ShapeHintPill,
   ShapeHintsBanner,
@@ -387,6 +389,13 @@ export function MainContent({
   // navigating; bulk actions live in the toolbar strip (no overlay panel).
   // Built generic so other bulk actions can join later.
   const [albumSelect, setAlbumSelect] = useState<AlbumSelection | null>(null);
+  // "Match as one release…" on a selection (user's ask, 2026-10-18): the
+  // release is picked first and the combine's disc numbers come from it.
+  const [releaseMatchOpen, setReleaseMatchOpen] = useState(false);
+  // Albums a queued combine holds (user's call, 2026-10-19: combines run
+  // behind a sidebar line): their cards dim and can't join another pick
+  // until the job lands.
+  const heldAlbumIds = useHeldAlbums();
   // Shape hints — albums that look like one album (see ShapeHints.tsx).
   // They ride the grid payload (`shapeHints` prop, null while it loads), so
   // the banner and the card pills render in the grid's own commit and the
@@ -452,11 +461,11 @@ export function MainContent({
         busy: false,
         configuring: true,
         suggestedArtist: hint.album_artist,
-        suggestedTitle: hint.title,
         discBySource: hint.disc_map
           ? Object.fromEntries(hint.disc_map.map((d) => [d.album_id, d.disc_no]))
           : null,
         hintReason: hint.reason,
+        suggestedFolder: hint.folder,
       });
     },
     [shapeLibraryId],
@@ -481,6 +490,7 @@ export function MainContent({
     setWatchOverrides((m) => (m.size ? new Map() : m));
   }, [entries]);
   const toggleAlbumSelect = useCallback((entry: MediaEntry) => {
+    if (heldAlbumIds.has(entry.id)) return;
     setAlbumSelect((s) => {
       if (!s) return s;
       const has = s.picked.some((p) => p.id === entry.id);
@@ -493,7 +503,7 @@ export function MainContent({
       if (!has && keeperId == null) keeperId = entry.id;
       return { ...s, picked, keeperId };
     });
-  }, []);
+  }, [heldAlbumIds]);
   // Context-menu entrance: "Select" enters the mode with THAT album picked;
   // used again while the mode is live it just toggles, like a card click.
   const startAlbumSelect = useCallback(
@@ -525,16 +535,14 @@ export function MainContent({
     const { libraryId, picked, keeperId, mode } = albumSelect;
     setAlbumSelect((s) => (s ? { ...s, busy: true } : s));
     try {
-      // The title nudge's answer first: a user-tier title on the keeper's
-      // own row — the row the combined album keeps.
-      if (title) {
-        await invoke("set_album_fields", { albumId: keeperId, fields: { title } });
-      }
-      // The combine itself, applied on the spot: identity token (and, for a
-      // merge, release membership and disc names) written onto the tracks,
-      // the album regrouped by a scoped rescan before this returns. The
-      // album-artist answer rides along the same write.
-      await invoke("combine_albums_multi", {
+      // Queued (user's call, 2026-10-19): the dialog closes now, the job
+      // runs behind its sidebar line — the title write, then the combine
+      // (identity token, release membership, disc numbers and names, the
+      // album-artist answer in one write, and the scoped rescan). The
+      // landing refreshes the grid through music-job-done; a failure is a
+      // persistent toast. No success toast: the cards folding is the
+      // confirmation, undo lives in History.
+      await invoke("enqueue_combine_job", {
         libraryId,
         sourceIds: picked.filter((p) => p.id !== keeperId).map((p) => p.id),
         targetId: keeperId,
@@ -542,22 +550,21 @@ export function MainContent({
         targetReleaseFolder,
         albumArtist,
         discNames: discs.map((d) => ({ disc_no: d.discNo, title: d.title })),
-        // The dialog's disc numbers (a box tagged all disc 1, numbered by
-        // folder order or by hand): written with the combine, on the
-        // albums' own tracks.
         discBySource: mode === "merge" && discStarts.length > 0 ? discStarts : null,
+        trackSlots: null,
+        title,
+        label:
+          mode === "merge"
+            ? `Combining ${picked.length} albums into one track list`
+            : `Combining ${picked.length} albums as separate releases`,
+        matching: null,
       });
       setAlbumSelect(null);
-      // No toast (user's call, 2026-10-18): the cards folding into one is
-      // the confirmation; undo lives in History on the Metadata page.
-      // Same recipe as a rescan landing: the grid drops the folded cards,
-      // counts and open pages refetch.
-      onMetadataChanged?.(libraryId);
     } catch (err) {
       toast.error(String(err));
       setAlbumSelect((s) => (s ? { ...s, busy: false } : s));
     }
-  }, [albumSelect, onMetadataChanged]);
+  }, [albumSelect]);
   useEffect(() => {
     if (!albumSelect || albumSelect.busy) return;
     const onKey = (e: KeyboardEvent) => {
@@ -1360,6 +1367,7 @@ export function MainContent({
         getCoverAspect={getCoverAspect}
         isDragActive={dragId != null}
         pendingRemoval={pendingRemovalId != null && pendingRemovalId === sortableIdFor(entry)}
+        held={heldAlbumIds.has(entry.id)}
         sortMode={sortMode}
         mbState={showMbDots ? entry.mb_state ?? null : null}
         shapeHint={hintByAlbum.get(entry.id) ?? null}
@@ -1370,7 +1378,7 @@ export function MainContent({
     [
       Card, coverSize, onNavigate, onRenameEntry, renamingId, endRename, watchOverrides,
       albumSelect, selectedLibrary, toggleAlbumSelect, deletingId, getCoverUrl, getCoverAspect,
-      dragId, pendingRemovalId, sortMode, showMbDots, hintByAlbum, openHintReview,
+      dragId, pendingRemovalId, heldAlbumIds, sortMode, showMbDots, hintByAlbum, openHintReview,
     ],
   );
   const captureMenuTarget = (e: ReactMouseEvent) => {
@@ -1887,6 +1895,16 @@ export function MainContent({
               </Button>
               <Button
                 size="sm"
+                variant="outline"
+                className="h-8 gap-1.5"
+                disabled={albumSelect.picked.length < 2}
+                onClick={() => setReleaseMatchOpen(true)}
+              >
+                <Disc3 size={13} />
+                Match as one release…
+              </Button>
+              <Button
+                size="sm"
                 variant="ghost"
                 className="h-8"
                 onClick={() => setAlbumSelect(null)}
@@ -2363,6 +2381,13 @@ export function MainContent({
                   <Layers size={14} />
                   Combine {albumSelect.picked.length} albums…
                 </ContextMenuItem>
+                <ContextMenuItem
+                  disabled={albumSelect.picked.length < 2}
+                  onClick={() => setReleaseMatchOpen(true)}
+                >
+                  <Disc3 size={14} />
+                  Match {albumSelect.picked.length} albums as one release…
+                </ContextMenuItem>
                 <ContextMenuSeparator />
                 <ContextMenuItem
                   onClick={() =>
@@ -2506,6 +2531,21 @@ export function MainContent({
         }
       />
 
+      <ReleaseMatchDialog
+        open={releaseMatchOpen && !!albumSelect}
+        libraryId={albumSelect?.libraryId ?? null}
+        picked={albumSelect?.picked ?? []}
+        onOpenChange={(o) => {
+          if (!o) setReleaseMatchOpen(false);
+        }}
+        onDone={() => {
+          // The job is queued; music-job-done refreshes the grid when it
+          // lands, so there's nothing to refresh yet.
+          setReleaseMatchOpen(false);
+          setAlbumSelect(null);
+        }}
+      />
+
       <EditCharacterNameDialog
         open={characterEdit !== null}
         onOpenChange={(o) => {
@@ -2634,6 +2674,8 @@ interface CoverCardProps {
   /** True while this card's drop-into-container move is settling — keeps it
    *  hidden so it doesn't pop back at its old spot before the grid refreshes. */
   pendingRemoval?: boolean;
+  /** A queued combine holds this album: dimmed and inert until it lands. */
+  held?: boolean;
   /** MusicBrainz match-state dot after the title (music grids, when shown
    *  outside the metadata page); null = none. */
   mbState?: string | null;
@@ -2725,6 +2767,7 @@ const CoverCard = memo(function CoverCard({
   isDragActive,
   deletingId,
   pendingRemoval,
+  held,
   mbState,
   shapeHint,
   onShapeHint,
@@ -2787,8 +2830,9 @@ const CoverCard = memo(function CoverCard({
         // layer was never repainted until a hover transform forced it —
         // grey covers that filled in on hover. The snap is cosmetic.
         className={`group grid justify-items-center rounded-md p-2 text-left ${
-          isDragging || pendingRemoval ? "pointer-events-none opacity-0" : ""
+          isDragging || pendingRemoval ? "pointer-events-none opacity-0" : held ? "pointer-events-none" : ""
         } ${drag?.isOver && isDragActive ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""}`}
+        title={held ? "Being combined — the card updates when the job lands" : undefined}
         style={{ ...drag?.style, maxWidth: size, gridRow: "span 2", gridTemplateRows: "subgrid" }}
       >
         {/* No content-visibility on the cover box (removed 2026-09-26): the
@@ -2801,6 +2845,10 @@ const CoverCard = memo(function CoverCard({
             selected
               ? "ring-2 ring-primary"
               : "ring-1 ring-foreground/10 group-hover:ring-foreground/25"
+          } ${
+            // Held by a queued combine: the art and badges dim, the spinner
+            // over them doesn't (user's call, 2026-10-20).
+            held ? "[&>*:not([data-held-spinner])]:opacity-40" : ""
           }`}
           style={
             // Artists render as circles: square box, image center-cropped.
@@ -2916,8 +2964,13 @@ const CoverCard = memo(function CoverCard({
               />
             </div>
           )}
+          {held && (
+            <div data-held-spinner className="absolute inset-0 flex items-center justify-center">
+              <Spinner className="text-primary" style={{ width: size * 0.2, height: size * 0.2 }} />
+            </div>
+          )}
         </div>
-        <div className="w-full">
+        <div className={`w-full ${held ? "opacity-40" : ""}`}>
           {isDeleting ? (
             <div className="flex items-center gap-1.5 px-1">
               <Spinner className="size-3" />

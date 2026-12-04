@@ -15,8 +15,11 @@
 //!   titles agree once punctuation and a disc tail are folded away. The
 //!   folder is decisive: one folder, one title is as sure as tags get. Merge.
 //! - `discs` — titles that differ only by a disc tail ("(CD1)", "[Disc 2]"),
-//!   or sibling subfolders of one album-ish folder (its name isn't the
-//!   artist's) sharing a title stem. Merge.
+//!   sibling subfolders of one album-ish folder (its name isn't the
+//!   artist's) sharing a title stem, or several albums in ONE album-ish
+//!   folder each tagged on a disc number of its own ("Death Magnetic" on
+//!   disc 1, "Demo Magnetic" on disc 2 — a box whose discs are titled as
+//!   their own albums). Merge.
 //! - `editions` — same artist, same title stem, an edition tail on at least
 //!   one ("(Mono)", "(Deluxe)", "Bad 25"), in separate folders. Separate
 //!   releases. Medium confidence by nature: this is also what two different
@@ -55,11 +58,13 @@ pub const VARIOUS_ARTISTS: &str = "Various Artists";
 pub(crate) struct Fact {
     pub id: i64,
     pub title: String,
-    /// album.folder_path, lowercased, forward slashes, no trailing slash.
-    pub folder: String,
-    /// The same folder as written on disk (case kept) — for a title taken
-    /// from a folder's name.
-    pub folder_raw: String,
+    /// Every folder the album's files live in — one per release, the
+    /// default release's (album.folder_path) first. A four-release album
+    /// is IN all four: a rule that reads folders sees it beside whatever
+    /// else lives in any of them (their call, 2026-10-19 — before this the
+    /// detector read album.folder_path alone, so a versions combine hid
+    /// the box set's second disc unless the box was the default).
+    pub folders: Vec<Folder>,
     pub year: Option<String>,
     /// Album-artist credit names in credit order.
     pub credits: Vec<String>,
@@ -68,6 +73,36 @@ pub(crate) struct Fact {
     pub slots: Vec<(i64, i64)>,
     /// Effective MusicBrainz release-group id (user tier, else mb).
     pub group: Option<String>,
+}
+
+/// One folder an album's files live in (a release folder).
+#[derive(Clone, Debug)]
+pub(crate) struct Folder {
+    /// Lowercased, forward slashes, no trailing slash — the comparison form.
+    pub key: String,
+    /// As written on disk (case kept), forward slashes — shown on the
+    /// review rows and opened in Explorer from them.
+    pub raw: String,
+}
+
+impl Folder {
+    pub(crate) fn new(path: &str) -> Folder {
+        Folder {
+            key: folder_key(path),
+            raw: path.replace('\\', "/").trim_end_matches('/').to_string(),
+        }
+    }
+}
+
+impl Fact {
+    /// The album's folder a rule is looking at: `key` itself, or one of
+    /// its subfolders (a box rule's parent), else the default release's.
+    fn folder_under(&self, key: &str) -> &Folder {
+        self.folders
+            .iter()
+            .find(|d| d.key == key || parent_of(&d.key) == key)
+            .unwrap_or(&self.folders[0])
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -85,10 +120,6 @@ pub struct Hint {
     /// names one (a shared main artist, or Various Artists). None = the
     /// keeper's own credit.
     pub album_artist: Option<String>,
-    /// A title for the combined album when the members' titles don't name
-    /// it — a box's discs each titled as their own album take the box
-    /// folder's name. None = the combine dialog's own title vote.
-    pub title: Option<String>,
     /// mode 'merge', when the members' discs would collide as tagged: the
     /// disc number each member's tracks take (from the folder order or the
     /// titles' disc tails), written with the combine. (album_id, disc).
@@ -270,68 +301,6 @@ fn leading_number(leaf: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// A box folder's name as an album title: the artist prefix a ripper puts
-/// first ("Buffalo Springfield - …") and the trailing bracket groups
-/// ("(2018)", "[FLAC]", "{…}") cut, separators trimmed. None when nothing
-/// readable is left.
-pub(crate) fn box_title(leaf: &str, artist_names: &[String]) -> Option<String> {
-    let mut t = leaf.trim().to_string();
-    // Trailing "(…)" / "[…]" / "{…}" groups, as many as there are.
-    loop {
-        let trimmed = t.trim_end().to_string();
-        let Some(last) = trimmed.chars().last() else { break };
-        let open = match last {
-            ')' => '(',
-            ']' => '[',
-            '}' => '{',
-            _ => break,
-        };
-        match trimmed.rfind(open) {
-            Some(i) => t = trimmed[..i].to_string(),
-            None => break,
-        }
-    }
-    // A leading artist name followed by a separator: the part before the
-    // first " - " / " – " / ": " is the artist when it IS one of the credit
-    // names, or the start of one ("Stevie Ray Vaughan" before "Stevie Ray
-    // Vaughan & Double Trouble"), or one of them is the start of it. A
-    // leading "The" is folded on both sides: a folder says "Smashing
-    // Pumpkins –" for a credit "The Smashing Pumpkins" (2026-10-18 — the
-    // prefix survived into the suggested title, which then outranked the
-    // disc names the album titles offered).
-    let lower = t.to_lowercase();
-    let word_start = |whole: &str, part: &str| {
-        whole == part || (whole.starts_with(part) && !whole[part.len()..].starts_with(|c: char| c.is_alphanumeric()))
-    };
-    let sans_the = |s: &str| s.strip_prefix("the ").map(str::trim_start).unwrap_or(s).to_string();
-    let mut cut: Option<usize> = None;
-    for sep in [" - ", " – ", " — ", ": ", "_-_"] {
-        if let Some(i) = lower.find(sep) {
-            let head = sans_the(lower[..i].trim());
-            if head.is_empty() {
-                continue;
-            }
-            let is_artist = artist_names.iter().any(|name| {
-                let n = sans_the(&name.trim().to_lowercase());
-                !n.is_empty() && (word_start(&n, &head) || word_start(&head, &n))
-            });
-            if is_artist {
-                cut = Some(i + sep.len());
-            }
-            break;
-        }
-    }
-    if let Some(i) = cut {
-        t = t[i..].to_string();
-    }
-    let cleaned = t.trim().trim_matches(|c: char| c == '-' || c == '–' || c == '_' || c == ':' || c == ' ').trim();
-    if cleaned.is_empty() || !cleaned.chars().any(|c| c.is_alphanumeric()) {
-        None
-    } else {
-        Some(cleaned.to_string())
-    }
-}
-
 fn is_various(name: &str) -> bool {
     matches!(norm_key(name).as_str(), "various artists" | "various" | "va" | "v a" | "various artist")
 }
@@ -449,7 +418,6 @@ fn make_hint(
     confidence: &str,
     reason: String,
     album_artist: Option<String>,
-    title: Option<String>,
     discs: Option<(Vec<(i64, i64)>, &str)>,
     folder: &str,
     members: &[&Fact],
@@ -487,7 +455,6 @@ fn make_hint(
         confidence,
         reason,
         album_artist,
-        title,
         disc_map,
         folder: folder.to_string(),
         member_ids: ids,
@@ -508,6 +475,10 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
     // nine from the start, with the halves' own pair hints beside it — so
     // those two kinds overlap; everything else keeps to one hint.
     let mut taken_by_a: HashSet<i64> = HashSet::new();
+    // Members of a one-folder box (A2): each is a whole disc titled as its
+    // own album, so the one whose title has editions elsewhere still pairs
+    // with them (C) — the box set's "Death Magnetic" beside the remasters.
+    let mut box_discs: HashSet<i64> = HashSet::new();
     let norm_of: HashMap<i64, String> = facts.iter().map(|f| (f.id, norm_key(&f.title))).collect();
     // The disc-less stem of a title (its own form when it has no disc tail).
     let stem_of: HashMap<i64, String> = facts
@@ -530,7 +501,9 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
     };
     let mut by_folder: HashMap<&str, Vec<&Fact>> = HashMap::new();
     for f in facts {
-        by_folder.entry(f.folder.as_str()).or_default().push(f);
+        for d in &f.folders {
+            by_folder.entry(d.key.as_str()).or_default().push(f);
+        }
     }
     let mut folders: Vec<(&str, Vec<&Fact>)> = by_folder.into_iter().filter(|(_, v)| v.len() >= 2).collect();
     folders.sort_by(|a, b| a.0.cmp(b.0));
@@ -583,8 +556,47 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
                 taken.insert(f.id);
                 taken_by_a.insert(f.id);
             }
-            hints.push(make_hint(KIND_SPLIT_FOLDER, "merge", "high", reason, artist, None, None, folder, &members));
+            hints.push(make_hint(KIND_SPLIT_FOLDER, "merge", "high", reason, artist, None, folder, &members));
         }
+
+        // ── A2. One folder, different titles, each album on its own disc ──
+        // The files' own word, as B2 reads it for subfolders: a box whose
+        // discs are tagged as different albums and ripped into one folder
+        // ("Death Magnetic" on disc 1, "Demo Magnetic" on disc 2 under the
+        // box set's folder, 2026-10-19). The scanner lifts each album to
+        // the folder its files share, so "Disc 1" / "Disc 2" subfolders
+        // never reach B2, and the titles never meet in A. Not an artist's
+        // folder: its name is none of the credit names. Whatever A took
+        // above stays taken — the rest of the folder is read on its own.
+        let rest: Vec<&Fact> = albums.iter().copied().filter(|f| !taken.contains(&f.id)).collect();
+        if rest.len() < 2 {
+            continue;
+        }
+        let leaf = norm_key(leaf_of(folder));
+        if leaf.is_empty() || rest.iter().any(|f| f.credits.iter().any(|c| norm_key(c) == leaf)) {
+            continue;
+        }
+        let own_disc: Vec<Option<i64>> = rest.iter().map(|f| single_disc(f)).collect();
+        let discs_distinct = own_disc.iter().all(|d| d.is_some())
+            && own_disc.iter().collect::<HashSet<_>>().len() == own_disc.len();
+        if !discs_distinct || distinct_groups(&rest) >= 2 {
+            continue;
+        }
+        let mut members = rest;
+        members.sort_by_key(|f| single_disc(f));
+        let discs: Vec<String> = members.iter().filter_map(|f| single_disc(f)).map(|d| d.to_string()).collect();
+        let reason = format!(
+            "{} in one folder, each on a disc number of its own ({})",
+            plural(members.len(), "album", "albums"),
+            discs.join(", ")
+        );
+        let artist = suggested_artist(&members);
+        for f in &members {
+            taken.insert(f.id);
+            taken_by_a.insert(f.id);
+            box_discs.insert(f.id);
+        }
+        hints.push(make_hint(KIND_DISCS, "merge", "high", reason, artist, None, folder, &members));
     }
 
     // ── B1. Titles that say which disc they are ───────────────────────
@@ -608,7 +620,7 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
         }
         let discs: Vec<String> = members.iter().map(|(_, d)| d.to_string()).collect();
         let reason = format!("Titles name discs {} of one set", discs.join(", "));
-        let folder = parent_of(&facts_only[0].folder).to_string();
+        let folder = parent_of(&facts_only[0].folders[0].key).to_string();
         // Files all tagged disc 1 under "(CD1)" / "(CD2)" titles: the tails
         // number them.
         let tail_numbers: Vec<Option<i64>> = members.iter().map(|(_, d)| Some(*d as i64)).collect();
@@ -616,7 +628,7 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
         for f in &facts_only {
             taken.insert(f.id);
         }
-        hints.push(make_hint(KIND_DISCS, "merge", "high", reason, None, None, discs_from_tails, &folder, &facts_only));
+        hints.push(make_hint(KIND_DISCS, "merge", "high", reason, None, discs_from_tails, &folder, &facts_only));
     }
 
     // ── B2. Sibling subfolders of one album-ish folder ────────────────
@@ -627,11 +639,13 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
         if taken.contains(&f.id) && !taken_by_a.contains(&f.id) {
             continue;
         }
-        let p = parent_of(&f.folder);
-        if !p.is_empty() {
-            by_parent.entry(p.to_string()).or_default().push(f);
+        for d in &f.folders {
+            let p = parent_of(&d.key);
+            if !p.is_empty() {
+                by_parent.entry(p.to_string()).or_default().push(f);
+            }
+            by_parent.entry(d.key.clone()).or_default().push(f);
         }
-        by_parent.entry(f.folder.clone()).or_default().push(f);
     }
     let mut parents: Vec<(String, Vec<&Fact>)> = by_parent
         .into_iter()
@@ -652,7 +666,8 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
         }
         // Two albums in one subfolder (a split pair) are one disc folder:
         // the group needs at least two distinct folders to be a box.
-        let distinct_folders: HashSet<&str> = members.iter().map(|f| f.folder.as_str()).collect();
+        let distinct_folders: HashSet<&str> =
+            members.iter().map(|f| f.folder_under(&parent).key.as_str()).collect();
         if distinct_folders.len() < 2 {
             continue;
         }
@@ -682,11 +697,16 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
             && own_disc.iter().collect::<HashSet<_>>().len() == own_disc.len();
         // Folder numbers are per FOLDER: two half-albums in "04. Episode
         // IV" share the 4.
-        let numbers: Vec<Option<i64>> =
-            members.iter().map(|f| leading_number(leaf_of(&f.folder_raw)).map(i64::from)).collect();
+        let numbers: Vec<Option<i64>> = members
+            .iter()
+            .map(|f| leading_number(leaf_of(&f.folder_under(&parent).raw)).map(i64::from))
+            .collect();
         let numbered = numbers.iter().all(|n| n.is_some()) && {
-            let by_folder: HashMap<&str, Option<i64>> =
-                members.iter().zip(&numbers).map(|(f, n)| (f.folder.as_str(), *n)).collect();
+            let by_folder: HashMap<&str, Option<i64>> = members
+                .iter()
+                .zip(&numbers)
+                .map(|(f, n)| (f.folder_under(&parent).key.as_str(), *n))
+                .collect();
             by_folder.values().collect::<HashSet<_>>().len() == by_folder.len()
         };
         let (stem, confidence, how) = if all_same {
@@ -718,19 +738,9 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
             plural(members.len(), "subfolder", "subfolders"),
             leaf_of(&parent)
         );
-        // Titles that don't agree can't name the set — the box folder can.
-        let title = if all_same {
-            None
-        } else {
-            let names: Vec<String> = members.iter().flat_map(|f| f.credits.iter().cloned()).collect();
-            let raw_leaf = members
-                .iter()
-                .map(|f| parent_of(&f.folder_raw))
-                .find(|p| !p.is_empty())
-                .map(leaf_of)
-                .unwrap_or("");
-            box_title(raw_leaf, &names)
-        };
+        // The set's title is the combine dialog's to suggest, from the
+        // members' titles alone — never the box folder's name (their call,
+        // 2026-10-19: a ripper's decoration, and the cleaner was a guess).
         // Numbered folders can number the discs when the files don't.
         let discs_from_folders = if numbered {
             disc_assignment(&members, &numbers).map(|m| (m, "the folder order"))
@@ -740,13 +750,15 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
         for f in &members {
             taken.insert(f.id);
         }
-        hints.push(make_hint(KIND_DISCS, "merge", confidence, reason, None, title, discs_from_folders, &parent, &members));
+        hints.push(make_hint(KIND_DISCS, "merge", confidence, reason, None, discs_from_folders, &parent, &members));
     }
 
     // ── C. Editions: same artist, same stem, an edition tail ──────────
     let mut by_edition: HashMap<(String, String), Vec<(&Fact, Option<String>)>> = HashMap::new();
     for f in facts {
-        if taken.contains(&f.id) {
+        // A one-folder box's discs are whole albums: the one titled like
+        // editions elsewhere is offered with them too (see box_discs).
+        if taken.contains(&f.id) && !box_discs.contains(&f.id) {
             continue;
         }
         let (stem, tail) = match edition_split(&f.title) {
@@ -763,33 +775,42 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
     edition_groups.sort_by(|a, b| a.0.cmp(&b.0));
     for ((_, _stem), members) in edition_groups {
         let facts_only: Vec<&Fact> = members.iter().map(|(f, _)| *f).collect();
-        // Separate folders only — one folder is A's case.
-        let folders: HashSet<&str> = facts_only.iter().map(|f| f.folder.as_str()).collect();
-        if folders.len() < facts_only.len() {
+        // Separate folders only — one folder is A's case. A member is in
+        // every folder it has a release in, so none may be shared.
+        let mut seen: HashSet<&str> = HashSet::new();
+        if facts_only.iter().any(|f| f.folders.iter().any(|d| !seen.insert(d.key.as_str()))) {
             continue;
         }
         if distinct_groups(&facts_only) >= 2 {
             continue;
         }
         let tails: Vec<&str> = members.iter().filter_map(|(_, t)| t.as_deref()).collect();
-        let years: HashSet<&str> = facts_only.iter().filter_map(|f| f.year.as_deref()).filter(|y| !y.is_empty()).collect();
+        let mut years: Vec<&str> = facts_only.iter().filter_map(|f| f.year.as_deref()).filter(|y| !y.is_empty()).collect();
+        years.sort_unstable();
+        years.dedup();
         let same_year = years.len() == 1 && facts_only.iter().all(|f| f.year.as_deref().is_some_and(|y| !y.is_empty()));
-        if tails.is_empty() && !same_year {
-            continue;
-        }
-        let reason = if tails.is_empty() {
-            format!("Same title and year ({}) in separate folders", years.iter().next().unwrap_or(&""))
-        } else {
+        // Same tags in separate folders used to FUSE at scan time; since
+        // 2026-10-19 (user's call) the scanner keeps them apart and this is
+        // where they're offered — likely with one year, possible otherwise
+        // (So Far Gone: 2009 and 2019 are the EP and the mixtape, two
+        // albums, which only a person can say).
+        let (confidence, reason) = if !tails.is_empty() {
             let mut shown: Vec<String> = tails.iter().map(|t| format!("“{t}”")).collect();
             shown.sort();
             shown.dedup();
-            format!("Same title with edition tails {}", shown.join(", "))
+            ("medium", format!("Same title with edition tails {}", shown.join(", ")))
+        } else if same_year {
+            ("high", format!("Same title and year ({}) in separate folders", years[0]))
+        } else if years.is_empty() {
+            ("medium", "Same title in separate folders".to_string())
+        } else {
+            ("medium", format!("Same title in separate folders ({})", years.join(", ")))
         };
-        let folder = parent_of(&facts_only[0].folder).to_string();
+        let folder = parent_of(&facts_only[0].folders[0].key).to_string();
         for f in &facts_only {
             taken.insert(f.id);
         }
-        hints.push(make_hint(KIND_EDITIONS, "versions", "medium", reason, None, None, None, &folder, &facts_only));
+        hints.push(make_hint(KIND_EDITIONS, "versions", confidence, reason, None, None, &folder, &facts_only));
     }
 
     hints
@@ -801,6 +822,34 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
 
 fn folder_key(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// The folder a member's files sit in below its album folder `under` (key
+/// form), as written on disk: "Disc 1" for a box whose disc folders the
+/// scanner folded into one album. None when the files sit in the folder
+/// itself or spread over several subfolders. Files elsewhere (another
+/// release's folder) don't count. Segments are compared case-insensitively
+/// — the key is lowercased, the dirs aren't.
+fn subfolder_of(track_dirs: &[String], under: &str) -> Option<String> {
+    let under: Vec<&str> = under.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common: Option<Vec<String>> = None;
+    for raw in track_dirs {
+        let segs: Vec<&str> = raw.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        if segs.len() < under.len() || !segs.iter().zip(&under).all(|(a, b)| a.to_lowercase() == *b) {
+            continue;
+        }
+        let rest: Vec<String> = segs[under.len()..].iter().map(|s| s.to_string()).collect();
+        common = Some(match common {
+            None => rest,
+            Some(c) => c
+                .into_iter()
+                .zip(rest)
+                .take_while(|(a, b)| a.to_lowercase() == b.to_lowercase())
+                .map(|(a, _)| a)
+                .collect(),
+        });
+    }
+    common.filter(|c| !c.is_empty()).map(|c| c.join("/"))
 }
 
 pub(crate) async fn load_facts(pool: &SqlitePool, library_id: &str) -> Result<Vec<Fact>, String> {
@@ -866,18 +915,43 @@ pub(crate) async fn load_facts(pool: &SqlitePool, library_id: &str) -> Result<Ve
             groups.insert(id, (tier, value));
         }
     }
+    // Every release's folder: a combined album lives in all of them.
+    let release_rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT ar.album_id, ar.folder_path FROM album_release ar
+         JOIN media_entry me ON me.id = ar.album_id
+         WHERE me.library_id = ? AND ar.folder_path <> ''",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut release_folders: HashMap<i64, Vec<String>> = HashMap::new();
+    for (id, path) in release_rows {
+        release_folders.entry(id).or_default().push(path);
+    }
     Ok(rows
         .into_iter()
-        .map(|(id, title, folder_path, release_date)| Fact {
-            id,
-            title,
-            folder: folder_key(&folder_path),
-            folder_raw: folder_path.replace('\\', "/").trim_end_matches('/').to_string(),
-            year: release_date.map(|d| d.chars().take(4).collect()).filter(|y: &String| !y.is_empty()),
-            credits: credits.remove(&id).unwrap_or_default(),
-            track_count: counts.get(&id).copied().unwrap_or(0),
-            slots: slots.remove(&id).unwrap_or_default(),
-            group: groups.remove(&id).map(|(_, v)| v),
+        .map(|(id, title, folder_path, release_date)| {
+            // The default release's folder first, then the others in order.
+            let mut folders = vec![Folder::new(&folder_path)];
+            let mut more = release_folders.remove(&id).unwrap_or_default();
+            more.sort();
+            for path in more {
+                let d = Folder::new(&path);
+                if !folders.iter().any(|x| x.key == d.key) {
+                    folders.push(d);
+                }
+            }
+            Fact {
+                id,
+                title,
+                folders,
+                year: release_date.map(|d| d.chars().take(4).collect()).filter(|y: &String| !y.is_empty()),
+                credits: credits.remove(&id).unwrap_or_default(),
+                track_count: counts.get(&id).copied().unwrap_or(0),
+                slots: slots.remove(&id).unwrap_or_default(),
+                group: groups.remove(&id).map(|(_, v)| v),
+            }
         })
         .collect())
 }
@@ -911,12 +985,12 @@ pub(crate) async fn refresh_hints(pool: &SqlitePool, library_id: &str) -> Result
             None => None,
         };
         sqlx::query(
-            "INSERT INTO album_shape_hint (library_id, key, kind, mode, confidence, reason, album_artist, title, disc_map, folder, member_ids)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO album_shape_hint (library_id, key, kind, mode, confidence, reason, album_artist, disc_map, folder, member_ids)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(library_id, key) DO UPDATE SET
                kind = excluded.kind, mode = excluded.mode, confidence = excluded.confidence,
                reason = excluded.reason, album_artist = excluded.album_artist,
-               title = excluded.title, disc_map = excluded.disc_map,
+               disc_map = excluded.disc_map,
                folder = excluded.folder, member_ids = excluded.member_ids",
         )
         .bind(library_id)
@@ -926,7 +1000,6 @@ pub(crate) async fn refresh_hints(pool: &SqlitePool, library_id: &str) -> Result
         .bind(&h.confidence)
         .bind(&h.reason)
         .bind(&h.album_artist)
-        .bind(&h.title)
         .bind(&disc_map)
         .bind(&h.folder)
         .bind(&members)
@@ -958,6 +1031,14 @@ pub struct ShapeMember {
     pub credits: Vec<ShapeCredit>,
     /// Folder leaf — tells same-titled members apart.
     pub folder: String,
+    /// The subfolder its files sit in below that folder ("Disc 1"), when
+    /// the scanner folded one into the album folder; None when the files
+    /// sit in the folder itself or across several subfolders.
+    pub subfolder: Option<String>,
+    /// Library-relative path of that folder line (album folder, plus the
+    /// subfolder when there is one), forward slashes — what the row's
+    /// folder link opens in Explorer.
+    pub folder_rel: String,
     pub year: Option<String>,
     pub track_count: i64,
     /// Match-state dot (music_mb::album_dot_states), when known.
@@ -982,7 +1063,6 @@ pub struct ShapeHintLite {
     pub confidence: String,
     pub reason: String,
     pub album_artist: Option<String>,
-    pub title: Option<String>,
     pub disc_map: Option<Vec<DiscAssignView>>,
     pub member_ids: Vec<i64>,
 }
@@ -991,7 +1071,7 @@ pub struct ShapeHintLite {
 /// hints were computed by the old rules, and the next read recomputes them
 /// instead of showing stale cards until a scan happens to run (seen
 /// 2026-10-18: a rule change left the old two-member Bad 25 card up).
-pub const DETECTOR_VERSION: i64 = 5;
+pub const DETECTOR_VERSION: i64 = 9;
 
 /// Hint rows are computed at scan end; a library scanned before the
 /// detector existed (or before its current rules) has none, or stale ones.
@@ -1034,9 +1114,9 @@ fn parse_disc_map(s: Option<String>) -> Option<Vec<DiscAssignView>> {
 /// smaller group (the card pill shows the first hint an album is in).
 pub(crate) async fn lite_hints(pool: &SqlitePool, library_id: &str) -> Result<Vec<ShapeHintLite>, String> {
     ensure_computed(pool, library_id).await?;
-    let rows: Vec<(String, String, String, String, String, Option<String>, Option<String>, Option<String>, String)> =
+    let rows: Vec<(String, String, String, String, String, Option<String>, Option<String>, String)> =
         sqlx::query_as(
-            "SELECT h.key, h.kind, h.mode, h.confidence, h.reason, h.album_artist, h.title, h.disc_map, h.member_ids
+            "SELECT h.key, h.kind, h.mode, h.confidence, h.reason, h.album_artist, h.disc_map, h.member_ids
              FROM album_shape_hint h
              WHERE h.library_id = ?
                AND NOT EXISTS (SELECT 1 FROM album_shape_dismiss d WHERE d.library_id = h.library_id AND d.key = h.key)",
@@ -1047,14 +1127,13 @@ pub(crate) async fn lite_hints(pool: &SqlitePool, library_id: &str) -> Result<Ve
         .map_err(|e| e.to_string())?;
     let mut out: Vec<ShapeHintLite> = rows
         .into_iter()
-        .map(|(key, kind, mode, confidence, reason, album_artist, title, disc_map, member_ids)| ShapeHintLite {
+        .map(|(key, kind, mode, confidence, reason, album_artist, disc_map, member_ids)| ShapeHintLite {
             key,
             kind,
             mode,
             confidence,
             reason,
             album_artist,
-            title,
             disc_map: parse_disc_map(disc_map),
             member_ids: serde_json::from_str(&member_ids).unwrap_or_default(),
         })
@@ -1078,9 +1157,6 @@ pub struct ShapeHintView {
     pub confidence: String,
     pub reason: String,
     pub album_artist: Option<String>,
-    /// A title for the combined album (a box folder's name), when the
-    /// members' titles can't supply one.
-    pub title: Option<String>,
     /// mode 'merge': disc numbers the members' tracks take with the
     /// combine (see Hint::disc_map). None = the discs as tagged.
     pub disc_map: Option<Vec<DiscAssignView>>,
@@ -1102,8 +1178,8 @@ pub struct ShapeHints {
 pub async fn get_album_shape_hints(state: State<'_, AppState>, library_id: String) -> Result<ShapeHints, String> {
     let pool = &state.app_db;
     ensure_computed(pool, &library_id).await?;
-    let rows: Vec<(String, String, String, String, String, Option<String>, Option<String>, Option<String>, String, String)> = sqlx::query_as(
-        "SELECT h.key, h.kind, h.mode, h.confidence, h.reason, h.album_artist, h.title, h.disc_map, h.folder, h.member_ids
+    let rows: Vec<(String, String, String, String, String, Option<String>, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT h.key, h.kind, h.mode, h.confidence, h.reason, h.album_artist, h.disc_map, h.folder, h.member_ids
          FROM album_shape_hint h
          WHERE h.library_id = ?
            AND NOT EXISTS (SELECT 1 FROM album_shape_dismiss d WHERE d.library_id = h.library_id AND d.key = h.key)",
@@ -1137,22 +1213,72 @@ pub async fn get_album_shape_hints(state: State<'_, AppState>, library_id: Strin
     for (album_id, name, artist_id) in credit_rows {
         credits_by_album.entry(album_id).or_default().push(ShapeCredit { name, artist_id });
     }
+    // Where each member's files sit: the disc subfolders the scanner folds
+    // into one album folder ("Disc 1", "Disc 2") are what tell a box's two
+    // discs apart on the review rows (their ask, 2026-10-19).
+    let member_ids: Vec<i64> = {
+        let mut v: Vec<i64> = rows
+            .iter()
+            .flat_map(|r| serde_json::from_str::<Vec<i64>>(&r.8).unwrap_or_default())
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let mut dirs_by_album: HashMap<i64, Vec<String>> = HashMap::new();
+    if !member_ids.is_empty() {
+        let marks = vec!["?"; member_ids.len()].join(",");
+        let sql = format!(
+            "SELECT me.parent_id, t.file_path FROM track t
+             JOIN media_entry me ON me.id = t.id
+             WHERE me.parent_id IN ({marks})"
+        );
+        let mut q = sqlx::query_as::<_, (i64, String)>(&sql);
+        for id in &member_ids {
+            q = q.bind(*id);
+        }
+        let track_rows = q.fetch_all(pool).await.map_err(|e| e.to_string())?;
+        for (album_id, path) in track_rows {
+            let dir = match path.rfind(['\\', '/']) {
+                Some(i) => path[..i].to_string(),
+                None => String::new(),
+            };
+            let list = dirs_by_album.entry(album_id).or_default();
+            if !list.contains(&dir) {
+                list.push(dir);
+            }
+        }
+    }
     let mut hints = Vec::with_capacity(rows.len());
-    for (key, kind, mode, confidence, reason, album_artist, title, disc_map, folder, member_ids) in rows {
+    for (key, kind, mode, confidence, reason, album_artist, disc_map, folder, member_ids) in rows {
         let ids: Vec<i64> = serde_json::from_str(&member_ids).unwrap_or_default();
         let disc_map = parse_disc_map(disc_map);
         let mut members: Vec<ShapeMember> = ids
             .iter()
             .filter_map(|id| by_id.get(id))
-            .map(|f| ShapeMember {
-                album_id: f.id,
-                title: f.title.clone(),
-                credit: f.credits.join(" · "),
-                credits: credits_by_album.remove(&f.id).unwrap_or_default(),
-                folder: leaf_of(&f.folder).to_string(),
-                year: f.year.clone(),
-                track_count: f.track_count,
-                mb_state: dots.get(&f.id).map(|s| s.to_string()),
+            .map(|f| {
+                // The member's folder the hint is about (a combined album
+                // has several), as written on disk, and the subfolder its
+                // files sit in below it when the scanner folded one in.
+                let own = f.folder_under(&folder);
+                let dirs = dirs_by_album.get(&f.id).map(Vec::as_slice).unwrap_or(&[]);
+                let subfolder = subfolder_of(dirs, &own.key);
+                let folder_rel = match &subfolder {
+                    Some(s) => format!("{}/{s}", own.raw),
+                    None => own.raw.clone(),
+                };
+                ShapeMember {
+                    album_id: f.id,
+                    title: f.title.clone(),
+                    credit: f.credits.join(" · "),
+                    credits: credits_by_album.remove(&f.id).unwrap_or_default(),
+                    folder: leaf_of(&own.raw).to_string(),
+                    subfolder,
+                    folder_rel,
+                    year: f.year.clone(),
+                    track_count: f.track_count,
+                    mb_state: dots.get(&f.id).map(|s| s.to_string()),
+                }
             })
             .collect();
         if members.len() < 2 {
@@ -1166,7 +1292,6 @@ pub async fn get_album_shape_hints(state: State<'_, AppState>, library_id: Strin
             confidence,
             reason,
             album_artist,
-            title,
             disc_map,
             folder: leaf_of(&folder).to_string(),
             member_ids: ids,
@@ -1231,8 +1356,7 @@ mod tests {
         Fact {
             id,
             title: title.to_string(),
-            folder: folder_key(folder),
-            folder_raw: folder.replace('\\', "/"),
+            folders: vec![Folder::new(folder)],
             year: if year.is_empty() { None } else { Some(year.to_string()) },
             credits: credits.iter().map(|c| c.to_string()).collect(),
             track_count: slots.len() as i64,
@@ -1243,6 +1367,27 @@ mod tests {
 
     fn slots(disc: i64, from: i64, to: i64) -> Vec<(i64, i64)> {
         (from..=to).map(|n| (disc, n)).collect()
+    }
+
+    /// The same album with a release in one more folder (a versions
+    /// combine); the first folder stays the default release's.
+    fn also_in(mut f: Fact, folder: &str) -> Fact {
+        f.folders.push(Folder::new(folder));
+        f
+    }
+
+    #[test]
+    fn subfolder_is_where_the_files_sit_below_the_album_folder() {
+        let under = "metallica/box";
+        let one = vec!["Metallica\\Box\\Disc 1".to_string()];
+        assert_eq!(subfolder_of(&one, under).as_deref(), Some("Disc 1"));
+        let both = vec!["Metallica\\Box\\Disc 1".to_string(), "Metallica\\Box\\Disc 2".to_string()];
+        assert_eq!(subfolder_of(&both, under), None);
+        let flat = vec!["Metallica\\Box".to_string()];
+        assert_eq!(subfolder_of(&flat, under), None);
+        // Another release's files, elsewhere, don't count.
+        let mixed = vec!["Metallica\\Box\\Disc 1".to_string(), "Metallica\\Remaster".to_string()];
+        assert_eq!(subfolder_of(&mixed, under).as_deref(), Some("Disc 1"));
     }
 
     #[test]
@@ -1335,6 +1480,86 @@ mod tests {
     }
 
     #[test]
+    fn one_folder_different_titles_on_their_own_discs_is_a_box() {
+        // Death Magnetic's limited box: disc 1 tagged as the album, disc 2
+        // as "Demo Magnetic", both lifted to the box folder — beside three
+        // remasters of the album in folders of their own.
+        let a = &["Metallica"];
+        let b = "Metallica/Metallica - Death Magnetic [Limited Edition Box Set] (2008) [FLAC] {00602517804609}";
+        let facts = vec![
+            fact(1, "Death Magnetic", "Metallica/Death Magnetic (Marckiii Remaster)", "2008", a, &slots(1, 1, 10)),
+            fact(2, "Death Magnetic", "Metallica/Death Magnetic (Moderus III Remaster)", "2008", a, &slots(1, 1, 10)),
+            fact(3, "Death Magnetic", b, "2008", a, &slots(1, 1, 10)),
+            fact(4, "Demo Magnetic", b, "2008", a, &slots(2, 1, 10)),
+            fact(5, "Death Magnetic", "Metallica/Death Magnetic (Red Vendetta Remaster)", "2008", a, &slots(1, 1, 10)),
+        ];
+        let hints = detect(&facts);
+        assert_eq!(hints.len(), 2, "{hints:?}");
+        let pair = hints.iter().find(|h| h.kind == KIND_DISCS).expect("the box pair");
+        assert_eq!(pair.mode, "merge");
+        assert_eq!(pair.confidence, "high");
+        assert_eq!(pair.member_ids, vec![3, 4]);
+        assert!(pair.reason.contains("(1, 2)"), "{}", pair.reason);
+        assert_eq!(pair.album_artist, None);
+        // The box set's album is still one of the editions.
+        let editions = hints.iter().find(|h| h.kind == KIND_EDITIONS).expect("the editions");
+        assert_eq!(editions.mode, "versions");
+        assert_eq!(editions.member_ids, vec![1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn a_combined_album_is_in_every_release_folder() {
+        // The four Death Magnetics combined as separate releases with a
+        // remaster as the default: the box folder is still one of the
+        // album's folders, so the demo disc there is offered against it
+        // (their ask, 2026-10-19 — "it should be able to see every release").
+        let a = &["Metallica"];
+        let b = "Metallica/Metallica - Death Magnetic [Limited Edition Box Set] (2008) [FLAC] {00602517804609}";
+        let mut dm = fact(3, "Death Magnetic", "Metallica/Death Magnetic (Marckiii Remaster)", "2008", a, &slots(1, 1, 10).repeat(4));
+        for f in ["Metallica/Death Magnetic (Moderus III Remaster)", b, "Metallica/Death Magnetic (Red Vendetta Remaster)"] {
+            dm = also_in(dm, f);
+        }
+        let facts = vec![dm, fact(4, "Demo Magnetic", b, "2008", a, &slots(2, 1, 10))];
+        let hints = detect(&facts);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        let h = &hints[0];
+        assert_eq!(h.kind, KIND_DISCS);
+        assert_eq!(h.mode, "merge");
+        assert_eq!(h.member_ids, vec![3, 4]);
+        assert_eq!(h.folder, folder_key(b));
+    }
+
+    #[test]
+    fn editions_need_every_release_folder_apart() {
+        // "Bad" with a release in the Bad 25 box folder beside "Bad 25":
+        // they share a folder, so the editions pairing stands down.
+        let a = &["Michael Jackson"];
+        let b = "Michael Jackson/Michael Jackson - Bad 25 (2012) {EICP 1541~4} [FLAC]";
+        let bad = also_in(fact(1, "Bad", "Michael Jackson/Michael Jackson - Bad (1987)", "1987", a, &slots(1, 1, 11)), b);
+        let facts = vec![bad, fact(2, "Bad 25", b, "2012", a, &slots(1, 1, 11))];
+        assert!(detect(&facts).is_empty(), "{:?}", detect(&facts));
+    }
+
+    #[test]
+    fn one_folder_different_titles_need_their_own_discs_and_an_album_folder() {
+        let a = &["Metallica"];
+        // Both on disc 1: two albums that happen to share a folder.
+        let f = "Metallica/Rips";
+        let facts = vec![
+            fact(1, "Ride the Lightning", f, "1984", a, &slots(1, 1, 8)),
+            fact(2, "Master of Puppets", f, "1986", a, &slots(1, 1, 8)),
+        ];
+        assert!(detect(&facts).is_empty(), "{:?}", detect(&facts));
+        // Discs 1 and 2, but loose in the artist's own folder.
+        let f = "Metallica";
+        let facts = vec![
+            fact(1, "Ride the Lightning", f, "1984", a, &slots(1, 1, 8)),
+            fact(2, "Master of Puppets", f, "1986", a, &slots(2, 1, 8)),
+        ];
+        assert!(detect(&facts).is_empty(), "{:?}", detect(&facts));
+    }
+
+    #[test]
     fn disc_titles_merge_even_in_separate_folders() {
         let facts = vec![
             fact(1, "All Eyez On Me (CD1)", "2Pac/All Eyez On Me/CD1", "1996", &["2Pac"], &slots(1, 1, 13)),
@@ -1364,35 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn box_title_cleans_a_folder_name() {
-        let names = vec!["Buffalo Springfield".to_string()];
-        assert_eq!(
-            box_title("Buffalo Springfield - What's That Sound - Complete Albums Collection (2018) [FLAC]", &names),
-            Some("What's That Sound - Complete Albums Collection".to_string())
-        );
-        let srv = vec!["Stevie Ray Vaughan & Double Trouble".to_string(), "The Vaughan Brothers".to_string()];
-        assert_eq!(
-            box_title("Stevie Ray Vaughan – Texas Hurricane Boxset {2014 APO} (FLAC) [16-44]", &srv),
-            Some("Texas Hurricane Boxset".to_string())
-        );
-        // A title that merely begins like the artist's name keeps its head.
-        assert_eq!(
-            box_title("Stevie Wonder - Songs", &srv),
-            Some("Stevie Wonder - Songs".to_string())
-        );
-        assert_eq!(
-            box_title("Star Wars. The Ultimate Soundtrack Collection (Sony Classical 88875167301, 2016)", &[]),
-            Some("Star Wars. The Ultimate Soundtrack Collection".to_string())
-        );
-        assert_eq!(box_title("(2018) [FLAC]", &[]), None);
-        // A leading "The" on either side doesn't keep the artist in the title.
-        let sp = vec!["The Smashing Pumpkins".to_string()];
-        assert_eq!(
-            box_title("Smashing Pumpkins – Mellon Collie and the Infinite Sadness [Virgin Records America]", &sp),
-            Some("Mellon Collie and the Infinite Sadness".to_string())
-        );
-        let doors = vec!["Doors".to_string()];
-        assert_eq!(box_title("The Doors - Perception (2006)", &doors), Some("Perception".to_string()));
+    fn leading_numbers_parse() {
         assert_eq!(leading_number("1 - Buffalo Springfield (Mono)"), Some(1));
         assert_eq!(leading_number("02. Episode II"), Some(2));
         assert_eq!(leading_number("1999"), None);
@@ -1417,7 +1614,6 @@ mod tests {
         assert_eq!(h.mode, "merge");
         assert_eq!(h.confidence, "high");
         assert_eq!(h.member_ids, vec![2, 3, 4, 5, 6]);
-        assert_eq!(h.title.as_deref(), Some("What's That Sound - Complete Albums Collection"));
     }
 
     #[test]
@@ -1434,7 +1630,6 @@ mod tests {
         let h = &hints[0];
         assert_eq!(h.kind, KIND_DISCS);
         assert_eq!(h.mode, "merge", "{}", h.reason);
-        assert_eq!(h.title.as_deref(), Some("Texas Hurricane Boxset"));
         // Disc 1 stays as it is; the others move.
         assert_eq!(h.disc_map.as_deref(), Some(&[(2, 2), (3, 3)][..]));
         assert!(h.reason.contains("folder order"), "{}", h.reason);
@@ -1465,7 +1660,6 @@ mod tests {
         let map = bx_hint.disc_map.as_ref().expect("folder numbers carried");
         assert!(map.contains(&(4, 4)), "{map:?}"); // side 2 (disc 2) → 4
         assert!(map.contains(&(5, 7)), "{map:?}"); // bonus (disc 11) → 7
-        assert_eq!(bx_hint.title.as_deref(), Some("Star Wars. The Ultimate Soundtrack Collection"));
     }
 
     #[test]
@@ -1483,12 +1677,30 @@ mod tests {
     }
 
     #[test]
-    fn same_title_different_years_without_tails_is_left_alone() {
+    fn same_title_different_years_without_tails_is_a_possible_pairing() {
+        // The scanner no longer fuses these (2026-10-19); the pairing is
+        // offered as POSSIBLE — the years disagree, and So Far Gone's two
+        // are in fact the EP and the mixtape.
         let facts = vec![
             fact(1, "So Far Gone", "Drake/So Far Gone (2009)", "2009", &["Drake"], &slots(1, 1, 17)),
             fact(2, "So Far Gone", "Drake/So Far Gone (2019)", "2019", &["Drake"], &slots(1, 1, 18)),
         ];
-        assert!(detect(&facts).is_empty());
+        let hints = detect(&facts);
+        assert_eq!(hints.len(), 1);
+        assert_eq!((hints[0].kind.as_str(), hints[0].mode.as_str(), hints[0].confidence.as_str()), (KIND_EDITIONS, "versions", "medium"));
+        assert!(hints[0].reason.contains("2009, 2019"), "{}", hints[0].reason);
+    }
+
+    #[test]
+    fn same_title_and_year_in_separate_folders_is_likely() {
+        let facts = vec![
+            fact(1, "Kid A", "Radiohead/Kid A", "2000", &["Radiohead"], &slots(1, 1, 10)),
+            fact(2, "Kid A", "Radiohead/Kid A [MFSL]", "2000", &["Radiohead"], &slots(1, 1, 10)),
+        ];
+        let hints = detect(&facts);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].confidence, "high");
+        assert_eq!(hints[0].mode, "versions");
     }
 
     #[test]

@@ -173,8 +173,10 @@ export function ReleasePicker({
             Exact, so the last row sits 16px above the footer — the same
             as the rows' side inset. Two versions = 296px, four or more =
             434px; past four the list scrolls in the body. */}
+        {/* 2xl, the width of every MusicBrainz picker (user's call,
+            2026-10-19); the height still fits the rows. */}
         <DialogContent
-          size="xl"
+          size="2xl"
           height={`${159 + Math.min(detail.releases.length, ROWS_MAX) * (ROW_PX + 1) - 1}px`}
         >
           <DialogHeader>

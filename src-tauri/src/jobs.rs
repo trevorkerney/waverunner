@@ -9,7 +9,7 @@
 //! `background_job_cancel`. Starting an id that's already running is a no-op
 //! (the caller just reattaches) — ids are `<kind>:<library>`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -29,6 +29,10 @@ pub struct JobStatus {
     pub total: usize,
     /// What's being worked on right now ("Artist — Track"), for a byline.
     pub detail: Option<String>,
+    /// Albums this job holds (a queued combine): the grid dims their cards
+    /// and keeps them out of another selection until it lands.
+    #[serde(default)]
+    pub album_ids: Vec<i64>,
 }
 
 struct Entry {
@@ -56,6 +60,13 @@ pub fn snapshot() -> Vec<JobStatus> {
 
 fn emit(app: &AppHandle) {
     let _ = app.emit("background-jobs", snapshot());
+}
+
+/// Every album some running job holds (a queued combine's picks) — the
+/// write guards refuse edits on them until the job lands.
+pub fn held_album_ids() -> HashSet<i64> {
+    let Ok(t) = table().lock() else { return HashSet::new() };
+    t.values().flat_map(|e| e.status.album_ids.iter().copied()).collect()
 }
 
 pub fn is_running(id: &str) -> bool {
@@ -97,6 +108,7 @@ pub fn start(
                     done: 0,
                     total,
                     detail: None,
+                    album_ids: Vec::new(),
                 },
                 cancel: cancel.clone(),
                 last_emit: Instant::now() - EMIT_MIN_INTERVAL,
@@ -130,6 +142,17 @@ impl JobHandle {
         if should_emit {
             emit(&self.app);
         }
+    }
+
+    /// The albums this job holds (see JobStatus::album_ids); announced.
+    pub fn hold(&self, album_ids: Vec<i64>) {
+        {
+            let Ok(mut t) = table().lock() else { return };
+            let Some(e) = t.get_mut(&self.id) else { return };
+            e.status.album_ids = album_ids;
+            e.last_emit = Instant::now();
+        }
+        emit(&self.app);
     }
 
     pub fn finish(self) {

@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/select";
 import { MATCH_LOCK_TITLE, useMatchLock } from "@/hooks/libraryRuns";
 import { loadTagFields, toEditValue, type TagFieldInfo } from "@/lib/tagFields";
-import { editableFields, FieldControl, SuggestMenu } from "./EditDialogs";
+import { editableFields, FieldControl, PrematchNote, SuggestMenu } from "./EditDialogs";
 
 /** The bulk editor: one write over every selected track. Each row is a
  *  thing to set, armed by its checkbox — the unarmed rows leave their field
@@ -85,6 +85,22 @@ export function BulkEditDialog({
   const [busy, setBusy] = useState(false);
   // A pass on the library holds every write here (the backend refuses it).
   const locked = useMatchLock(libraryId);
+  // Edits land at the pre-match tier when the library matches online and
+  // any picked track's release isn't pinned — the note says so.
+  const [prematch, setPrematch] = useState(false);
+  useEffect(() => {
+    if (!open) {
+      setPrematch(false);
+      return;
+    }
+    let cancelled = false;
+    invoke<boolean>("prematch_warning", { entityIds: trackIds })
+      .then((v) => !cancelled && setPrematch(v))
+      .catch(() => !cancelled && setPrematch(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [open, trackIds]);
   // Album suggestions as typed: existing albums of the library, picked to
   // take their album tag and album artists at once.
   const [albumOptions, setAlbumOptions] = useState<AlbumOption[]>([]);
@@ -235,6 +251,7 @@ export function BulkEditDialog({
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="-mx-1 grid content-start gap-4 px-1">
+          {prematch && <PrematchNote what="release" />}
           {row(
             "disc_number",
             "Disc number",

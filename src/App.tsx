@@ -16,6 +16,7 @@ import type { CenterFocus } from "@/components/music/MetadataCenter";
 import { collectPageState, requestPageRestore, type MetadataPageState } from "@/lib/pageState";
 import { Toaster } from "@/components/ui/sonner";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { PassGateDialog, type PassGate } from "@/components/music/PassGateDialog";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/lib/toast";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -134,6 +135,9 @@ function App() {
   // from the registry. The sidebar draws a line per job; the waveform preload
   // also has a progress window the user can minimize and reattach to.
   const backgroundJobs = useBackgroundJobs();
+  // The pass gate: a matching pass asked for while the library still owes
+  // fingerprints (see PassGateDialog). Set by the open-match handler.
+  const [passGate, setPassGate] = useState<PassGate | null>(null);
   const wavePreloadJob = backgroundJobs.find((j) => j.kind === "waveform-preload") ?? null;
   const [wavePreloadOpen, setWavePreloadOpen] = useState(false);
   useEffect(() => {
@@ -1472,9 +1476,28 @@ function App() {
       if (lib) void runs.rescan(lib);
     };
     const onOpenMatch = (e: Event) => {
-      const libraryId = (e as CustomEvent).detail?.libraryId as string | undefined;
-      const lib = libraries.find((l) => l.id === libraryId);
-      if (lib) void runs.startMatch(lib);
+      const detail = (e as CustomEvent).detail as { libraryId?: string; force?: boolean } | undefined;
+      const lib = libraries.find((l) => l.id === detail?.libraryId);
+      if (!lib) return;
+      // `force` = the gate's own "Run now" (or the queued line's): no
+      // second asking.
+      if (detail?.force) {
+        void runs.startMatch(lib);
+        return;
+      }
+      // The pass gate (their call, 2026-10-20): owed fingerprints ask
+      // first, the job running or stopped alike. The estimate is one
+      // query; an error just lets the pass through.
+      void invoke<{ to_fingerprint: number; to_look_up: number; running: boolean }>(
+        "acoustid_estimate",
+        { libraryId: lib.id },
+      )
+        .then((est) => {
+          const owed = est.to_fingerprint + est.to_look_up;
+          if (owed > 0 || est.running) setPassGate({ library: lib, owed });
+          else void runs.startMatch(lib);
+        })
+        .catch(() => void runs.startMatch(lib));
     };
     window.addEventListener("waverunner:open-rescan", onOpenRescan);
     window.addEventListener("waverunner:open-match", onOpenMatch);
@@ -2203,6 +2226,30 @@ function App() {
       unlisten.then((fn) => fn());
     };
   }, [invalidateCache, refreshMusicCountsFor]);
+
+  // A queued combine landed (or failed) behind its sidebar line (user's
+  // call, 2026-10-19): the same refresh a scan landing gets, so the folded
+  // cards leave the grid; a failure is a persistent toast naming the job,
+  // since the dialog that started it closed on the click.
+  const afterLibraryChangedRef = useRef(afterLibraryChanged);
+  afterLibraryChangedRef.current = afterLibraryChanged;
+  const librariesRef = useRef(libraries);
+  librariesRef.current = libraries;
+  useEffect(() => {
+    const unDone = listen<{ libraryId: string; label: string }>("music-job-done", (event) => {
+      const lib = librariesRef.current.find((l) => l.id === event.payload.libraryId);
+      if (lib) afterLibraryChangedRef.current(lib);
+    });
+    const unFailed = listen<{ libraryId: string; label: string; error: string }>("music-job-failed", (event) => {
+      toast.error(`${event.payload.label} failed: ${event.payload.error}`);
+      const lib = librariesRef.current.find((l) => l.id === event.payload.libraryId);
+      if (lib) afterLibraryChangedRef.current(lib);
+    });
+    return () => {
+      unDone.then((fn) => fn());
+      unFailed.then((fn) => fn());
+    };
+  }, []);
 
   // A play just crossed the scrobble threshold — relay to the window event
   // the self-fetching pages listen on, so visible play counts tick without a
@@ -3219,10 +3266,12 @@ function App() {
           if (!o) setWavePreloadOpen(false);
         }}
       >
-        {/* Static: 16 + 20 title + 8 + 20 count + 16 + 16 detail + 16 + 8
-            bar + 16 + 68 footer = 204px. The detail line keeps its slot
+        {/* Static: 16 + 20 title + 8 + 20 count + 8 + 16 detail + 16 + 8
+            bar + 16 + 68 footer = 196px. The detail line sits in the header
+            under the count (8px, not a 16px column gap on each side — the
+            empty slot read as dead space, 2026-10-24) and keeps its slot
             when empty so the bar never moves. */}
-        <DialogContent height="12.75rem">
+        <DialogContent height="12.25rem">
           <DialogHeader>
             <DialogTitle>Preloading waveforms</DialogTitle>
             <DialogDescription>
@@ -3230,8 +3279,8 @@ function App() {
                 ? `${wavePreloadJob.done} of ${wavePreloadJob.total} tracks — already-cached tracks fly by.`
                 : "Starting…"}
             </DialogDescription>
+            <p className="min-h-4 truncate text-xs text-muted-foreground/80">{wavePreloadJob?.detail ?? ""}</p>
           </DialogHeader>
-          <p className="min-h-4 truncate text-xs text-muted-foreground/80">{wavePreloadJob?.detail ?? ""}</p>
           <div className="h-2 shrink-0 overflow-hidden rounded bg-muted">
             <div
               className="h-full bg-primary transition-[width]"
@@ -3258,6 +3307,20 @@ function App() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {/* The pass gate — see PassGateDialog; opened by the open-match
+          handler when the library still owes fingerprints. */}
+      <PassGateDialog
+        gate={passGate}
+        job={
+          passGate
+            ? backgroundJobs.find(
+                (j) => j.kind === "acoustid-fingerprint" && j.library_id === passGate.library.id,
+              ) ?? null
+            : null
+        }
+        onClose={() => setPassGate(null)}
+        onRunNow={(lib) => void runs.startMatch(lib)}
+      />
       <Toaster position="top-center" />
     </div>
   );

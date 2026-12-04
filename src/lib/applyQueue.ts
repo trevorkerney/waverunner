@@ -29,6 +29,13 @@ export interface QueuedApply {
   label: string;
   target: ApplyTarget;
   run: () => Promise<void>;
+  /** False: the page patches itself (`onApplied`) — no drain refresh, no
+   *  settle lock; the page schedules a silent refetch later. The settled
+   *  hide still applies until that refetch lands. Default true. (Ignore
+   *  first, then every decision button, 2026-10-20: their ask.) */
+  refresh?: boolean;
+  /** Runs after `run` succeeds: the page's in-place patch. */
+  onApplied?: () => void;
 }
 
 interface Snapshot {
@@ -102,6 +109,8 @@ export function applyQueueHas(libraryId: string): boolean {
 }
 
 let pumping = false;
+/** Libraries with a landed apply that wants the drain refresh. */
+const refreshDue = new Set<string>();
 async function pump() {
   if (pumping) return;
   pumping = true;
@@ -112,8 +121,16 @@ async function pump() {
       emit();
       try {
         await item.run();
-        // Stays hidden until the page's refresh shows it gone for real.
+        item.onApplied?.();
+        // Stays hidden until a refresh that STARTED after this lands —
+        // an in-place item too (2026-10-20): its patch removed the card,
+        // but a refresh already in flight carries the data from before
+        // the apply and would put the card back for the beat until the
+        // next refresh ("went away, came back for 4 s, went away").
         settled = [...settled, { ...item, settledAt: performance.now() }];
+        if (item.refresh !== false) {
+          refreshDue.add(item.libraryId);
+        }
       } catch (e) {
         // The card comes back (it's no longer hidden once the item leaves)
         // and the error names the decision it was for.
@@ -123,11 +140,13 @@ async function pump() {
       runningId = null;
       emit();
       // The page refreshes off this, once per library, when its last item
-      // lands — not once per item.
+      // lands — not once per item. `refresh` false = every landed item
+      // patched the page itself; nothing to refetch.
       if (!items.some((i) => i.libraryId === item.libraryId)) {
+        const refresh = refreshDue.delete(item.libraryId);
         window.dispatchEvent(
           new CustomEvent("waverunner:apply-queue-drained", {
-            detail: { libraryId: item.libraryId },
+            detail: { libraryId: item.libraryId, refresh },
           }),
         );
       }

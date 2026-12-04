@@ -20,6 +20,7 @@ import {
 import { TrackEditDialog, ArtistEditDialog, SplitArtistDialog } from "./EditDialogs";
 import { MatchDialog, MbStatusChip } from "./MatchDialog";
 import { NoteBlock } from "../NoteBlock";
+import { useHeldAlbums } from "@/lib/backgroundJobs";
 import { Users } from "lucide-react";
 import type { MusicMember } from "../../types";
 
@@ -197,6 +198,8 @@ export function ArtistDetailPage({
   // List view: per-release full details (tracks, type, genres), fetched when
   // the view is first shown and rebuilt after edits (detail changes).
   const [releaseDetails, setReleaseDetails] = useState<Map<number, MusicAlbumDetail> | null>(null);
+  // Albums a queued combine holds: their blocks dim and go inert.
+  const heldAlbums = useHeldAlbums();
   // Detail view: which release each multi-release album's block shows —
   // the album page's picker, per block. Unpicked = the default release.
   // (Hooks live up here, ABOVE the loading early-return.)
@@ -417,6 +420,8 @@ export function ArtistDetailPage({
   // One release block in detail view: cover + album-page details + track
   // rows. Shared between own releases and (credit-filtered) appears-on.
   const renderReleaseBlock = (album: MusicAlbumCard, onlyCredited: boolean) => {
+              // A queued combine holds it: dimmed and inert until the job lands.
+              const isHeld = heldAlbums.has(album.id);
               const d = releaseDetails?.get(album.id) ?? null;
               const release = d ? shownRelease(d) : null;
               // The block shows its picked release (default until picked) —
@@ -430,7 +435,11 @@ export function ArtistDetailPage({
                 : 0;
               const shownTracks = blockTracks(album, onlyCredited);
               return (
-                <section key={album.id}>
+                <section
+                  key={album.id}
+                  className={isHeld ? "pointer-events-none opacity-40" : undefined}
+                  title={isHeld ? "Being combined — updates when the job lands" : undefined}
+                >
                   <div className="flex items-center gap-5">
                     {/* Right-click the art: the covers menu for the album's
                         DEFAULT release (this view pins the default). */}

@@ -39,6 +39,12 @@ export interface PendingPassBuckets {
   /** Items whose last request failed — the pass retries them, and they
    *  stay listed until one goes through (or is settled by hand). */
   failedRequests: number;
+  /** Not-found / uncertain albums whose tracks' fingerprints have answered
+   *  since the pass last heard them — the next pass re-examines them. */
+  fingerprintAlbums: number;
+  /** Unmatched albums the running fingerprint job hasn't finished — a pass
+   *  now leaves them for the next one. Said, not counted as work. */
+  waitingFingerprints: number;
 }
 
 /** One item whose MusicBrainz request failed on its last try (user's call,
@@ -62,7 +68,8 @@ export function passItemCount(pass: PendingPassRow[], buckets: PendingPassBucket
     pass.length +
     (buckets.uncheckedAlbums > 0 ? 1 : 0) +
     (buckets.uncheckedArtists > 0 ? 1 : 0) +
-    (buckets.failedRequests > 0 ? 1 : 0)
+    (buckets.failedRequests > 0 ? 1 : 0) +
+    (buckets.fingerprintAlbums > 0 ? 1 : 0)
   );
 }
 
@@ -70,7 +77,13 @@ export function passItemsLabel(n: number): string {
   return `${n} ${n === 1 ? "item" : "items"} queued for the next matching pass`;
 }
 
-const NO_BUCKETS: PendingPassBuckets = { uncheckedAlbums: 0, uncheckedArtists: 0, failedRequests: 0 };
+const NO_BUCKETS: PendingPassBuckets = {
+  uncheckedAlbums: 0,
+  uncheckedArtists: 0,
+  failedRequests: 0,
+  fingerprintAlbums: 0,
+  waitingFingerprints: 0,
+};
 
 interface PendingSnapshot {
   pass: PendingPassRow[];
@@ -98,10 +111,13 @@ function fetchPending(libraryId: string): Promise<PendingSnapshot> {
   const p = (async () => {
     const [pass, ms, ls, failures] = await Promise.all([
       invoke<PendingPassRow[]>("get_pending_pass", { libraryId }),
-      invoke<{ unchecked: number; unchecked_artists: number; failed_requests: number }>(
-        "music_match_state",
-        { libraryId },
-      ),
+      invoke<{
+        unchecked: number;
+        unchecked_artists: number;
+        failed_requests: number;
+        fingerprint_albums: number;
+        waiting_fingerprints: number;
+      }>("music_match_state", { libraryId }),
       invoke<Record<string, string>>("get_library_settings", { libraryId }),
       invoke<FetchFailureRow[]>("get_fetch_failures", { libraryId }),
     ]);
@@ -113,6 +129,8 @@ function fetchPending(libraryId: string): Promise<PendingSnapshot> {
             uncheckedAlbums: ms.unchecked,
             uncheckedArtists: ms.unchecked_artists,
             failedRequests: ms.failed_requests,
+            fingerprintAlbums: ms.fingerprint_albums ?? 0,
+            waitingFingerprints: ms.waiting_fingerprints ?? 0,
           }
         : NO_BUCKETS,
       failures: online ? failures : [],
@@ -172,11 +190,15 @@ export function usePendingWork(libraryId: string | null) {
     const unScan = listen<{ state: string }>("scan-state", (e) => {
       if (e.payload.state !== "started") void refetch();
     });
+    // The fingerprint job ending clears the "still being fingerprinted"
+    // line (counted only while it runs) and can add re-check work.
+    const unPrints = listen("acoustid-done", () => void refetch());
     return () => {
       window.removeEventListener("waverunner:pending-work-changed", onDom);
       window.removeEventListener("waverunner:library-rescanned", onDom);
       unEnrich.then((fn) => fn());
       unScan.then((fn) => fn());
+      unPrints.then((fn) => fn());
     };
   }, [refetch]);
   return { pass, buckets, failures, passItems: passItemCount(pass, buckets), refetch };

@@ -20,7 +20,7 @@ import { useMatchLock } from "@/hooks/libraryRuns";
 import { FadeIn, SkeletonRows, useSkeletonDelay } from "../ui/skeleton";
 import { fmtTrackTime, fmtAlbumRuntime } from "./musicQueue";
 import { DiscographyBrowser, type ArtistGroup, type BrowseRow } from "./DiscographyBrowser";
-import { GroupReleaseBrowser, type GroupRelease } from "./GroupReleaseBrowser";
+import { GroupReleaseBrowser, type GroupRelease, type ReleaseResolveInfo } from "./GroupReleaseBrowser";
 import { MBID_RE, looksLikeMbRef } from "./mbRef";
 import type { MusicAlbumDetail, MusicRelease } from "../../types";
 import {
@@ -64,6 +64,10 @@ export interface MbStatus {
   /** The release's tracks with no counterpart here. */
   gap_mb: number;
   searched_not_found: boolean;
+  /** Artists: credited albums carrying a group match, and whether the pass
+   *  still has matched evidence to walk for this name. */
+  matched_albums: number;
+  evidence_left: boolean;
   /** User said "stop counting this" — named explicitly, not just unmatched. */
   ignored: boolean;
   /** Albums: releases of the card holding their own pinned pressing / total
@@ -188,6 +192,15 @@ export function mbStateOf(s: MbStatus | null): {
   // The album is known but this version isn't pinned to a pressing.
   if (s.release_group_id)
     return { state: "partial", label: "Release group matched · Unknown release" };
+  // An unidentified artist with a matched album: the pass derives ids from
+  // matched credits, so say where that stands (their ask, 2026-10-20)
+  // instead of a bare "not matched" beside a green album.
+  if (s.kind === "artist" && s.matched_albums > 0) {
+    const albums = `${s.matched_albums} ${s.matched_albums === 1 ? "album" : "albums"} matched`;
+    return s.evidence_left
+      ? { state: "partial", label: `${albums} · the next matching pass checks its credits for this name` }
+      : { state: "none", label: `Not matched · ${albums}, crediting other names` };
+  }
   if (s.searched_not_found) return { state: "notfound", label: "Searched, not found" };
   return { state: "none", label: s.kind === "album" ? "Release group unknown" : "Not matched" };
 }
@@ -398,6 +411,68 @@ export function MatchDialog({
   // The release picker's list — fetched whenever the dialog is open on a
   // group-matched album (and refetched if an apply/unmatch changes the group).
   const groupId = kind === "album" ? (status?.release_group_id ?? null) : null;
+  // The pass's verdict on this version's releases (music_mb release
+  // resolution, 2026-10-20): which fit the files by structure and prints.
+  // 'equivalent' = identical track lists, so the pick is one click; the
+  // list leads with those rows and each carries its count.
+  const [resolve, setResolve] = useState<ReleaseResolveInfo | null>(null);
+  useEffect(() => {
+    if (!open || kind !== "album" || !groupId || status?.mbid) {
+      setResolve(null);
+      return;
+    }
+    let stale = false;
+    invoke<ReleaseResolveInfo | null>("mb_release_resolve", {
+      albumId: entityId,
+      releaseDbId: releaseId ?? null,
+    })
+      .then((r) => {
+        // Any verdict with a field shows — including one the person
+        // unmatched ('declined') and the field behind a pass pin ('pinned'):
+        // the fits are what they are whatever happened since.
+        if (!stale) setResolve(r && r.candidates.length > 0 ? r : null);
+      })
+      .catch(() => {
+        if (!stale) setResolve(null);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [open, kind, entityId, releaseId, groupId, status?.mbid]);
+  // "Judge by fingerprint": the pass's judgement on demand for a version
+  // it never judged (a tag pin that was unmatched, a library older than
+  // the stage) — a few requests, stored, never pinned.
+  const [judging, setJudging] = useState(false);
+  const judgeReleases = async () => {
+    setJudging(true);
+    try {
+      const r = await invoke<ReleaseResolveInfo | null>("mb_release_judge", {
+        albumId: entityId,
+        releaseDbId: releaseId ?? null,
+      });
+      setResolve(r && r.candidates.length > 0 ? r : null);
+      if (!r || r.candidates.length === 0) toast.info("No release of this group fits your files.");
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setJudging(false);
+    }
+  };
+  const fitMap = useMemo(() => {
+    if (!resolve) return undefined;
+    return Object.fromEntries(resolve.candidates.map((c) => [c.release_id, c]));
+  }, [resolve]);
+  // The judged releases first, in the pass's order (exact fits, then by
+  // hits, then official/oldest); the rest of the group after.
+  const pickerReleases = useMemo(() => {
+    if (!groupReleases || !resolve) return groupReleases;
+    const order = new Map(resolve.candidates.map((c, i) => [c.release_id, i]));
+    const judged = groupReleases
+      .filter((r) => order.has(r.release_id))
+      .sort((a, b) => (order.get(a.release_id) ?? 0) - (order.get(b.release_id) ?? 0));
+    const rest = groupReleases.filter((r) => !order.has(r.release_id));
+    return [...judged, ...rest];
+  }, [groupReleases, resolve]);
   // Discography browsing: album unmatched but a credited artist IS matched.
   // Identified credits are the browse targets; "All" unions their pages
   // (a joint album may sit under either member).
@@ -819,8 +894,9 @@ export function MatchDialog({
     setBusy("unmatch");
     try {
       if (releaseStage) {
+        // No toast (their call, 2026-10-21): the status line flipping to
+        // "Unknown release" and the picker appearing say it.
         await invoke("mb_unmatch_release", { entityId, releaseDbId: releaseId ?? null });
-        toast.success("Release unmatched — the album match stays. Pick a release below.");
       } else {
         await invoke("mb_unmatch_entity", { kind, entityId });
         toast.success("Match forgotten and its changes reverted.");
@@ -884,9 +960,12 @@ export function MatchDialog({
           scrolling body at the same size, as skeleton rows first. Albums
           carry the most (status, your tracks, chips, filters, list, paste
           row); tracks the least. */}
+      {/* 2xl, like the match-as-one-release and combine dialogs (user's
+          call, 2026-10-19: one width for every MusicBrainz picker); the
+          album kind takes their height too. */}
       <DialogContent
-        width="38rem"
-        height={kind === "album" ? "40rem" : kind === "artist" ? "36rem" : "30rem"}
+        size="2xl"
+        height={kind === "album" ? "xl" : kind === "artist" ? "36rem" : "30rem"}
       >
         <DialogHeader>
           <DialogTitle>Match {kind} to MusicBrainz</DialogTitle>
@@ -1380,12 +1459,46 @@ export function MatchDialog({
                 Releases of this album on MusicBrainz — pick the one your files are. Applying it
                 brings its track list and credits.
               </p>
+              {/* What the pass worked out from the prints (see
+                  mb_release_resolve): identical pressings are a one-click
+                  pick; a ranked set says how far each fits. */}
+              {resolve ? (
+                <p className="px-1 text-[11px] text-primary">
+                  {resolve.kind === "equivalent"
+                    ? `The matching pass narrowed this to ${resolve.candidates.length} releases with identical track lists — any of them gives the same tracks and credits; the earliest official one is first.`
+                    : resolve.kind === "assumed"
+                      ? `The matching pass assumed the current release from ${resolve.candidates.length} with identical track lists — the same tracks and credits whichever; pick another here if you know which one your files are.`
+                    : resolve.kind === "pinned" || resolve.kind === "declined"
+                      ? `By fingerprint, ${resolve.candidates.length} ${resolve.candidates.length === 1 ? "release fits" : "releases fit"} your files — listed first, each with how many tracks the prints place on it.`
+                      : `The matching pass narrowed this to ${resolve.candidates.length} ${resolve.candidates.length === 1 ? "release that fits" : "releases that fit"} your files — listed first, each with how many tracks the fingerprints place on it.`}
+                </p>
+              ) : (
+                // Never judged (a tag pin that was unmatched, an album
+                // matched before the stage existed): judge it now — a few
+                // requests, the verdict stored like the pass's.
+                <div className="flex items-center gap-2 px-1">
+                  <p className="text-[11px] text-muted-foreground">
+                    The matching pass hasn't judged these releases against your files' fingerprints.
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 shrink-0 gap-1.5 px-2 text-xs"
+                    disabled={judging || held}
+                    onClick={() => void judgeReleases()}
+                  >
+                    {judging && <Spinner className="size-3" />}
+                    Judge by fingerprint
+                  </Button>
+                </div>
+              )}
               {/* Filters and the windowed list — its own component, keyed
                   on the group so another group starts unfiltered (see
                   GroupReleaseBrowser). */}
               <GroupReleaseBrowser
                 key={groupId}
-                releases={groupReleases}
+                releases={pickerReleases}
+                fit={fitMap}
                 loading={loadingReleases}
                 mbBusy={mbBusy}
                 currentId={status?.mbid ?? null}

@@ -347,7 +347,20 @@ function ModalStackProvider({ children }: { children: React.ReactNode }) {
       openedAtRef.current = performance.now()
       return
     }
-    if (phase !== "idle") return
+    // Mid-morph re-declares. Through the fade-out the change-over reads the
+    // latest declaration itself, at its resize step. After that step the
+    // content is still invisible or fading in, so a declaration landing
+    // then — a content-measuring dialog whose first renders ran past the
+    // fade-out (the dev build takes a few hundred ms over a big combine)
+    // — is folded into the motion under way: the frame retargets its
+    // transition instead of settling and then morphing a second time
+    // (2026-10-20: the combine dialog opened from the review list moved
+    // twice).
+    if (phase === "out") return
+    if (phase === "resize" || phase === "in") {
+      if (applied.width !== declared.width || applied.height !== declared.height) setApplied(declared)
+      return
+    }
     if (applied.width === declared.width && applied.height === declared.height) return
     if (reduced || performance.now() - openedAtRef.current < OPEN_GRACE_MS) {
       setApplied(declared)
@@ -434,8 +447,11 @@ function ModalStackProvider({ children }: { children: React.ReactNode }) {
                 width: size ? `min(${size.width}, calc(100vw - 3rem))` : undefined,
                 height: size?.height ? `min(${size.height}, calc(100vh - 6rem))` : undefined,
                 maxHeight: "calc(100vh - 6rem)",
+                // Kept through the fade-in too: a size folded in late (see
+                // the re-declare effect) animates rather than snapping
+                // under content that is already partly visible.
                 transition:
-                  phase === "resize"
+                  phase === "resize" || phase === "in"
                     ? `width ${RESIZE_MS}ms ease-in-out, height ${RESIZE_MS}ms ease-in-out`
                     : undefined,
               }}

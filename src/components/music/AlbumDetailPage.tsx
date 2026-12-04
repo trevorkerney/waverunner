@@ -6,6 +6,7 @@ import { Play, Disc3, Pencil, ListPlus, ListStart, ListEnd, ListChecks, HardDriv
 import { RenameDialog } from "../RenameDialog";
 import { Spinner } from "../ui/spinner";
 import { Skeleton, useSkeletonDelay } from "../ui/skeleton";
+import { useHeldAlbums } from "@/lib/backgroundJobs";
 import { MusicAlbumDetail, MusicRelease, MusicQueueItem, MusicTrack } from "../../types";
 import {
   ContextMenu,
@@ -109,6 +110,10 @@ export function AlbumDetailPage({
   onEnqueue,
 }: AlbumDetailPageProps) {
   const [detail, setDetail] = useState<MusicAlbumDetail | null>(null);
+  // A queued combine holds this album (user's call, 2026-10-19): a banner,
+  // and the page beneath it goes inert until the job lands. The backend
+  // refuses its edits meanwhile too, so this is the courtesy, not the lock.
+  const isHeld = useHeldAlbums().has(entryId);
   // Per-library "hide MusicBrainz outside the center" (center map toggle).
   const mbHidden = useMbHidden(detail?.library_id);
   // A pass on this library holds the page's own writes (re-check, disc
@@ -196,6 +201,12 @@ export function AlbumDetailPage({
   const handleSaved = () => {
     setReloadKey((k) => k + 1);
     onMetadataChanged?.();
+    // A track or album edit is a library change like a scan landing: the
+    // shape hints were recomputed behind it (every edit's scoped rescan
+    // ends with a refresh), and the surfaces showing them — the Suggested
+    // combines dialog, the card pills — reload on this signal, as the
+    // Tracks page and the pass queue already do (their find, 2026-10-20).
+    window.dispatchEvent(new Event("waverunner:library-rescanned"));
   };
 
   // A metadata-center apply/undo (or rescan) landed while this page is open —
@@ -263,6 +274,15 @@ export function AlbumDetailPage({
     () => orderedIds.filter((id) => selectedIds.has(id)),
     [orderedIds, selectedIds],
   );
+  // The bulk editor edits the tracks it was OPENED on — its own copy of the
+  // selection, so nothing that clears the page's selection meanwhile can
+  // empty the dialog under the person (a click on its own labels did,
+  // 2026-10-20).
+  const [bulkIds, setBulkIds] = useState<number[]>([]);
+  const openBulk = () => {
+    setBulkIds(selectedInOrder);
+    setBulkOpen(true);
+  };
 
   /** Row click: plain selects just this row; Ctrl/Cmd toggles it; Shift
    *  selects the run from the anchor to it. */
@@ -317,7 +337,19 @@ export function AlbumDetailPage({
     onPlayQueue(queueFromRelease(detail, release), index);
   };
   return (
-    <div className="px-6 pb-8">
+    // Held: everything but the banner (the first child) dims and ignores
+    // the pointer — one wrapper, no restructuring of the page below.
+    <div
+      className={`px-6 pb-8 ${
+        isHeld ? "[&>*:not(:first-child)]:pointer-events-none [&>*:not(:first-child)]:opacity-50" : ""
+      }`}
+    >
+      {isHeld && (
+        <div className="mt-4 flex items-center gap-2 rounded-md border border-primary/25 bg-primary/5 px-3 py-1.5 text-xs">
+          <Spinner className="size-3" />
+          This album is being combined. The page updates when the job lands; edits wait until then.
+        </div>
+      )}
       {/* Header */}
       <div className="flex items-end gap-5 py-6">
         {/* Right-click the art: the covers menu for the ACTIVE release. */}
@@ -509,24 +541,27 @@ export function AlbumDetailPage({
       {selectedIds.size >= 2 && (
         <div className="mb-2 flex items-center gap-3 rounded-md border border-primary/25 bg-primary/5 px-3 py-1.5 text-xs">
           <SquareCheckBig size={13} className="shrink-0 text-primary" />
-          <span className="min-w-0 flex-1 truncate">
+          {/* translate-y-px on the text pieces: the glyphs ride a pixel high
+              in their line box (font metrics), so with the icons centred the
+              words read as high (user's call, 2026-10-20). */}
+          <span className="min-w-0 flex-1 translate-y-px truncate">
             {selectedIds.size} of {orderedIds.length} tracks selected
           </span>
           <button
             type="button"
             disabled={locked}
             title={locked ? MATCH_LOCK_TITLE : undefined}
-            onClick={() => setBulkOpen(true)}
+            onClick={openBulk}
             className="flex shrink-0 items-center gap-1 underline underline-offset-2 hover:text-foreground disabled:opacity-40"
           >
             <Pencil size={12} />
-            Edit {selectedIds.size} tracks…
+            <span className="translate-y-px">Edit {selectedIds.size} tracks…</span>
           </button>
           {selectedIds.size < orderedIds.length && (
             <button
               type="button"
               onClick={() => setSelectedIds(new Set(orderedIds))}
-              className="shrink-0 underline underline-offset-2 hover:text-foreground"
+              className="shrink-0 translate-y-px underline underline-offset-2 hover:text-foreground"
             >
               Select all
             </button>
@@ -537,6 +572,8 @@ export function AlbumDetailPage({
               setSelectedIds(new Set());
               setSelectedTrackId(null);
             }}
+            // No nudge: the X is centred on the strip as measured, and a
+            // pixel down read as too low (tried 2026-10-20).
             className="flex shrink-0 items-center gap-1 text-muted-foreground hover:text-foreground"
             title="Clear selection"
           >
@@ -686,7 +723,7 @@ export function AlbumDetailPage({
                       </ContextMenuItem>
                     )}
                     {inBulk ? (
-                      <ContextMenuItem onClick={() => setBulkOpen(true)}>
+                      <ContextMenuItem onClick={openBulk}>
                         <Pencil size={14} />
                         Edit {selectedIds.size} tracks…
                       </ContextMenuItem>
@@ -747,7 +784,7 @@ export function AlbumDetailPage({
       />
       <BulkEditDialog
         libraryId={detail.library_id}
-        trackIds={selectedInOrder}
+        trackIds={bulkIds}
         releases={detail.releases.map((r) => ({
           id: r.id,
           label: r.label,

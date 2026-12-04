@@ -407,7 +407,7 @@ async fn album_intents(pool: &SqlitePool, ctx: &Ctx, album_id: i64, notes: &mut 
     // holds something different (a rename, MusicBrainz's group title).
     // Missing tag tier = unknown = push, and the per-file diff decides.
     let tag = crate::music_edit::tier_values(pool, album_id, crate::music_edit::TIER_TAG).await?;
-    let user = crate::music_edit::tier_values(pool, album_id, crate::music_mb::TIER_USER).await?;
+    let user = crate::music_edit::user_overrides(pool, album_id).await?;
     let differs = |field: &str, resolved: &str| tag.get(field).map(|t| t != resolved).unwrap_or(true);
 
     let mut default_only = Vec::new();
@@ -462,7 +462,7 @@ async fn track_intents(pool: &SqlitePool, ctx: &Ctx, track_id: i64) -> Result<Ve
         let t = tiers.get(def.key).cloned().unwrap_or_default();
         // A field no tier says anything about is left alone — only an
         // explicit value (even an explicit "") is an intent.
-        if t.0.is_none() && t.1.is_none() && t.2.is_none() {
+        if t.0.is_none() && t.1.is_none() && t.2.is_none() && t.3.is_none() {
             continue;
         }
         let eff = crate::music_edit::effective(&t);

@@ -14,6 +14,7 @@ import { Switch } from "@/components/ui/switch";
 import { Spinner } from "@/components/ui/spinner";
 import { Skeleton, useHandoff } from "@/components/ui/skeleton";
 import { setTagWritingLocal } from "@/lib/tagWriting";
+import { MatchModeCards, type MatchMode } from "@/components/MatchModeCards";
 
 /** One setting row's stand-in while the settings load. */
 function RowSkeleton() {
@@ -48,6 +49,10 @@ export function LibrarySettingsDialog({
   // default — touching files is a choice made once, per library.
   const [tagWriting, setTagWriting] = useState(false);
   const [savedTagWriting, setSavedTagWriting] = useState(false);
+  // Music only: the pass's bar for deciding alone (see MatchModeCards).
+  // Absent row = careful, the one library that predates the setting.
+  const [matchMode, setMatchMode] = useState<MatchMode>("careful");
+  const [savedMatchMode, setSavedMatchMode] = useState<MatchMode>("careful");
   const [saving, setSaving] = useState(false);
   // Skeleton rows after 500ms, then the hand-off.
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -70,6 +75,9 @@ export function LibrarySettingsDialog({
         const tw = ls["tag_writing"] === "on";
         setTagWriting(tw);
         setSavedTagWriting(tw);
+        const mm: MatchMode = ls["match_mode"] === "quick" ? "quick" : "careful";
+        setMatchMode(mm);
+        setSavedMatchMode(mm);
       } catch (e) {
         toast.error(String(e));
       } finally {
@@ -78,7 +86,7 @@ export function LibrarySettingsDialog({
     })();
   }, [library]);
 
-  const dirty = online !== savedOnline || tagWriting !== savedTagWriting;
+  const dirty = online !== savedOnline || tagWriting !== savedTagWriting || matchMode !== savedMatchMode;
 
   async function save() {
     if (!library) return;
@@ -97,12 +105,23 @@ export function LibrarySettingsDialog({
         });
         setTagWritingLocal(library.id, tagWriting);
       }
+      if (matchMode !== savedMatchMode) {
+        await invoke("set_library_setting", {
+          libraryId: library.id,
+          key: "match_mode",
+          value: matchMode,
+        });
+      }
       if (online && !savedOnline) {
-        toast.success(
-          library.format === "music"
-            ? "Online metadata is on — run a matching pass from the metadata center to start identifying."
-            : "Online metadata is on — open Metadata to start matching.",
-        );
+        if (library.format === "music") {
+          // Persistent (info): the second sentence is a consequence worth
+          // reading — every edit made so far sits at the pre-match tier.
+          toast.info(
+            "Online metadata is on — run a matching pass from the metadata center to start identifying. Edits made before now are replaced where MusicBrainz has an answer; edits after a match stay.",
+          );
+        } else {
+          toast.success("Online metadata is on — open Metadata to start matching.");
+        }
       }
       onChanged?.(library.id);
       onOpenChange(false);
@@ -114,13 +133,16 @@ export function LibrarySettingsDialog({
   }
 
   const music = library?.format === "music";
-  const rows = music ? 3 : 1;
+  const rows = music ? 4 : 1;
+  // The matching-mode row holds the two cards, taller than a switch row:
+  // 20 (padding) + 20 (title) + 8 + 74 (cards) + 2 (border).
+  const modeRow = music ? 124 - 88 : 0;
 
   return (
     <Dialog open={library !== null} onOpenChange={(o) => { if (!o) onOpenChange(false); }}>
       {/* Static per format: 136 (frame) + rows of 88 with 16 between —
-          video has the one setting, music three. */}
-      <DialogContent height={`${(136 + 88 * rows + 16 * (rows - 1)) / 16}rem`}>
+          video has the one setting, music four (one of them the cards). */}
+      <DialogContent height={`${(136 + 88 * rows + modeRow + 16 * (rows - 1)) / 16}rem`}>
         <DialogHeader>
           <DialogTitle className="truncate">Library settings — {library?.name}</DialogTitle>
         </DialogHeader>
@@ -155,6 +177,18 @@ export function LibrarySettingsDialog({
                 </div>
                 <Switch checked={online} onCheckedChange={setOnline} />
               </div>
+              {/* How far the pass decides alone. Meaningless offline, so
+                  the row dims with the switch above (the choice is kept). */}
+              {music && (
+                <div
+                  className={`rounded-md border px-3 py-2.5 transition-opacity ${
+                    online ? "" : "pointer-events-none opacity-50"
+                  }`}
+                >
+                  <p className="mb-2 text-sm font-medium">Matching</p>
+                  <MatchModeCards value={matchMode} onChange={setMatchMode} disabled={!online} />
+                </div>
+              )}
               {music && (
                 <div className="flex items-center gap-3 rounded-md border px-3 py-2.5">
                   <div className="min-w-0 flex-1">

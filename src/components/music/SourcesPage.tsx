@@ -9,12 +9,16 @@ import { useGridWindow } from "@/hooks/useGridWindow";
  *  artist, against the three tiers the library resolves from: what the
  *  files' tags say, what MusicBrainz said when matched, and what the user
  *  changed by hand. The column furthest right with a value is the one the
- *  library shows. Read-only — a picture of the tiered store, nothing more. */
+ *  library shows — except an edit made BEFORE the match (prematch), which
+ *  sits in the Edits column but yields to MusicBrainz's value. Read-only —
+ *  a picture of the tiered store, nothing more. */
 
 interface TierValue {
   tag: string | null;
   mb: string | null;
   user: string | null;
+  /** The person's pre-match edit; never present together with `user`. */
+  prematch: string | null;
 }
 /** One album track: title, credits, disc and track number across the tiers. */
 interface TierTrack {
@@ -206,13 +210,19 @@ function fmt(raw: string): string {
 function winner(v: TierValue): Tier | null {
   if (v.user != null) return "user";
   if (v.mb != null && v.mb !== "") return "mb";
+  if (v.prematch != null) return "user";
   if (v.tag != null) return "tag";
   return null;
 }
 
+/** The Edits column's value: the edit, whichever strength it has. */
+function personValue(v: TierValue): string | null {
+  return v.user ?? v.prematch;
+}
+
 /** Tiers hold different answers for this field — the rows worth a look. */
 function disagrees(v: TierValue): boolean {
-  const vals = [v.tag, v.mb, v.user].filter((x): x is string => x != null && x !== "");
+  const vals = [v.tag, v.mb, personValue(v)].filter((x): x is string => x != null && x !== "");
   return new Set(vals).size > 1;
 }
 
@@ -240,11 +250,12 @@ function TierCell({
   if (entries.length === 0) {
     return <div className="px-3 py-2 text-xs text-muted-foreground/40">—</div>;
   }
-  const hasAny = entries.some(([, v]) => v[tier] != null);
+  const cell = (v: TierValue) => (tier === "user" ? personValue(v) : v[tier]);
+  const hasAny = entries.some(([, v]) => cell(v) != null);
   return (
     <div className="flex min-w-0 flex-col gap-0.5 px-3 py-2">
       {entries.map(([field, v]) => {
-        const raw = v[tier];
+        const raw = cell(v);
         if (raw == null) {
           // Blank line: keeps the next field level with its siblings. The
           // first line of an empty column carries a dash so the column
@@ -256,6 +267,9 @@ function TierCell({
           );
         }
         const wins = winner(v) === tier;
+        // A pre-match edit MusicBrainz has since replaced: muted like any
+        // losing tier, with the why on hover.
+        const shadowed = tier === "user" && v.user == null && v.prematch != null && !wins;
         return (
           <div key={field} className="flex min-w-0 items-baseline gap-1.5 text-xs">
             <span className="w-11 shrink-0 text-[10px] uppercase tracking-wide text-muted-foreground/70">
@@ -263,7 +277,7 @@ function TierCell({
             </span>
             <span
               className={`min-w-0 truncate ${wins ? "font-medium text-foreground" : "text-muted-foreground"}`}
-              title={fmt(raw)}
+              title={shadowed ? `${fmt(raw)} — made before the match; MusicBrainz's value shows` : fmt(raw)}
             >
               {fmt(raw)}
             </span>
@@ -564,7 +578,7 @@ export function SourcesPage({ libraryId }: { libraryId: string }) {
   const fieldsKeep = (title: string, fields: Record<string, TierValue>) =>
     (!q || title.toLowerCase().includes(q)) &&
     (!onlyDisagreeing || rowDisagrees(fields)) &&
-    (!onlyEdited || Object.values(fields).some((v) => v.user != null));
+    (!onlyEdited || Object.values(fields).some((v) => personValue(v) != null));
   const trackKeep = (t: TierTrack) => fieldsKeep(t.title, t.fields);
 
   const groups = useMemo(() => {
@@ -594,7 +608,7 @@ export function SourcesPage({ libraryId }: { libraryId: string }) {
             (!onlyDisagreeing || rowDisagrees(g.artist_fields)) &&
             (!onlyEdited ||
               identityEdited(g.identity) ||
-              Object.values(g.artist_fields).some((v) => v.user != null))),
+              Object.values(g.artist_fields).some((v) => personValue(v) != null))),
       );
     // fieldsKeep/trackKeep derive from the same three inputs.
     // eslint-disable-next-line react-hooks/exhaustive-deps

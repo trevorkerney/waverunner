@@ -6,7 +6,9 @@
 
 ## bugs / needs fixing
 
-FIX THE DAMN SCROLL JUMPING. HOWEVER. REDESIGN EVERYTHING IF NECESSARY. the only thing that will stop me at this point is seeing that the issue doesnt happen on prod and its just a dev thing, but idk about that.
+remove fast scan mode and go back to making what we have work. stop focusing on scanning and tagging as much.
+
+FIX THE SCROLL JUMPING. HOWEVER. REDESIGN EVERYTHING IF NECESSARY. the only thing that will stop me at this point is seeing that the issue doesnt happen on prod and its just a dev thing, but idk about that.
 
 tracks page needs scroll gutter thing so page isnt moved by appearing/disappearing scrollbar
 

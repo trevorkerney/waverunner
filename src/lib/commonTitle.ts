@@ -45,6 +45,9 @@ const TAIL = new Set([
   "the", "a", "an", "and", "of", "for", "in", "on", "at", "to", "with", "from", "by",
   "vs", "feat", "featuring",
   "vol", "volume", "disc", "disk", "cd", "part", "pt", "no", "side", "chapter", "book", "tape",
+  // "Star Wars: Episode IV" — a lead-in to a number like "Vol.", so the
+  // head the nine film scores share is "Star Wars", not "Star Wars Episode".
+  "episode",
 ]);
 
 interface Tok {

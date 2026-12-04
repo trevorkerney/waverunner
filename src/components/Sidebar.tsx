@@ -25,6 +25,7 @@ import {
 import { Skeleton, useHandoff } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Checkbox } from "@/components/ui/checkbox";
 import { CreateLibraryDialog } from "@/components/CreateLibraryDialog";
 import { CreatePlaylistDialog } from "@/components/CreatePlaylistDialog";
 import { RenameDialog } from "@/components/RenameDialog";
@@ -122,6 +123,11 @@ export function Sidebar({
   const [deleteTarget, setDeleteTarget] = useState<Library | null>(null);
   // Typed-name gate for the delete dialog — must equal the library's name.
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  // "Also forget its fingerprints": the AcoustID rows are keyed by file
+  // content and outlive the library by default (a reimport reuses them);
+  // this sweeps every row no remaining library uses (their call, 2026-10-20;
+  // checked by default since 2026-10-23).
+  const [deleteForgetPrints, setDeleteForgetPrints] = useState(true);
   // The delete in flight: the dialog locks (no second click, no dismiss)
   // until the backend answers — the cascade over a big library takes a
   // moment, and a repeated click used to fire it again.
@@ -456,7 +462,12 @@ export function Sidebar({
                         {/* Wraps rather than truncating — a narrow sidebar gets
                             two lines, never an ellipsis. */}
                         <span className="min-w-0 break-words">
-                          {job.label} · {job.done}/{job.total}
+                          {/* A job with no count (a queued combine) shows its
+                              label alone; its step ("waiting", "combining",
+                              "matching") rides the tooltip (their call,
+                              2026-10-20 — the label already says what it is). */}
+                          {job.label}
+                          {job.total > 0 ? ` · ${job.done}/${job.total}` : ""}
                         </span>
                       </button>
                     ))}
@@ -605,13 +616,17 @@ export function Sidebar({
           if (!open && !deleting) {
             setDeleteTarget(null);
             setDeleteConfirmText("");
+            setDeleteForgetPrints(true);
           }
         }}
         dismiss="self"
       >
-        {/* 16 pad + 20 title + 8 + 60 three-line description + 16 + 36
-            input + 16 + 68 footer = 240px. */}
-        <DialogContent size="sm" height="15rem">
+        {/* Content height, deliberately: the description embeds the
+            library's name, so its line count (and the checkbox row's)
+            varies per library, and three static budgets in a row were
+            each off by a few px. Nothing loads or morphs here, so the
+            shell's "declare a height" rule has nothing to protect. */}
+        <DialogContent size="sm">
           <DialogHeader>
             <DialogTitle>Delete library?</DialogTitle>
             <DialogDescription>
@@ -627,11 +642,27 @@ export function Sidebar({
             disabled={deleting}
             autoFocus
           />
+          {/* On by default (their call): unticking keeps the prints for a
+              reimport; they're reclaimable later from Settings → Storage. */}
+          {deleteTarget?.format === "music" && (
+            <label className="-mt-2 flex cursor-pointer items-start gap-2 text-xs text-muted-foreground">
+              <Checkbox
+                className="mt-0.5"
+                checked={deleteForgetPrints}
+                onCheckedChange={(v) => setDeleteForgetPrints(v === true)}
+                disabled={deleting}
+              />
+              <span>
+                Also forget its fingerprints — every AcoustID fingerprint no remaining library
+                uses. A later reimport would compute them again.
+              </span>
+            </label>
+          )}
           <DialogFooter>
             <Button
               variant="outline"
               disabled={deleting}
-              onClick={() => { setDeleteTarget(null); setDeleteConfirmText(""); }}
+              onClick={() => { setDeleteTarget(null); setDeleteConfirmText(""); setDeleteForgetPrints(true); }}
             >
               Cancel
             </Button>
@@ -645,9 +676,13 @@ export function Sidebar({
                 if (!deleteTarget || deleting) return;
                 setDeleting(true);
                 try {
-                  await invoke("delete_library", { libraryId: deleteTarget.id });
+                  await invoke("delete_library", {
+                    libraryId: deleteTarget.id,
+                    forgetFingerprints: deleteForgetPrints,
+                  });
                   setDeleteTarget(null);
                   setDeleteConfirmText("");
+                  setDeleteForgetPrints(true);
                   onLibraryDeleted(deleteTarget.id);
                 } catch (err) {
                   toast.error(String(err));

@@ -17,12 +17,21 @@ import type { Library, TmdbBulkTargets } from "@/types";
  *  background job the pass hands off to at its end. */
 export const MATCH_STAGES = [
   ["albums", "Matching albums"],
+  // Releases of group-matched albums, from the prints (2026-10-20).
+  ["releases", "Resolving releases"],
   ["titles", "Applying track titles"],
   ["artist-ids", "Identifying artists"],
   ["artist-credits", "Reading album credits"],
   ["memberships", "Reading band members"],
   ["dates", "Filling release dates"],
   ["artist-search", "Searching artists"],
+  // The flush at the end: one scoped rescan over every album the pass
+  // matched — re-reading their files (the disk churn), then rebuilding
+  // them — and the shape detector after it (their ask, 2026-10-20: the
+  // strip used to sit on "Searching artists" through all of it).
+  ["apply-read", "Re-reading matched files"],
+  ["apply", "Applying matches"],
+  ["hints", "Updating suggestions"],
 ] as const;
 const SCAN_STAGES = [
   ["read-tags", "Reading tags"],
@@ -106,10 +115,12 @@ export function LibraryScanView({ run }: { run: ScanRun }) {
             <p className="mt-1.5 text-[11px] text-muted-foreground">{stageLine(SCAN_STAGES, run.phase)}</p>
           </div>
         )}
-        {/* Scan pace swings with drive spin-up and folder shape, so this gets
-            an honest placeholder rather than a number that keeps revising
-            itself. */}
-        <p className="text-xs text-muted-foreground">indeterminate time remaining</p>
+        {/* Reading: drive spin-up and file sizes make the pace lurch, so an
+            honest placeholder. Building: a known album count at a steady
+            cost — the per-phase estimate, once it has enough behind it. */}
+        <p className="text-xs text-muted-foreground">
+          {run.etaSecs != null ? fmtEta(run.etaSecs) : "indeterminate time remaining"}
+        </p>
         {/* Rescans stop safely: the read phase writes nothing and the build
             phase stops between artists — a later rescan completes the rest.
             A stopped CREATE leaves the library resumable from the sidebar. */}
@@ -365,11 +376,19 @@ function MatchRunning({ run, className = "" }: { run: MatchRun; className?: stri
         ? "Reading album credits on MusicBrainz"
         : p?.phase === "dates"
           ? "Fetching original release dates"
+          : p?.phase === "releases"
+            ? "Resolving releases from fingerprints"
           : p?.phase === "titles"
             ? "Applying track titles from matched releases"
             : p?.phase === "artist-search"
               ? "Searching artists on MusicBrainz"
-              : "Matching against MusicBrainz";
+              : p?.phase === "apply-read"
+                ? "Re-reading the matched albums' files"
+                : p?.phase === "apply"
+                  ? "Applying matches to the library"
+                  : p?.phase === "hints"
+                    ? "Updating combine suggestions"
+                    : "Matching against MusicBrainz";
   return (
     <div className={`flex flex-col gap-2 bg-primary/5 px-4 py-2 ${className}`}>
       <div className="flex items-center gap-3">
@@ -397,9 +416,16 @@ function MatchRunning({ run, className = "" }: { run: MatchRun; className?: stri
           </p>
         </div>
         {music && (
-          <div className="hidden w-40 shrink-0 md:block">
+          // A column centred on the row, so the bar + two-line label sit
+          // level with the headline + byline beside them.
+          <div className="hidden w-40 shrink-0 md:flex md:flex-col md:justify-center">
             <StageBar stages={MATCH_STAGES} currentKey={p?.phase} sub={run.sub} />
-            <p className="mt-1 truncate text-[10px] text-muted-foreground">{stageLine(MATCH_STAGES, p?.phase)}</p>
+            {/* Wraps to two lines, never an ellipsis (their call, 2026-10-20).
+                Plain wrapping capped at two line-heights — the line-clamp box
+                left slack under the text and threw the cluster off centre. */}
+            <p className="mt-1 max-h-[2lh] overflow-hidden text-[10px] leading-tight text-muted-foreground">
+              {stageLine(MATCH_STAGES, p?.phase)}
+            </p>
           </div>
         )}
         {run.skipRequested ? (

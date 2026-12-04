@@ -598,6 +598,40 @@ pub(crate) async fn library_online_metadata(
     Ok(row.map(|(v,)| v != "off").unwrap_or(true))
 }
 
+/// How far the matching pass goes on its own when it isn't certain
+/// (library_setting 'match_mode'). Their design, 2026-10-22: a per-library
+/// choice made at creation (music libraries with online metadata on) and
+/// in Library settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MatchMode {
+    /// Pins only what it can prove — every track confirmed by fingerprint,
+    /// title and length agreeing. Everything else waits for the person.
+    Careful,
+    /// Pins on the looser bar (three quarters by fingerprint, the rest
+    /// paired by title and length), and when several identical releases
+    /// fit, picks the plausible one and marks it assumed.
+    Quick,
+}
+
+/// Absent row = careful: the one library that predates the setting gets
+/// the strict behaviour; every create since writes the row.
+pub(crate) async fn library_match_mode(
+    pool: &sqlx::SqlitePool,
+    library_id: &str,
+) -> Result<MatchMode, String> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT value FROM library_setting WHERE library_id = ? AND key = 'match_mode'",
+    )
+    .bind(library_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(match row.as_ref().map(|(v,)| v.as_str()) {
+        Some("quick") => MatchMode::Quick,
+        _ => MatchMode::Careful,
+    })
+}
+
 #[tauri::command]
 pub async fn get_app_version() -> Result<String, String> {
     Ok(env!("CARGO_PKG_VERSION").to_string())
@@ -821,8 +855,9 @@ pub async fn create_library(
         }
     }
 
-    state.cancel_creation.store(false, Ordering::SeqCst);
-    let cancel = &state.cancel_creation;
+    let cancel_flag = state.scan_cancel(&id);
+    cancel_flag.store(false, Ordering::SeqCst);
+    let cancel: &AtomicBool = &cancel_flag;
     let pool = &state.app_db;
 
     // Both formats run the multi-step import wizard: the setup row keeps the
@@ -875,6 +910,11 @@ pub async fn create_library(
 
     match scan_result {
         Ok(()) => {
+            // Every full scan ends by fingerprinting what it left unprinted
+            // (under the library's online switch; a no-op when nothing is).
+            if format == "music" {
+                crate::acoustid::start_after_scan(&app, state.app_db.clone(), id.clone());
+            }
             sqlx::query("UPDATE library SET creating = 0 WHERE id = ?")
                 .bind(&id)
                 .execute(&state.app_db)
@@ -1038,6 +1078,10 @@ pub async fn purge_library_leftovers(
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM mb_evidence_credit WHERE entity_id NOT IN (SELECT id FROM media_entry)")
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
     sqlx::query("DELETE FROM mb_suppression WHERE target_id NOT IN (SELECT id FROM media_entry)")
         .execute(pool)
         .await
@@ -1061,8 +1105,14 @@ pub async fn purge_library_leftovers(
 #[tauri::command]
 pub async fn cancel_library_creation(
     state: tauri::State<'_, AppState>,
+    // Which library's scan to stop; None = every running scan (the app
+    // closing). Per library since 2026-10-25: one flag stopped them all.
+    library_id: Option<String>,
 ) -> Result<(), String> {
-    state.cancel_creation.store(true, Ordering::SeqCst);
+    match library_id {
+        Some(id) => state.scan_cancel(&id).store(true, Ordering::SeqCst),
+        None => state.cancel_all_scans(),
+    }
     Ok(())
 }
 
@@ -1213,6 +1263,10 @@ pub async fn rename_library(
 pub async fn delete_library(
     state: tauri::State<'_, AppState>,
     library_id: String,
+    // Also drop the fingerprints no remaining library uses (acoustid.rs) —
+    // the rows are keyed by file content, not library, so by default they
+    // outlive it (a reimport reuses them) — their call, 2026-10-20.
+    forget_fingerprints: Option<bool>,
 ) -> Result<(), String> {
     // Background work on this library stops first: the pass, if it's on
     // this library, and every registered job (artist images, prefetches).
@@ -1278,6 +1332,13 @@ pub async fn delete_library(
         .map_err(|e| e.to_string())?;
 
     purge_library_leftovers(&state.app_db, &library_id).await?;
+
+    // After the cascade, the library's tracks are gone — its prints are
+    // "unused" now, along with any other orphans (vanished or re-encoded
+    // files, earlier deletes), and one sweep takes them all.
+    if forget_fingerprints == Some(true) {
+        crate::acoustid::forget_unused(&state.app_db).await?;
+    }
 
     Ok(())
 }
@@ -8019,9 +8080,10 @@ pub async fn rescan_library(
         .await
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    // Shared with creation — a stale cancel from an earlier stopped run must
-    // not abort this one at the first check.
-    state.cancel_creation.store(false, Ordering::SeqCst);
+    // This library's own flag (shared with creation) — a stale stop from an
+    // earlier run of it must not abort this one at the first check.
+    let cancel = state.scan_cancel(&library_id);
+    cancel.store(false, Ordering::SeqCst);
     emit_scan_state(&app, &library_id, &lib_name, &format, false, "started");
 
     // Returns per-item warnings (skipped episodes/seasons/shows). A bad item no
@@ -8057,7 +8119,7 @@ pub async fn rescan_library(
                 // in flight finishes before the full one starts.
                 let lock = crate::music_edit::scan_lock(&library_id);
                 let _guard = lock.lock().await;
-                crate::music::rescan_music_library(Some(&app), &state.app_db, &library_id, &base_paths, &cache_base, &state.cancel_creation, None).await?;
+                crate::music::rescan_music_library(crate::music::RescanReport::Scan(&app), &state.app_db, &library_id, &base_paths, &cache_base, &cancel, None).await?;
                 // The MusicBrainz pass is NOT auto-spawned — the wizard's match
                 // step (or the metadata center) drives it, if the user elects it.
                 // Music surfaces per-file problems via music_scan_issue, not
@@ -8070,6 +8132,10 @@ pub async fn rescan_library(
     .await;
 
     emit_scan_state(&app, &library_id, &lib_name, &format, false, if rescan_result.is_ok() { "finished" } else { "failed" });
+    // Files the rescan brought in get their fingerprints (see create).
+    if rescan_result.is_ok() && format == "music" {
+        crate::acoustid::start_after_scan(&app, state.app_db.clone(), library_id.clone());
+    }
     rescan_result
 }
 

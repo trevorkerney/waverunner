@@ -56,6 +56,20 @@ const skeletonFade = (stage: string) =>
   `absolute inset-x-1 top-0 grid gap-4 transition-opacity duration-200 ${stage === "hidden" ? "" : "opacity-0"}`;
 
 /** Grey stand-ins for a label + field. */
+/** The pre-match warning: in a library that matches online, an edit of an
+ *  unmatched entity lands at the weaker 'prematch' tier and MusicBrainz
+ *  replaces it when the match comes; an edit made after the match
+ *  outranks MusicBrainz. One line, gold, under the field it concerns. */
+export function PrematchNote({ what }: { what: "album" | "release" | "artist" }) {
+  const event =
+    what === "album" ? "the album is matched" : what === "release" ? "the release is matched" : "the artist is identified";
+  return (
+    <p className="text-xs text-primary">
+      MusicBrainz replaces this when {event}. Edits made after that stay.
+    </p>
+  );
+}
+
 function FieldSkeleton({ field = "h-9" }: { field?: string }) {
   return (
     <div className="grid gap-1.5">
@@ -229,6 +243,8 @@ interface TrackEditView {
   album_id: number | null;
   release_id: number | null;
   library_id: string;
+  /** Edits here land at the weaker pre-match tier (online library, release unpinned). */
+  prematch: boolean;
 }
 
 type FormValue = string | string[];
@@ -463,6 +479,7 @@ export function TrackEditDialog({ trackId, libraryId, open, onOpenChange, onSave
             <p className="truncate font-mono text-xs text-muted-foreground" title={view.file_name}>
               {view.file_name}
             </p>
+            {view.prematch && <PrematchNote what="release" />}
             {fieldRows(fields).map((row) => (
               <div key={row[0].key} className={row.length === 2 ? "grid grid-cols-2 gap-3" : "grid gap-1.5"}>
                 {row.map((f) => (
@@ -553,6 +570,8 @@ interface AlbumEditView {
   /** Current artist credit (multi-artist rows, else the owning artist). */
   artist_credits: string[];
   overridden: string[];
+  /** Edits here land at the weaker pre-match tier (online library, no release group yet). */
+  prematch: boolean;
   /** Every release, for the per-release pre-emphasis switch. */
   releases: {
     id: number;
@@ -728,6 +747,7 @@ export function AlbumEditDialog({ albumId, libraryId, open, onOpenChange, onSave
             <div className="grid gap-1.5">
               <Label htmlFor="ae-title">Title</Label>
               <Input id="ae-title" value={title} onChange={(e) => setTitle(e.target.value)} />
+              {view.prematch && <PrematchNote what="album" />}
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="grid gap-1.5">
@@ -943,6 +963,8 @@ interface ArtistEditView {
   title: string;
   biography: string | null;
   overridden: string[];
+  /** A rename here lands at the weaker pre-match tier (online library, no MB id yet). */
+  prematch: boolean;
 }
 
 interface ArtistEditDialogProps {
@@ -1053,8 +1075,10 @@ export function ArtistEditDialog({ artistId, libraryId, open, onOpenChange, onSa
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {/* Static: 136 + 94 name (+ its two-line note) + 16 + 138 biography
-          (5 rows) + 16 + 118 note (4 rows) + 16 + 32 fetch row = 566px. */}
-      <DialogContent size="md" height="35.375rem">
+          (5 rows) + 16 + 118 note (4 rows) + 16 + 32 fetch row = 566px.
+          Programmatic +22px (6 gap + 16 line) when the pre-match note sits
+          under the name. */}
+      <DialogContent size="md" height={view?.prematch ? "36.75rem" : "35.375rem"}>
         <DialogHeader>
           <DialogTitle>Edit artist</DialogTitle>
         </DialogHeader>
@@ -1064,6 +1088,7 @@ export function ArtistEditDialog({ artistId, libraryId, open, onOpenChange, onSa
             <div className="grid gap-1.5">
               <Label htmlFor="are-name">Name</Label>
               <Input id="are-name" value={name} onChange={(e) => setName(e.target.value)} />
+              {view.prematch && <PrematchNote what="artist" />}
               <p className="text-xs text-muted-foreground">
                 Renaming keeps everything linked — the tag name lives on behind the scenes, so
                 rescans and credits still find this artist.
@@ -1255,10 +1280,11 @@ export function SplitArtistDialog({
     }
     // Applied on the spot: the rule is recorded and a scoped rescan of the
     // artist's albums migrates them before this returns.
+    // No success toast (their call, 2026-10-20): the page refresh and the
+    // History row say it.
     const apply = async () => {
       if (beforeSplit) await beforeSplit();
       await invoke<string>("split_artist", { artistId, members: list });
-      toast.success(`Split \u{201c}${artistName}\u{201d} into ${list.join(", ")}. Undo from History.`);
     };
     if (queue) {
       queue({ label: `Split \u{201c}${artistName}\u{201d} into ${list.join(", ")}`, run: apply });

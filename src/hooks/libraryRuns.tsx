@@ -48,6 +48,11 @@ export interface ScanRun {
   done: number | null;
   total: number | null;
   sub: Record<string, { done: number; total: number }>;
+  /** Seconds left in the BUILD phase, from its own pace (etaFromPhase);
+   *  null while reading (drive spin-up and file sizes make that pace
+   *  lurch) and until the estimate has enough behind it. TODO.md asked
+   *  why the build showed indeterminate — it never had to (2026-10-19). */
+  etaSecs: number | null;
   stopRequested: boolean;
 }
 
@@ -102,6 +107,8 @@ export interface LibraryRunsApi {
     format: string;
     source: string;
     onlineMetadata: boolean;
+    /** Music only; ignored otherwise. */
+    matchMode: "careful" | "quick";
   }) => Promise<void>;
   rescan: (library: Library) => Promise<void>;
   stopScan: (libraryId: string) => Promise<void>;
@@ -227,6 +234,8 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
   const videoCancelRef = useRef<Map<string, { cancelled: boolean }>>(new Map());
   // ETA bookkeeping per library (phase start + items done at that point).
   const etaRef = useRef<Map<string, { phase: string; startedAt: number; startDone: number }>>(new Map());
+  // The scan's own, kept apart from the pass's.
+  const scanEtaRef = useRef<Map<string, { phase: string; startedAt: number; startDone: number }>>(new Map());
   // Scans this controller started itself, with what it knew at launch — the
   // scan-state beacon fills the rest. `create` marks first-time imports.
   const pendingScanRef = useRef<Map<string, { isCreate: boolean; setup: boolean; format: string }>>(new Map());
@@ -337,7 +346,7 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
           format: known?.format ?? create?.format ?? meta?.format ?? "music",
           isCreate: known?.isCreate ?? !!create,
           setup: known?.setup ?? (create ? true : meta?.setup ?? false),
-          folder: null, phase: null, done: null, total: null, sub: {},
+          folder: null, phase: null, done: null, total: null, sub: {}, etaSecs: null,
           stopRequested: false,
         };
         update(libraryId, () => run);
@@ -370,10 +379,24 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
       libraryId: string; folder: string; phase?: string; done?: number; total?: number;
     }>("scan-progress", (e) => {
       const { libraryId, folder, phase, done, total } = e.payload;
+      // The build phase paces itself: a known album count and a steady
+      // per-album cost, so the same per-phase estimate the matching pass
+      // uses applies. The read phase stays indeterminate.
+      let etaSecs: number | null = null;
+      if (phase === "build" && done != null && total != null) {
+        let s = scanEtaRef.current.get(libraryId);
+        if (!s || s.phase !== phase) {
+          s = { phase, startedAt: performance.now(), startDone: done };
+          scanEtaRef.current.set(libraryId, s);
+        }
+        etaSecs = etaFromPhase(s, done, total);
+      } else {
+        scanEtaRef.current.delete(libraryId);
+      }
       update(libraryId, (r) => {
         if (r?.kind !== "scan") return r;
         const sub = phase && total != null ? { ...r.sub, [phase]: { done: done ?? 0, total } } : r.sub;
-        return { ...r, folder, phase: phase ?? null, done: done ?? null, total: total ?? null, sub };
+        return { ...r, folder, phase: phase ?? null, done: done ?? null, total: total ?? null, sub, etaSecs };
       });
     });
     return () => {
@@ -406,7 +429,7 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
           format: s.format,
           isCreate: s.isCreate,
           setup: s.isCreate || (meta?.setup ?? false),
-          folder: null, phase: null, done: null, total: null, sub: {},
+          folder: null, phase: null, done: null, total: null, sub: {}, etaSecs: null,
           stopRequested: false,
         };
         rejoinedRef.current.add(s.libraryId);
@@ -419,7 +442,7 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
     };
   }, [libMeta, update]);
 
-  const createLibrary = useCallback<LibraryRunsApi["createLibrary"]>(async ({ name, paths, format, source, onlineMetadata }) => {
+  const createLibrary = useCallback<LibraryRunsApi["createLibrary"]>(async ({ name, paths, format, source, onlineMetadata, matchMode }) => {
     if (creatingGlobal) {
       toast.info("A library is already being created");
       return;
@@ -429,9 +452,16 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
     try {
       const library = await invoke<Library>("create_library", { name, paths, format, source });
       pendingScanRef.current.delete(library.id);
-      if (!onlineMetadata) {
-        // Recorded before afterScan so its opt-out check sees the choice.
-        await invoke("set_library_setting", { libraryId: library.id, key: "online_metadata", value: "off" });
+      // Both choices recorded explicitly, before afterScan so its opt-out
+      // check sees them. The readers' fallbacks (absent = on / careful)
+      // exist for libraries created before the settings did, not for this.
+      await invoke("set_library_setting", {
+        libraryId: library.id,
+        key: "online_metadata",
+        value: onlineMetadata ? "on" : "off",
+      });
+      if (format === "music") {
+        await invoke("set_library_setting", { libraryId: library.id, key: "match_mode", value: matchMode });
       }
       await cbRef.current.onLibrariesChanged();
       cbRef.current.onScanFinished(library.id, true);
@@ -501,7 +531,8 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
   const stopScan = useCallback<LibraryRunsApi["stopScan"]>(async (libraryId) => {
     update(libraryId, (r) => (r?.kind === "scan" ? { ...r, stopRequested: true } : r));
     try {
-      await invoke("cancel_library_creation");
+      // This library's scan only — the flag is per library (2026-10-25).
+      await invoke("cancel_library_creation", { libraryId });
     } catch (e) {
       toast.error(String(e));
     }
@@ -580,6 +611,9 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
             `Matching pass finished — ${n} ${n === 1 ? "request" : "requests"} failed (MusicBrainz was unavailable). Still queued for the next pass.`,
           );
         }
+        // (Albums the pass left for the next one because their fingerprints
+        // were still being computed aren't toasted — the pass gate asks
+        // before such a pass runs, and the queue banner says what's left.)
         if (runsRef.current[libraryId]?.kind === "match") void finishRun(libraryId);
       },
     );
