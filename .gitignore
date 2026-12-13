@@ -38,6 +38,9 @@ src-tauri/lib/*.so
 src-tauri/lib/*.so.*
 src-tauri/lib/*.dylib
 
+# Written by `pnpm notices` during `tauri build` (scripts/third-party-notices.mjs)
+src-tauri/licenses/THIRD-PARTY-NOTICES.txt
+
 # External reference repos: ignore the cloned repos themselves, but keep the
 # manifest + sync script so they can be re-cloned (run external-refs/sync.sh).
 /external-refs/*/

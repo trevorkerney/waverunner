@@ -3,6 +3,7 @@ name = "waverunner"
 version = "1.0.0-alpha.12.4"
 description = "Media library"
 authors = ["you"]
+license = "GPL-3.0-or-later"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

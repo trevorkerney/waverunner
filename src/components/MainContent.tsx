@@ -269,9 +269,9 @@ interface MainContentProps {
   getCoverAspect: (filePath: string) => number | undefined;
   getFullCoverUrl: (filePath: string) => string;
   scrollContainerRef: RefObject<HTMLDivElement | null>;
-  onPlayFile?: (path: string, title: string, opts?: { watch?: { kind: "movie" | "episode"; id: number }; startSecs?: number }) => void;
+  onPlayFile?: (path: string, title: string, opts?: { watch?: { kind: "movie" | "episode"; id: number }; startSecs?: number }) => void | Promise<void>;
   onPlayInteractive?: (args: { libraryId: string; entryId: number; title: string; fresh?: boolean }) => void;
-  onPlayEpisode?: (args: { libraryId: string; showId: number; showTitle: string; startEpisodeId: number; startSecs?: number }) => void;
+  onPlayEpisode?: (args: { libraryId: string; showId: number; showTitle: string; startEpisodeId: number; startSecs?: number }) => void | Promise<void>;
   onPlayMusicQueue?: (items: MusicQueueItem[], startIndex: number) => void;
   /** "Play next" / "Add to queue" from music context menus. */
   onEnqueueMusic?: (items: MusicQueueItem[], mode: "next" | "last") => void;
@@ -312,12 +312,12 @@ interface MainContentProps {
 // before the settings load — the ArtistDetailPage view/sort pattern.
 const HIDE_FEATURE_ONLY_KEY = "artists_hide_feature_only";
 let cachedHideFeatureOnly: boolean | null = null;
-// Feature-only = the credits-mode subtitle is nothing but "N appearance(s)"
+// Feature-only = the credits-mode subtitle is nothing but "N feature(s)"
 // — no albums/EPs/singles/compilations, no loose tracks. The backend bakes
 // that breakdown into collection_display for the sort-mode subtitles, so
 // the same string tells us the shape of an artist's presence without a
 // refetch (the hearts subtitle is read the same way in ArtistsGrid).
-const isFeatureOnlyArtist = (e: MediaEntry) => /^\d+ appearances?$/.test(e.collection_display ?? "");
+const isFeatureOnlyArtist = (e: MediaEntry) => /^\d+ features?$/.test(e.collection_display ?? "");
 
 export function MainContent({
   entries,
@@ -1708,8 +1708,10 @@ export function MainContent({
   if (activeView?.kind === "tracks") {
     return (
       <main className="flex flex-1 flex-col overflow-hidden bg-background">
-        {/* relative: the page's loading spinner centers absolutely over this box */}
-        <div ref={scrollContainerRef} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
+        {/* relative: the page's loading spinner centers absolutely over this box.
+            scrollbar-gutter: the bar's lane stays reserved, so the rows don't
+            shift sideways when a search makes the bar come and go. */}
+        <div ref={scrollContainerRef} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-gutter:stable]">
           <TracksPage
             libraryId={activeView.libraryId}
             onPlayQueue={(items, startIndex) => onPlayMusicQueue?.(items, startIndex)}
@@ -3172,6 +3174,32 @@ function fmtRuntime(minutes: number): string {
 }
 
 /** Clock-style position for resume labels: 1:12:03 / 12:03. */
+/** A click that waits on the disk before anything shows: a sleeping drive
+ *  spins up before the video file is found, and only then does the player
+ *  take over. `pending` names the button once the wait passes `delay` ms
+ *  (a fast start never flashes a loader) and clears when the action
+ *  settles; a second click while one is in flight is ignored. */
+function useSlowAction(delay = 200) {
+  const [pending, setPending] = useState<string | null>(null);
+  const running = useRef(false);
+  const run = useCallback(
+    async (key: string, action: () => unknown) => {
+      if (running.current) return;
+      running.current = true;
+      const timer = setTimeout(() => setPending(key), delay);
+      try {
+        await action();
+      } finally {
+        clearTimeout(timer);
+        running.current = false;
+        setPending(null);
+      }
+    },
+    [delay],
+  );
+  return [pending, run] as const;
+}
+
 function fmtClock(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
   const h = Math.floor(s / 3600);
@@ -3419,12 +3447,13 @@ function EntryDetailPage({
   getFullCoverUrl: (filePath: string) => string;
   onEntryChanged: () => void;
   onTitleChanged: (entryId: number, newTitle: string) => void;
-  onPlayFile?: (path: string, title: string, opts?: { watch?: { kind: "movie" | "episode"; id: number }; startSecs?: number }) => void;
+  onPlayFile?: (path: string, title: string, opts?: { watch?: { kind: "movie" | "episode"; id: number }; startSecs?: number }) => void | Promise<void>;
   onPlayInteractive?: (args: { libraryId: string; entryId: number; title: string; fresh?: boolean }) => void;
   onNavigateToPerson?: (person: PersonInfo, role: PersonRole) => void;
   onSelectGenre?: (libraryId: string, genre: string) => void;
 }) {
   const [detail, setDetail] = useState<MovieDetail | null>(null);
+  const [slowPlay, runSlowPlay] = useSlowAction();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<MovieDetailUpdate>({});
   const [saving, setSaving] = useState(false);
@@ -3746,7 +3775,7 @@ function EntryDetailPage({
               const playMovie = async (startSecs?: number) => {
                 try {
                   const path = await invoke<string>("get_movie_file_path", { libraryId: selectedLibrary.id, entryId: entry.id });
-                  onPlayFile?.(path, entry.title, { watch: { kind: "movie", id: entry.id }, startSecs });
+                  await onPlayFile?.(path, entry.title, { watch: { kind: "movie", id: entry.id }, startSecs });
                 } catch (e) {
                   toast.error(String(e));
                 }
@@ -3777,12 +3806,15 @@ function EntryDetailPage({
               const resumePos = watch?.position_secs ?? null;
               return (
                 <>
-                  <Button size="sm" onClick={() => playMovie(resumePos ?? undefined)}>
-                    <Play size={14} />
+                  {/* The file lookup can wait on a sleeping drive: past
+                      200ms the button says so (useSlowAction). */}
+                  <Button size="sm" onClick={() => void runSlowPlay("play", () => playMovie(resumePos ?? undefined))}>
+                    {slowPlay === "play" ? <Spinner className="size-3.5" /> : <Play size={14} />}
                     {resumePos != null ? `Resume from ${fmtClock(resumePos)}` : "Play"}
                   </Button>
                   {resumePos != null && (
-                    <Button size="sm" variant="outline" onClick={() => playMovie(undefined)}>
+                    <Button size="sm" variant="outline" onClick={() => void runSlowPlay("restart", () => playMovie(undefined))}>
+                      {slowPlay === "restart" && <Spinner className="size-3.5" />}
                       Play from beginning
                     </Button>
                   )}
@@ -3981,13 +4013,14 @@ function ShowDetailPage({
   getFullCoverUrl: (filePath: string) => string;
   onEntryChanged: () => void;
   onTitleChanged: (entryId: number, newTitle: string) => void;
-  onPlayEpisode?: (args: { libraryId: string; showId: number; showTitle: string; startEpisodeId: number; startSecs?: number }) => void;
+  onPlayEpisode?: (args: { libraryId: string; showId: number; showTitle: string; startEpisodeId: number; startSecs?: number }) => void | Promise<void>;
   /** Plays a standalone file (used for extras — episodes go through onPlayEpisode). */
   onPlayFile?: (path: string, title: string) => void;
   onNavigateToPerson?: (person: PersonInfo, role: PersonRole) => void;
   onSelectGenre?: (libraryId: string, genre: string) => void;
 }) {
   const [detail, setDetail] = useState<ShowDetail | null>(null);
+  const [slowPlay, runSlowPlay] = useSlowAction();
   const [seasons, setSeasons] = useState<SeasonInfo[]>([]);
   const [selectedSeasonId, setSelectedSeasonId] = useState<number | null>(null);
   const [episodes, setEpisodes] = useState<EpisodeInfo[]>([]);
@@ -4597,20 +4630,20 @@ function ShowDetailPage({
                 onClick={() => {
                   const targetId = continueTarget?.episode_id ?? firstEpisodeId;
                   if (targetId == null) return;
-                  try {
+                  // The handler reports its own failures; the wait is on the
+                  // episode's file (a sleeping drive) — see useSlowAction.
+                  void runSlowPlay("show", () =>
                     onPlayEpisode?.({
                       libraryId: selectedLibrary.id,
                       showId: entry.id,
                       showTitle: entry.title,
                       startEpisodeId: targetId,
                       startSecs: continueTarget?.position_secs ?? undefined,
-                    });
-                  } catch (err) {
-                    toast.error(String(err));
-                  }
+                    }),
+                  );
                 }}
               >
-                <Play size={14} />
+                {slowPlay === "show" ? <Spinner className="size-3.5" /> : <Play size={14} />}
                 {(() => {
                   if (!continueTarget) return "Play";
                   const label =
@@ -4864,20 +4897,18 @@ function ShowDetailPage({
                         }
                         onClick={(e) => {
                           e.stopPropagation();
-                          try {
+                          void runSlowPlay(`ep-${ep.id}`, () =>
                             onPlayEpisode?.({
                               libraryId: selectedLibrary.id,
                               showId: entry.id,
                               showTitle: entry.title,
                               startEpisodeId: ep.id,
                               startSecs: w?.position_secs ?? undefined,
-                            });
-                          } catch (err) {
-                            toast.error(String(err));
-                          }
+                            }),
+                          );
                         }}
                       >
-                        <Play size={14} />
+                        {slowPlay === `ep-${ep.id}` ? <Spinner className="size-3.5" /> : <Play size={14} />}
                       </Button>
                       </ContextMenuTrigger>
                       <ContextMenuContent>

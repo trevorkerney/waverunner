@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useListWindow } from "@/hooks/useListWindow";
 import { Play, Music, Music2, Pencil, ListPlus, ListStart, ListEnd, Disc3 } from "lucide-react";
@@ -72,7 +72,9 @@ export const TrackRow = memo(function TrackRow({
   /** Only ever true for the current row — stable false elsewhere keeps memo hits. */
   playing: boolean;
   onPlayAt: (index: number) => void;
-  onSelect: (trackId: number) => void;
+  /** The click's event rides along for lists that multi-select (Ctrl /
+   *  Shift); single-select lists ignore it. */
+  onSelect: (trackId: number, e: ReactMouseEvent) => void;
   onMenuTarget: (trackId: number) => void;
   getCoverUrl: (filePath: string) => string;
   onOpenArtist: (artistId: number, artistTitle: string) => void;
@@ -88,7 +90,11 @@ export const TrackRow = memo(function TrackRow({
       data-track-row
       data-music-track-id={t.id}
       className={`group/track flex cursor-default items-center gap-3 rounded-md px-2 py-1.5 text-sm ${isSelected ? "bg-accent" : "hover:bg-accent/50"}`}
-      onClick={() => onSelect(t.id)}
+      // A Shift-click extends a selection — not the browser's text range.
+      onMouseDown={(e) => {
+        if (e.shiftKey) e.preventDefault();
+      }}
+      onClick={(e) => onSelect(t.id, e)}
       onDoubleClick={() => onPlayAt(index)}
       onContextMenu={() => onMenuTarget(t.id)}
     >
@@ -230,9 +236,21 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
   const [editTrackId, setEditTrackId] = useState<number | null>(null);
   // Track being matched to MusicBrainz (its own dialog).
   const [matchTrack, setMatchTrack] = useState<number | null>(null);
-  const [playlistFor, setPlaylistFor] = useState<{ id: number; title: string } | null>(null);
-  const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null);
-  useDeselectOnBackgroundClick(useCallback(() => setSelectedTrackId(null), []));
+  const [playlistFor, setPlaylistFor] = useState<{ ids: number[]; title: string | null } | null>(null);
+  // Album-page selection: a plain click selects one row, Ctrl/Cmd toggles
+  // rows in and out, Shift takes the run from the anchor (the last row
+  // clicked without Shift). Refs mirror what the row handlers read, so the
+  // handlers stay stable and the memoized rows don't re-render on a click.
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const selectedRef = useRef(selectedIds);
+  selectedRef.current = selectedIds;
+  const anchorRef = useRef<number | null>(null);
+  const orderRef = useRef<number[]>([]);
+  const clearSelection = useCallback(() => {
+    anchorRef.current = null;
+    setSelectedIds((s) => (s.size === 0 ? s : new Set()));
+  }, []);
+  useDeselectOnBackgroundClick(clearSelection);
   const [reloadKey, setReloadKey] = useState(0);
   // One context menu serves the whole list (a per-row ContextMenu means
   // thousands of mounted menu components — the enter/leave freeze). The row
@@ -310,11 +328,54 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
   );
 
   const handlePlayAt = useCallback((index: number) => onPlayQueue(queue, index), [onPlayQueue, queue]);
-  const handleSelect = useCallback((trackId: number) => setSelectedTrackId(trackId), []);
+  // The listed order (after the filter): Shift ranges and multi-row menu
+  // actions follow it. A new filter drops the selection — rows it hid
+  // shouldn't stay selected out of sight.
+  orderRef.current = useMemo(() => filtered.map((r) => r.id), [filtered]);
+  useEffect(() => clearSelection(), [filter, clearSelection]);
+  const handleSelect = useCallback((trackId: number, e: ReactMouseEvent) => {
+    const order = orderRef.current;
+    const anchor = anchorRef.current;
+    if (e.shiftKey && anchor != null && order.includes(anchor)) {
+      const a = order.indexOf(anchor);
+      const b = order.indexOf(trackId);
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      setSelectedIds((s) => {
+        const next = e.ctrlKey || e.metaKey ? new Set(s) : new Set<number>();
+        for (const id of order.slice(lo, hi + 1)) next.add(id);
+        return next;
+      });
+      return; // the anchor stays where the range started
+    }
+    anchorRef.current = trackId;
+    if (e.ctrlKey || e.metaKey) {
+      setSelectedIds((s) => {
+        const next = new Set(s);
+        if (next.has(trackId)) next.delete(trackId);
+        else next.add(trackId);
+        return next;
+      });
+      return;
+    }
+    setSelectedIds(new Set([trackId]));
+  }, []);
+  // Right-click inside a multi-selection keeps it (the menu acts on all of
+  // it); anywhere else the row becomes the selection.
   const handleMenuTarget = useCallback((trackId: number) => {
     menuTrackRef.current = trackId;
-    setSelectedTrackId(trackId);
+    if (!selectedRef.current.has(trackId)) {
+      anchorRef.current = trackId;
+      setSelectedIds(new Set([trackId]));
+    }
   }, []);
+  /** The rows a menu action applies to, in listed order: the whole
+   *  selection when the right-clicked row is part of one, else that row. */
+  const menuIds = (): number[] => {
+    const target = menuTrackRef.current;
+    if (target == null) return [];
+    const sel = selectedRef.current;
+    return sel.size > 1 && sel.has(target) ? orderRef.current.filter((id) => sel.has(id)) : [target];
+  };
   const handleOpenArtist = useCallback(
     (artistId: number, artistTitle: string) => onNavigateToArtist?.(artistId, artistTitle),
     [onNavigateToArtist]
@@ -343,7 +404,8 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
     if (idx < 0) return;
     focusConsumedRef.current = focusRequest.nonce;
     scrollToIndex(idx, "center");
-    setSelectedTrackId(focusRequest.trackId);
+    anchorRef.current = focusRequest.trackId;
+    setSelectedIds(new Set([focusRequest.trackId]));
   }, [focusRequest, rows, filtered, scrollToIndex]);
 
   if (rows === null) {
@@ -396,7 +458,7 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
                   t={t}
                   index={i}
                   isCurrent={isCurrent}
-                  isSelected={selectedTrackId === t.id}
+                  isSelected={selectedIds.has(t.id)}
                   playing={isCurrent ? (playing ?? false) : false}
                   onPlayAt={handlePlayAt}
                   onSelect={handleSelect}
@@ -411,57 +473,75 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
             })}
           </ContextMenuTrigger>
           <ContextMenuContent>
-            {onEnqueue && (
-              <>
-                <ContextMenuItem
-                  onClick={() => {
-                    const idx = filtered.findIndex((r) => r.id === menuTrackRef.current);
-                    if (idx >= 0) onEnqueue([queue[idx]], "next");
-                  }}
-                >
-                  <ListStart size={14} />
-                  Play next
-                </ContextMenuItem>
-                <ContextMenuItem
-                  onClick={() => {
-                    const idx = filtered.findIndex((r) => r.id === menuTrackRef.current);
-                    if (idx >= 0) onEnqueue([queue[idx]], "last");
-                  }}
-                >
-                  <ListEnd size={14} />
-                  Add to queue
-                </ContextMenuItem>
-              </>
-            )}
-            <ContextMenuItem onClick={() => setEditTrackId(menuTrackRef.current)}>
-              <Pencil size={14} />
-              Edit metadata
-            </ContextMenuItem>
-            {/* Loose tracks only — album tracks match through their release pin. */}
-            {!mbHidden &&
-              menuTrackRef.current != null &&
-              filtered.find((r) => r.id === menuTrackRef.current)?.album_id == null && (
-                <ContextMenuItem onClick={() => setMatchTrack(menuTrackRef.current)}>
-                  <Disc3 size={14} />
-                  Match to MusicBrainz…
-                </ContextMenuItem>
-              )}
-            <LoveMenuItem
-              resolve={() => {
-                const t = rows?.find((r) => r.id === menuTrackRef.current);
-                return t ? { id: t.id, loved: t.loved } : null;
-              }}
-            />
-            <ContextMenuItem
-              onClick={() => {
-                const t = rows?.find((r) => r.id === menuTrackRef.current);
-                if (t) setPlaylistFor({ id: t.id, title: trackDisplayTitle(t.title, t.file_path) });
-              }}
-            >
-              <ListPlus size={14} />
-              Add to playlist
-            </ContextMenuItem>
-            <RevealMenuItem resolve={() => menuTrackRef.current} />
+            {(() => {
+              // Rendered as the menu opens, after the right-click settled the
+              // selection: more than one row = the multi-row menu (queue and
+              // playlist for all of them; the one-track actions step aside).
+              const many =
+                menuTrackRef.current != null && selectedIds.size > 1 && selectedIds.has(menuTrackRef.current)
+                  ? selectedIds.size
+                  : 0;
+              const enqueue = (mode: "next" | "last") => {
+                const ids = new Set(menuIds());
+                const items = queue.filter((_, i) => ids.has(filtered[i].id));
+                if (items.length > 0) onEnqueue?.(items, mode);
+              };
+              return (
+                <>
+                  {onEnqueue && (
+                    <>
+                      <ContextMenuItem onClick={() => enqueue("next")}>
+                        <ListStart size={14} />
+                        {many ? `Play ${many} tracks next` : "Play next"}
+                      </ContextMenuItem>
+                      <ContextMenuItem onClick={() => enqueue("last")}>
+                        <ListEnd size={14} />
+                        {many ? `Add ${many} tracks to queue` : "Add to queue"}
+                      </ContextMenuItem>
+                    </>
+                  )}
+                  {!many && (
+                    <ContextMenuItem onClick={() => setEditTrackId(menuTrackRef.current)}>
+                      <Pencil size={14} />
+                      Edit metadata
+                    </ContextMenuItem>
+                  )}
+                  {/* Loose tracks only — album tracks match through their release pin. */}
+                  {!many &&
+                    !mbHidden &&
+                    menuTrackRef.current != null &&
+                    filtered.find((r) => r.id === menuTrackRef.current)?.album_id == null && (
+                      <ContextMenuItem onClick={() => setMatchTrack(menuTrackRef.current)}>
+                        <Disc3 size={14} />
+                        Match to MusicBrainz…
+                      </ContextMenuItem>
+                    )}
+                  {!many && (
+                    <LoveMenuItem
+                      resolve={() => {
+                        const t = rows?.find((r) => r.id === menuTrackRef.current);
+                        return t ? { id: t.id, loved: t.loved } : null;
+                      }}
+                    />
+                  )}
+                  <ContextMenuItem
+                    onClick={() => {
+                      const ids = menuIds();
+                      if (ids.length > 1) {
+                        setPlaylistFor({ ids, title: null });
+                        return;
+                      }
+                      const t = rows?.find((r) => r.id === ids[0]);
+                      if (t) setPlaylistFor({ ids: [t.id], title: trackDisplayTitle(t.title, t.file_path) });
+                    }}
+                  >
+                    <ListPlus size={14} />
+                    {many ? `Add ${many} tracks to playlist` : "Add to playlist"}
+                  </ContextMenuItem>
+                  {!many && <RevealMenuItem resolve={() => menuTrackRef.current} />}
+                </>
+              );
+            })()}
           </ContextMenuContent>
         </ContextMenu>
       )}
@@ -471,7 +551,8 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
           if (!o) setPlaylistFor(null);
         }}
         libraryId={libraryId}
-        entryId={playlistFor?.id ?? null}
+        entryId={playlistFor?.ids[0] ?? null}
+        entryIds={playlistFor?.ids}
         entryTitle={playlistFor?.title ?? null}
         onAdded={() => onPlaylistsChanged?.()}
       />

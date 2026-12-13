@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::commands::MatchMode;
 use crate::AppState;
 
 /// Only one pass at a time — overlapping passes must not double the request
@@ -1602,7 +1601,7 @@ pub struct ReleaseFit {
     pub unpaired: i64,
     /// Our tracks whose title matches the slot's AND whose length agrees
     /// within the five-second window — counted for every track, prints or
-    /// not. The careful bar needs this at `tracks` on top of `hits` there
+    /// not. A pin needs this at `tracks` on top of `hits` there
     /// (a print hit used to skip both checks). Rows stored before the
     /// field existed read as 0.
     #[serde(default)]
@@ -1783,10 +1782,8 @@ enum Judgement {
     /// A request failed — unjudged; next time.
     Deferred,
     /// Pin this release (the note is the History row's reason). The fits
-    /// ride along so the picker can still show the field. `assumed` =
-    /// quick mode picked one of several identical releases — stored as
-    /// 'assumed' so the rows and the dialog say so and the person can swap.
-    Pin { full: MbReleaseFull, note: &'static str, fits: Vec<ReleaseFit>, signature: String, assumed: bool },
+    /// ride along so the picker can still show the field.
+    Pin { full: MbReleaseFull, note: &'static str, fits: Vec<ReleaseFit>, signature: String },
     /// Not certain: the picker's short list.
     Open { kind: &'static str, fits: Vec<ReleaseFit>, preselect: Option<String>, signature: String },
 }
@@ -1823,14 +1820,13 @@ async fn store_release_resolve(
 /// the ladder. `force` re-judges a version already judged on the same
 /// files and list (the dialog's button); the pass never does. Requests
 /// are recorded as failures under "release-resolve" and the version is
-/// deferred. `mode` sets the ladder's bar (see MatchMode).
+/// deferred.
 async fn judge_version(
     pool: &SqlitePool,
     client: &reqwest::Client,
     library_id: &str,
     v: &VersionRef,
     force: bool,
-    mode: MatchMode,
 ) -> Result<Judgement, String> {
     let key = format!("{}|{}", v.album_id, v.folder);
     let ours: Vec<OurVersionTrack> = sqlx::query_as::<_, (i64, String, Option<i64>, Option<i64>, Option<i64>, Option<String>)>(
@@ -1924,8 +1920,8 @@ async fn judge_version(
         c
     };
     // The release the tags' catalogue number names, when it names exactly
-    // one of the field. Careful mode only LEADS the picker with it (a
-    // catalogue number alone isn't proof of the files); quick mode pins it.
+    // one of the field. It only LEADS the picker (a catalogue number
+    // alone isn't proof of the files), it never pins.
     let by_catno: Option<&MbReleaseFull> = v
         .catno
         .as_deref()
@@ -1945,38 +1941,13 @@ async fn judge_version(
         let first = track_list_shape(&exact_fits[0].1);
         exact_fits.iter().all(|(_, full)| track_list_shape(full) == first)
     };
-    let mut pin: Option<(&MbReleaseFull, &'static str, bool)> = None;
-    match mode {
-        // Only one release fits, every track's print names the recording at
-        // its slot, every title matches and every length agrees. Nothing
-        // short of that; nothing assumed.
-        MatchMode::Careful => {
-            if let [(f, full)] = exact_fits.as_slice() {
-                if f.hits == f.tracks && f.agreed == f.tracks {
-                    pin = Some((full, "release by fingerprints", false));
-                }
-            }
+    // The pass pins only what it can prove: exactly one release fits,
+    // every track's print names the recording at its slot, every title
+    // matches and every length agrees. Nothing short of that.
+    if let [(f, full)] = exact_fits.as_slice() {
+        if f.hits == f.tracks && f.agreed == f.tracks {
+            return Ok(Judgement::Pin { full: full.clone(), note: "release by fingerprints", fits: all_fits, signature });
         }
-        MatchMode::Quick => {
-            if let Some(full) = by_catno {
-                pin = Some((full, "release by catalogue number", false));
-            } else if let [(f, full)] = exact_fits.as_slice() {
-                if f.unpaired == 0 && f.hits * 4 >= f.tracks * 3 {
-                    pin = Some((full, "release by fingerprints", false));
-                }
-            } else if equivalent {
-                // Identical track lists: the same tracks and credits
-                // whichever, so the plausible one (the list's order:
-                // official, oldest first) goes on, marked assumed.
-                let (f, full) = exact_fits[0];
-                if f.unpaired == 0 && f.hits * 4 >= f.tracks * 3 {
-                    pin = Some((full, "release assumed among identical releases", true));
-                }
-            }
-        }
-    }
-    if let Some((full, note, assumed)) = pin {
-        return Ok(Judgement::Pin { full: full.clone(), note, fits: all_fits, signature, assumed });
     }
     // Not pinned: what the picker shows. Exact fits first, then by hits;
     // the list's own order (official, oldest first) breaks ties, so an
@@ -2034,14 +2005,12 @@ pub async fn mb_release_judge(
         return Err("This album isn't matched to a release group yet".to_string());
     };
     let client = mb_client()?;
-    let mode = crate::commands::library_match_mode(pool, &library_id).await?;
     let v = VersionRef { album_id, title, release_db_id: rid, folder: folder.clone(), catno, group_id };
-    match judge_version(pool, &client, &library_id, &v, true, mode).await? {
-        Judgement::Pin { full, fits, signature, assumed, .. } => {
+    match judge_version(pool, &client, &library_id, &v, true).await? {
+        Judgement::Pin { full, fits, signature, .. } => {
             // On demand nothing pins: the one the pass would have pinned
-            // leads the list (an assumed pick = the identical set, preselected).
-            let kind = if assumed { "equivalent" } else { "narrowed" };
-            store_release_resolve(pool, album_id, &folder, kind, &signature, &fits, Some(&full.release_id)).await?;
+            // leads the list.
+            store_release_resolve(pool, album_id, &folder, "narrowed", &signature, &fits, Some(&full.release_id)).await?;
         }
         Judgement::Open { kind, fits, preselect, signature } => {
             store_release_resolve(pool, album_id, &folder, kind, &signature, &fits, preselect.as_deref()).await?;
@@ -2096,7 +2065,6 @@ async fn resolve_releases(
     let keep: Vec<String> = versions.iter().map(|v| format!("{}|{}", v.0, v.4)).collect();
     prune_fetch_failures(pool, library_id, "release-resolve", &keep).await?;
     let total = versions.len();
-    let mode = crate::commands::library_match_mode(pool, library_id).await?;
     let mut pinned = 0usize;
     let mut examined = 0usize;
     for (i, (album_id, title, artist, release_db_id, folder, catno, group_id)) in versions.into_iter().enumerate() {
@@ -2108,17 +2076,14 @@ async fn resolve_releases(
             serde_json::json!({ "libraryId": library_id, "phase": "releases", "done": i, "total": total, "name": album_progress_label(artist.as_deref(), &title) }),
         );
         let v = VersionRef { album_id, title: title.clone(), release_db_id, folder: folder.clone(), catno, group_id };
-        match judge_version(pool, client, library_id, &v, false, mode).await? {
+        match judge_version(pool, client, library_id, &v, false).await? {
             Judgement::Skipped | Judgement::Deferred => {}
-            Judgement::Pin { full, note, fits, signature, assumed } => {
+            Judgement::Pin { full, note, fits, signature } => {
                 examined += 1;
                 apply_release(pool, library_id, album_id, &title, &full, TIER_MB, &folder, Some(note)).await?;
-                // The field stays on record ('pinned' / 'assumed'):
-                // unmatching later keeps the picker informed instead of
-                // starting blind, and an assumed pick says so on its row.
-                let kind = if assumed { "assumed" } else { "pinned" };
-                let preselect = if assumed { Some(full.release_id.as_str()) } else { None };
-                store_release_resolve(pool, album_id, &folder, kind, &signature, &fits, preselect).await?;
+                // The field stays on record ('pinned'): unmatching later
+                // keeps the picker informed instead of starting blind.
+                store_release_resolve(pool, album_id, &folder, "pinned", &signature, &fits, None).await?;
                 pinned += 1;
             }
             Judgement::Open { kind, fits, preselect, signature } => {
@@ -2209,7 +2174,7 @@ mod release_resolve_tests {
         let full = release("x", vec![mb(1, 1, "A", 100, Some("r1")), mb(1, 2, "B", 200, Some("r2")), mb(1, 3, "C", 300, Some("r9"))]);
         let fit = score_release(&ours, &recs, 2, &full).expect("fits");
         assert_eq!((fit.hits, fit.identified, fit.tracks, fit.exact, fit.unpaired), (2, 2, 3, true, 0));
-        // Every title matches and every length agrees: the careful bar's
+        // Every title matches and every length agrees: the pin bar's
         // other half (hits would still be short of 3 here).
         assert_eq!(fit.agreed, 3);
         // A print hit whose slot has another title and a length 20s off
@@ -4899,8 +4864,8 @@ async fn apply_release(
     // track-list diff, and the match itself all scope to this release; other
     // releases of the card keep their own matches untouched.
     folder: &str,
-    // Why a MACHINE pin deserves a History row ("release by fingerprints",
-    // "release by catalogue number") — see apply_group's note.
+    // Why a MACHINE pin deserves a History row ("release by fingerprints")
+    // — see apply_group's note.
     note: Option<&str>,
 ) -> Result<(), String> {
     // Which tracks the two sides disagree about — recorded before anything is

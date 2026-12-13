@@ -598,40 +598,6 @@ pub(crate) async fn library_online_metadata(
     Ok(row.map(|(v,)| v != "off").unwrap_or(true))
 }
 
-/// How far the matching pass goes on its own when it isn't certain
-/// (library_setting 'match_mode'). Their design, 2026-10-22: a per-library
-/// choice made at creation (music libraries with online metadata on) and
-/// in Library settings.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MatchMode {
-    /// Pins only what it can prove — every track confirmed by fingerprint,
-    /// title and length agreeing. Everything else waits for the person.
-    Careful,
-    /// Pins on the looser bar (three quarters by fingerprint, the rest
-    /// paired by title and length), and when several identical releases
-    /// fit, picks the plausible one and marks it assumed.
-    Quick,
-}
-
-/// Absent row = careful: the one library that predates the setting gets
-/// the strict behaviour; every create since writes the row.
-pub(crate) async fn library_match_mode(
-    pool: &sqlx::SqlitePool,
-    library_id: &str,
-) -> Result<MatchMode, String> {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT value FROM library_setting WHERE library_id = ? AND key = 'match_mode'",
-    )
-    .bind(library_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(match row.as_ref().map(|(v,)| v.as_str()) {
-        Some("quick") => MatchMode::Quick,
-        _ => MatchMode::Careful,
-    })
-}
-
 #[tauri::command]
 pub async fn get_app_version() -> Result<String, String> {
     Ok(env!("CARGO_PKG_VERSION").to_string())
@@ -1936,7 +1902,7 @@ pub async fn get_entries(
                 }
                 if let Some(n) = appears_by_artist.get(&id) {
                     if *n > 0 {
-                        parts.push(format!("{n} appearance{}", if *n == 1 { "" } else { "s" }));
+                        parts.push(format!("{n} feature{}", if *n == 1 { "" } else { "s" }));
                     }
                 }
                 if let Some(n) = loose_by_artist.get(&id) {
@@ -1991,7 +1957,7 @@ pub async fn get_entries(
                     parts.push(format!("{releases} release{}", if releases == 1 { "" } else { "s" }));
                 }
                 if appears > 0 {
-                    parts.push(format!("{appears} appearance{}", if appears == 1 { "" } else { "s" }));
+                    parts.push(format!("{appears} feature{}", if appears == 1 { "" } else { "s" }));
                 }
                 let loose = loose_by_artist.get(&id).copied().unwrap_or(0);
                 if loose > 0 {

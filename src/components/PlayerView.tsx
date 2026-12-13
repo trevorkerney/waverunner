@@ -57,7 +57,11 @@ export function PlayerView({ state, actions }: PlayerViewProps) {
 
   return (
     <div
-      className={`relative flex-1 overflow-hidden ${showControls ? "" : "cursor-none"}`}
+      // Idle: the cursor goes with the controls. Buttons carry their own
+      // `cursor: pointer` (App.css), which inheritance from this box can't
+      // override — so every descendant is told too, or the cursor stayed
+      // whenever it rested on prev / play / next.
+      className={`relative flex-1 overflow-hidden ${showControls ? "" : "cursor-none [&_*]:cursor-none!"}`}
       // Black until mpv has presented a frame — transparent any earlier and
       // the desktop shows through the window for a beat.
       style={{ background: state.loading || !state.presenting ? "black" : "transparent" }}

@@ -55,7 +55,10 @@ jobs:
           tauriScript: pnpm tauri
           tagName: ${{ github.ref_name }}
           releaseName: "waverunner ${{ github.ref_name }}"
-          releaseBody: "Download the installer below to get started."
+          releaseBody: |
+            Download the installer below to get started.
+
+            waverunner is free software under the GNU General Public License, version 3 or later. The source for this build is the "Source code" archive on this page. The installer bundles a GPL build of libmpv; its license and where to get its source are in `licenses/NOTICE.txt` in the install folder.
           releaseDraft: false
           prerelease: true
           updaterJsonPreferNsis: true

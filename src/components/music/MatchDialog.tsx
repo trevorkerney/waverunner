@@ -1466,8 +1466,6 @@ export function MatchDialog({
                 <p className="px-1 text-[11px] text-primary">
                   {resolve.kind === "equivalent"
                     ? `The matching pass narrowed this to ${resolve.candidates.length} releases with identical track lists — any of them gives the same tracks and credits; the earliest official one is first.`
-                    : resolve.kind === "assumed"
-                      ? `The matching pass assumed the current release from ${resolve.candidates.length} with identical track lists — the same tracks and credits whichever; pick another here if you know which one your files are.`
                     : resolve.kind === "pinned" || resolve.kind === "declined"
                       ? `By fingerprint, ${resolve.candidates.length} ${resolve.candidates.length === 1 ? "release fits" : "releases fit"} your files — listed first, each with how many tracks the prints place on it.`
                       : `The matching pass narrowed this to ${resolve.candidates.length} ${resolve.candidates.length === 1 ? "release that fits" : "releases that fit"} your files — listed first, each with how many tracks the fingerprints place on it.`}

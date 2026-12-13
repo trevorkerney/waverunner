@@ -103,7 +103,7 @@ export function ArtistsGrid({ entries, getCoverUrl, onNavigate, gridRef, sortMod
   // Subtitle matches the ACTIVE SORT — the backend bakes all three variants
   // into otherwise-unused display slots so local sort switches need no refetch:
   //   collection_display — credits mode (per-type breakdown)
-  //   role_display       — alphabetical ("2 releases · 4 appearances · 7 loved")
+  //   role_display       — alphabetical ("2 releases · 4 features · 7 loved")
   //   season_display     — loved mode ("N loved")
   // Liked mode ranks by both hearts together, so its subtitle is the one
   // combined number ("N loved/liked") — folded here from the loved-mode

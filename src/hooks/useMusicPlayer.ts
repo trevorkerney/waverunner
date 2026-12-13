@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { MusicQueueItem, TrackQueueInfo } from "../types";
 import { trackDisplayTitle } from "../components/music/musicQueue";
+import { toast } from "@/lib/toast";
 
 /**
  * Music playback — a second, audio-only mpv instance behind the persistent
@@ -255,6 +256,10 @@ export function useMusicPlayer(): [MusicPlayerState, MusicPlayerActions] {
   // natively and eof-reached is not trusted. Any mutation of what-plays-next
   // (enqueue, shuffle, loop, removals) must re-arm via rearmPrefetch().
   const prefetchedRef = useRef<NextTarget | null>(null);
+  // The current track's file couldn't be opened (see the end-file listener):
+  // the bar holds it paused, and the next press of play tries it again — the
+  // drive may be back by then. Loading anything clears it.
+  const failedRef = useRef(false);
 
   /** Applies a target's state transition (refs + React state). The file is
    *  already playing (native advance) or about to be loaded by the caller. */
@@ -315,6 +320,7 @@ export function useMusicPlayer(): [MusicPlayerState, MusicPlayerActions] {
   const loadTarget = useCallback(
     async (t: NextTarget) => {
       prefetchedRef.current = null; // loadfile replaces mpv's playlist
+      failedRef.current = false;
       setPosition(0);
       applyTargetState(t);
       armLoading();
@@ -440,8 +446,16 @@ export function useMusicPlayer(): [MusicPlayerState, MusicPlayerActions] {
   );
 
   const togglePause = useCallback(async () => {
+    if (failedRef.current) {
+      const cur = currentItem();
+      if (cur) {
+        failedRef.current = false;
+        await loadTarget({ kind: "repeat", item: cur });
+        return;
+      }
+    }
     await invoke("music_command", { cmd: "cycle", args: ["pause"] });
-  }, []);
+  }, [currentItem, loadTarget]);
 
   const next = useCallback(async () => {
     if (loadingRef.current) return;
@@ -680,7 +694,27 @@ export function useMusicPlayer(): [MusicPlayerState, MusicPlayerActions] {
 
     unlisteners.push(
       listen<{ reason: number }>("music-end-file", (event) => {
-        if (event.payload.reason !== 0 || !activeRef.current) return;
+        if (!activeRef.current) return;
+        if (event.payload.reason === 4) {
+          // mpv couldn't open the file — moved or renamed since the scan, or
+          // its drive / network share isn't there. The bar used to sit at
+          // 0:00 claiming to play, its button dead. Now: playback stops
+          // (so a prefetched next track can't start under the wrong title),
+          // the bar shows paused, and it says why. Play retries the file.
+          prefetchedRef.current = null;
+          clearLoading();
+          failedRef.current = true;
+          invoke("music_command", { cmd: "stop", args: [] }).catch(() => {});
+          setState((s) => ({ ...s, isPlaying: false }));
+          const item = explicitCurrentRef.current ?? queueRef.current[indexRef.current] ?? null;
+          toast.error(
+            item
+              ? `Couldn't open “${trackDisplayTitle(item.title, item.path)}”. The file may have been moved or renamed, or its drive isn't connected.`
+              : "Couldn't open the file. It may have been moved or renamed, or its drive isn't connected.",
+          );
+          return;
+        }
+        if (event.payload.reason !== 0) return;
         const pre = prefetchedRef.current;
         if (pre) {
           // mpv advanced NATIVELY into the prefetched entry (gapless) — sync

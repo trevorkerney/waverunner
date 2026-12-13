@@ -107,8 +107,6 @@ export interface LibraryRunsApi {
     format: string;
     source: string;
     onlineMetadata: boolean;
-    /** Music only; ignored otherwise. */
-    matchMode: "careful" | "quick";
   }) => Promise<void>;
   rescan: (library: Library) => Promise<void>;
   stopScan: (libraryId: string) => Promise<void>;
@@ -442,7 +440,7 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
     };
   }, [libMeta, update]);
 
-  const createLibrary = useCallback<LibraryRunsApi["createLibrary"]>(async ({ name, paths, format, source, onlineMetadata, matchMode }) => {
+  const createLibrary = useCallback<LibraryRunsApi["createLibrary"]>(async ({ name, paths, format, source, onlineMetadata }) => {
     if (creatingGlobal) {
       toast.info("A library is already being created");
       return;
@@ -452,17 +450,14 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
     try {
       const library = await invoke<Library>("create_library", { name, paths, format, source });
       pendingScanRef.current.delete(library.id);
-      // Both choices recorded explicitly, before afterScan so its opt-out
-      // check sees them. The readers' fallbacks (absent = on / careful)
-      // exist for libraries created before the settings did, not for this.
+      // The choice is recorded explicitly, before afterScan so its opt-out
+      // check sees it. The reader's fallback (absent = on) exists for
+      // libraries created before the setting did, not for this.
       await invoke("set_library_setting", {
         libraryId: library.id,
         key: "online_metadata",
         value: onlineMetadata ? "on" : "off",
       });
-      if (format === "music") {
-        await invoke("set_library_setting", { libraryId: library.id, key: "match_mode", value: matchMode });
-      }
       await cbRef.current.onLibrariesChanged();
       cbRef.current.onScanFinished(library.id, true);
       await afterScan(library.id, library.name, format, true);

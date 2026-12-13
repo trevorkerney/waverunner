@@ -4053,6 +4053,23 @@ pub(crate) enum RescanReport<'a> {
     Silent,
 }
 
+/// A base folder that can't be listed right now — an unplugged drive, a
+/// network share that's asleep, offline or not mapped. The walk treats an
+/// unreadable folder as an empty one, so a rescan over it would find no
+/// files and its sweep would delete every album and track under it (their
+/// ids, plays, loves and matches with them) — the whole library on a full
+/// rescan, the edited albums on a scoped one. So a rescan refuses to run,
+/// and refuses to sweep, while any base is out of reach.
+fn unreachable_base(base_paths: &[(PathBuf, bool)]) -> Result<(), String> {
+    match base_paths.iter().find(|(p, _)| std::fs::read_dir(p).is_err()) {
+        Some((p, _)) => Err(format!(
+            "Can't reach {}. Check that the drive or network share is connected, then rescan — nothing was removed. If the folder is gone for good, remove it under Manage folders.",
+            p.display()
+        )),
+        None => Ok(()),
+    }
+}
+
 pub async fn rescan_music_library(
     report: RescanReport<'_>,
     pool: &SqlitePool,
@@ -4070,6 +4087,9 @@ pub async fn rescan_music_library(
         RescanReport::Callback(f) => f(folder, phase, done, total),
         RescanReport::Silent => {}
     };
+    // Before anything is touched: every base must be there (see
+    // unreachable_base — a missing one reads as "all its files are gone").
+    unreachable_base(base_paths)?;
     // Which stored paths this run is about: everything, or the tracks under
     // the scope's folders (walk folder = the file's folder, or the one above
     // a disc subfolder).
@@ -4153,6 +4173,9 @@ pub async fn rescan_music_library(
         all_loose.extend(out.loose);
         write_issues(pool, library_id, &issues, *sound).await?;
     }
+    // And again before the build and its sweep: a share that dropped while
+    // the files were being read left this run holding only part of them.
+    unreachable_base(base_paths)?;
     let mut all_loose = all_loose;
     let splits = load_artist_splits(pool, library_id).await?;
     let albums = apply_artist_splits(&splits, all_albums, &mut all_loose);

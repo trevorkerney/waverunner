@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Children, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Play, Music2, Pencil, Scissors, LayoutGrid, List, ArrowUpDown, Disc3, ListPlus, ListStart, ListEnd, VenetianMask, HardDriveDownload } from "lucide-react";
 import { CoversDialog, CoversMenuItem } from "../CoversDialog";
@@ -128,6 +128,23 @@ interface ArtistDetailPageProps {
   onEnqueue?: (items: MusicQueueItem[], mode: "next" | "last") => void;
 }
 
+/** A grid card's title, wrapping like the Albums page's: the last word
+ *  stays on one line with whatever trails it (release count, MB dot), so a
+ *  badge never lands alone on a new line. */
+function WrappingTitle({ title, children }: { title: string; children?: ReactNode }) {
+  if (Children.toArray(children).length === 0) return <>{title}</>;
+  const cut = title.lastIndexOf(" ");
+  return (
+    <>
+      {cut === -1 ? "" : title.slice(0, cut + 1)}
+      <span className="whitespace-nowrap">
+        {cut === -1 ? title : title.slice(cut + 1)}
+        {children}
+      </span>
+    </>
+  );
+}
+
 function displayCover(covers: string[], selected: string | null): string | null {
   if (selected && covers.includes(selected)) return selected;
   return covers[0] ?? null;
@@ -168,7 +185,9 @@ export function ArtistDetailPage({
   const [matchAlbum, setMatchAlbum] = useState<{ id: number; releaseId: number; label: string } | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   /** Covers menu target — an album card's DEFAULT release. */
-  const [coversFor, setCoversFor] = useState<{ id: number; title: string } | null>(null);
+  // `releaseId` null = the album's default release (the grids); the detail
+  // view passes the release its picker shows.
+  const [coversFor, setCoversFor] = useState<{ id: number; title: string; releaseId?: number | null } | null>(null);
   // Persona links, both directions: "Persona of J. Cole" on the mask's page,
   // "Also performs as kiLL edward" on the human's.
   const [personaLinks, setPersonaLinks] = useState<{
@@ -441,8 +460,8 @@ export function ArtistDetailPage({
                   title={isHeld ? "Being combined — updates when the job lands" : undefined}
                 >
                   <div className="flex items-center gap-5">
-                    {/* Right-click the art: the covers menu for the album's
-                        DEFAULT release (this view pins the default). */}
+                    {/* Right-click the art: the covers menu for the release
+                        this block shows (its picker's choice). */}
                     <ContextMenu>
                       <ContextMenuTrigger
                         render={
@@ -481,7 +500,15 @@ export function ArtistDetailPage({
                       </button>
                       </ContextMenuTrigger>
                       <ContextMenuContent>
-                        <CoversMenuItem onOpen={() => setCoversFor({ id: album.id, title: album.title })} />
+                        <CoversMenuItem
+                          onOpen={() =>
+                            setCoversFor({
+                              id: album.id,
+                              title: d && release ? releaseTitle(d, release) : album.title,
+                              releaseId: release?.id ?? null,
+                            })
+                          }
+                        />
                       </ContextMenuContent>
                     </ContextMenu>
                     <div className="min-w-0">
@@ -1012,19 +1039,20 @@ export function ArtistDetailPage({
               <div className="min-w-0 pb-2.5">
               <button
                 onClick={() => onOpenAlbum(album)}
-                className="block w-full truncate text-left text-sm font-medium hover:underline"
+                className="block w-full text-left text-sm font-medium hover:underline"
                 title={album.release_count > 1 ? `${album.title} · ${album.release_count} releases` : album.title}
               >
-                {album.title}
-                {/* Albums-page parity: the record icon + count on
-                    multi-release albums, after the title. */}
-                {album.release_count > 1 && (
-                  <span className="ml-1.5 inline-flex -translate-y-px items-center gap-0.5 align-middle text-xs font-normal text-muted-foreground">
-                    <Disc3 size={12} />
-                    {album.release_count}
-                  </span>
-                )}
-                {!mbHidden && <MbDot state={album.mb_state} className="ml-1.5 -translate-y-px" />}
+                <WrappingTitle title={album.title}>
+                  {/* Albums-page parity: the record icon + count on
+                      multi-release albums, after the title. */}
+                  {album.release_count > 1 && (
+                    <span className="ml-1.5 inline-flex -translate-y-px items-center gap-0.5 align-middle text-xs font-normal text-muted-foreground">
+                      <Disc3 size={12} />
+                      {album.release_count}
+                    </span>
+                  )}
+                  {!mbHidden && <MbDot state={album.mb_state} className="ml-1.5 -translate-y-px" />}
+                </WrappingTitle>
               </button>
               <p className="truncate text-xs text-muted-foreground">
                 {[album.year]
@@ -1296,11 +1324,12 @@ export function ArtistDetailPage({
                   <div className="min-w-0 pb-2.5">
                     <button
                       onClick={() => onOpenAlbum(album)}
-                      className="block w-full truncate text-left text-sm font-medium hover:underline"
+                      className="block w-full text-left text-sm font-medium hover:underline"
                       title={album.title}
                     >
-                      {album.title}
-                      {!mbHidden && <MbDot state={album.mb_state} className="ml-1.5 -translate-y-px" />}
+                      <WrappingTitle title={album.title}>
+                        {!mbHidden && <MbDot state={album.mb_state} className="ml-1.5 -translate-y-px" />}
+                      </WrappingTitle>
                     </button>
                     <p className="truncate text-xs text-muted-foreground">
                       {[album.artist_title, album.year].filter(Boolean).join(", ") || " "}
@@ -1444,11 +1473,12 @@ export function ArtistDetailPage({
                       <div className="min-w-0 pb-2.5">
                         <button
                           onClick={() => onOpenAlbum(album)}
-                          className="block w-full truncate text-left text-sm font-medium hover:underline"
+                          className="block w-full text-left text-sm font-medium hover:underline"
                           title={album.title}
                         >
-                          {album.title}
-                          {!mbHidden && <MbDot state={album.mb_state} className="ml-1.5 -translate-y-px" />}
+                          <WrappingTitle title={album.title}>
+                            {!mbHidden && <MbDot state={album.mb_state} className="ml-1.5 -translate-y-px" />}
+                          </WrappingTitle>
                         </button>
                         <p className="truncate text-xs text-muted-foreground">{album.year ?? " "}</p>
                       </div>
@@ -1561,7 +1591,7 @@ export function ArtistDetailPage({
             kind: "release",
             libraryId,
             albumId: coversFor.id,
-            releaseId: null,
+            releaseId: coversFor.releaseId ?? null,
             title: coversFor.title,
           }
         }

@@ -2,11 +2,13 @@
   "name": "waverunner",
   "private": true,
   "version": "0.1.0",
+  "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "notices": "node scripts/third-party-notices.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

@@ -1405,13 +1405,6 @@ const AlbumRow = memo(function AlbumRow({
             no release of the group fits your files
           </span>
         )}
-        {/* Quick mode's pick among identical releases: pinned, but said
-            so — the dialog's picker swaps it. */}
-        {a.state === "release" && a.resolve_kind === "assumed" && (
-          <span className="ml-1.5 text-[11px] text-primary">
-            assumed from {a.resolve_count} identical releases
-          </span>
-        )}
       </span>
       {/* Identical pressings: the one click, right here — applies the
           earliest official one the pass preselected. */}

@@ -1,0 +1,67 @@
+waverunner
+==========
+
+Copyright (C) 2026 Trevor Kerney
+
+waverunner is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+waverunner is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+The full text of the license is in GPL-3.0.txt, next to this file.
+
+
+Source code
+-----------
+
+    https://github.com/trevorkerney/waverunner
+
+Every release is built from the git tag that carries its version number, for
+example v1.0.0-alpha.12.4. The matching source archive is attached to that
+release on GitHub, on the same page as the installer.
+
+
+Bundled libmpv (lib/libmpv-2.dll)
+---------------------------------
+
+Playback is done by libmpv, which waverunner loads at run time from the "lib"
+folder beside this one. The copy shipped here is a prebuilt binary made with
+the mpv-winbuild-cmake build system. waverunner does not modify it.
+
+It is a GPL build of mpv. It statically includes FFmpeg configured with its
+GPL parts, x264, x265, Xvid, Rubber Band, libdvdnav, libdvdread, davs2 and
+many other libraries, and is licensed under the GNU General Public License,
+version 2 or (at your option) any later version. waverunner distributes it
+under version 3 of that license (GPL-3.0.txt).
+
+Because waverunner is distributed together with this library, the installed
+program as a whole is covered by the GNU General Public License, version 3 or
+any later version.
+
+Where to get the source of the library:
+
+    mpv             https://github.com/mpv-player/mpv
+    FFmpeg          https://git.ffmpeg.org/ffmpeg.git
+    build scripts   https://github.com/shinchiro/mpv-winbuild-cmake
+                    Its "packages" folder names every library that goes into
+                    the binary and the repository each one is built from.
+
+The mpv and FFmpeg commits this copy was built from, and its SHA-256, are
+recorded at the top of THIRD-PARTY-NOTICES.txt. If you cannot get the source
+from the locations above, open an issue at
+
+    https://github.com/trevorkerney/waverunner/issues
+
+and it will be provided.
+
+
+Other third-party software
+--------------------------
+
+waverunner is built from many open-source Rust crates and npm packages.
+THIRD-PARTY-NOTICES.txt, next to this file, lists each one with its license
+and reproduces the license texts and copyright notices they require.

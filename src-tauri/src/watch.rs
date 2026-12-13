@@ -35,8 +35,11 @@ impl WatchTarget {
 }
 
 /// Upsert one progress sample. Crossing the watched threshold marks the row
-/// watched (sticky) and clears the resume point; below the floor nothing is
-/// created, so brushing past a title leaves no trace.
+/// watched and clears the resume point; below the floor nothing is created,
+/// so brushing past a title leaves no trace. Playing a WATCHED title past
+/// the floor makes it unwatched again (their call, 2026-12-12): it's
+/// in progress — on the Continue Watching rail — until it's finished or
+/// marked watched by hand. `watched_at` keeps the first finish.
 pub async fn record_progress(pool: &SqlitePool, target: WatchTarget, position_secs: f64, duration_secs: f64) {
     if duration_secs <= 0.0 || position_secs < 0.0 {
         return;
@@ -62,6 +65,7 @@ pub async fn record_progress(pool: &SqlitePool, target: WatchTarget, position_se
              ON CONFLICT({key}) DO UPDATE SET
                 position_secs = excluded.position_secs,
                 duration_secs = excluded.duration_secs,
+                watched = 0,
                 last_played_at = excluded.last_played_at"
         )
     } else {
@@ -204,8 +208,9 @@ pub(crate) async fn continue_for_show(
     pool: &SqlitePool,
     show_id: i64,
 ) -> Result<Option<ContinueTarget>, String> {
-    // A resume point is in-progress regardless of the sticky watched flag —
-    // a rewatch of a finished episode still deserves Continue.
+    // A resume point is in-progress whatever the watched flag says (a
+    // rewatch clears the flag as it records, but rows written before that
+    // rule can still hold both).
     let in_progress: Option<(i64, Option<i64>, Option<i64>, Option<f64>)> = sqlx::query_as(
         "SELECT e.id, s.season_number, e.episode_number, ew.position_secs
          FROM episode_watch ew
