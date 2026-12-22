@@ -1,4 +1,15 @@
+import { isServerLibrary, libraryHasPlaylists } from "@/types";
 import type { ComplicationNode, GenreSummary, Library, LibraryCounts, PlaylistSummary, ViewSpec } from "@/types";
+
+/** Sidebar nodes a server library doesn't get (see getComplicationsForLibrary).
+ *  Playlists is hidden only where the library has none (libraryHasPlaylists). */
+const SERVER_HIDDEN_NODES = new Set(["playlists", "metadata"]);
+
+function serverNodes(library: Library, nodes: ComplicationNode[]): ComplicationNode[] {
+  return nodes.filter(
+    (n) => !SERVER_HIDDEN_NODES.has(n.id) || (n.id === "playlists" && libraryHasPlaylists(library)),
+  );
+}
 
 export function getComplicationsForLibrary(
   library: Library,
@@ -7,10 +18,26 @@ export function getComplicationsForLibrary(
   genres?: GenreSummary[],
 ): ComplicationNode[] {
   switch (library.format) {
-    case "video":
-      return videoComplications(library.id, playlists, counts, genres);
-    case "music":
-      return musicComplications(library.id, playlists, counts, genres);
+    case "video": {
+      const nodes = videoComplications(library.id, playlists, counts, genres);
+      // The same for a server library's video: no Metadata page — its
+      // details are the server's, nothing is matched. Playlists show where
+      // they are the server's own (Jellyfin).
+      return isServerLibrary(library) ? serverNodes(library, nodes) : nodes;
+    }
+    case "music": {
+      // A Sounds library is its one page and its playlists (a server one's
+      // playlists where the server keeps them, like any server library).
+      if (library.sounds) {
+        const nodes = soundsComplications(library.id, playlists, counts);
+        return isServerLibrary(library) ? serverNodes(library, nodes) : nodes;
+      }
+      const nodes = musicComplications(library.id, playlists, counts, genres);
+      // A server library is browse-and-play: no Metadata page (nothing is
+      // matched or edited). Playlists show where they are the server's own
+      // (Jellyfin and Subsonic).
+      return isServerLibrary(library) ? serverNodes(library, nodes) : nodes;
+    }
     default:
       return [];
   }
@@ -67,13 +94,6 @@ function musicComplications(
       view: { kind: "tracks", libraryId },
     },
     {
-      id: "sounds",
-      label: "Sounds",
-      iconName: "Waves",
-      count: counts?.sounds,
-      view: { kind: "sounds", libraryId },
-    },
-    {
       id: "genres",
       label: "Genres",
       iconName: "Drama",
@@ -101,6 +121,45 @@ function musicComplications(
   // Universal import: under-tagged files import via fallbacks now, so there
   // is no needs-attention node — tag issues live in the metadata center.
   return nodes;
+}
+
+/** A Sounds library (Library.sounds): every sound on one page, told apart
+ *  there by category, plus playlists. No artists, albums or matching. */
+function soundsComplications(
+  libraryId: string,
+  playlists: PlaylistSummary[],
+  counts?: LibraryCounts,
+): ComplicationNode[] {
+  const playlistChildren: ComplicationNode[] = playlists.map((p) => ({
+    id: `playlist.${p.id}`,
+    label: p.title,
+    iconName: "ListMusic",
+    count: p.root_item_count,
+    view: {
+      kind: "playlist-detail",
+      libraryId,
+      playlistId: p.id,
+      playlistName: p.title,
+      collectionId: null,
+    },
+  }));
+  return [
+    {
+      id: "all-sounds",
+      label: "Sounds",
+      iconName: "Waves",
+      count: counts?.sounds,
+      view: { kind: "library-root", libraryId },
+    },
+    {
+      id: "playlists",
+      label: "Playlists",
+      iconName: "ListMusic",
+      count: playlists.length,
+      view: { kind: "playlists", libraryId },
+      children: playlistChildren,
+    },
+  ];
 }
 
 function videoComplications(
@@ -203,9 +262,8 @@ export function viewCacheKey(view: ViewSpec): string {
     case "person-detail":      return `${view.libraryId}:person:${view.role}:${view.personId}`;
     case "playlist-detail":    return `${view.libraryId}:playlist:${view.playlistId}:${view.collectionId ?? "root"}`;
     case "albums":             return `${view.libraryId}:albums`;
-    case "sounds":             return `${view.libraryId}:sounds`;
     case "tracks":             return `${view.libraryId}:tracks`;
-    case "loose-tracks":       return `${view.libraryId}:loose:${view.sounds ? "sounds" : "music"}`;
+    case "loose-tracks":       return `${view.libraryId}:loose`;
     case "music-issues":       return `${view.libraryId}:music-issues`;
     case "metadata":           return `${view.libraryId}:metadata`;
   }
@@ -237,7 +295,6 @@ export function scopeKeyFor(view: ViewSpec, parentId: number | null): string | n
     case "genres":
     case "genre-detail":
     case "albums":
-    case "sounds":
     case "tracks":
     case "loose-tracks":
     case "music-issues":

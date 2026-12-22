@@ -3,13 +3,88 @@ export interface Library {
   name: string;
   paths: string[];
   format: string;
-  /** 'local' = read folders from disk. Future: 'jellyfin', 'plex', ... (client mode). */
+  /** 'local' = read folders from disk. Otherwise the kind of media server
+   *  the library comes from ('jellyfin' | 'subsonic'): its catalogue is
+   *  copied from that server and played from it (see isServerLibrary). */
   source: string;
+  /** The saved server a server library comes from; null for a local one. */
+  server_id: string | null;
   default_sort_mode: string;
   /** Import-wizard stage ('scan' | 'match' | 'review') while setup is
    *  unfinished; null = fully set up. Unfinished libraries render greyed
    *  ("Finish setup…") and resume the wizard instead of opening. */
   setup_stage: string | null;
+  /** A SOUNDS library: an audio library (`format` is "music", it plays
+   *  through the same player) that holds only sounds — rain, ambience,
+   *  effects. No artists and no albums: each sound is a title, a length
+   *  and its categories (its genres), and the library's one page lists
+   *  them (SoundsLibraryPage). */
+  sounds: boolean;
+}
+
+/** What a library's own page — the one its sidebar row opens — is called:
+ *  the second half of its "<library> - <section>" crumb. */
+export function libraryRootLabel(library: Pick<Library, "format" | "sounds"> | null | undefined): string {
+  if (library?.sounds) return "Sounds";
+  return library?.format === "music" ? "Artists" : "All";
+}
+
+/** A library whose catalogue comes from a media server, not from folders.
+ *  It is browsed and played like any other; the tools that change a library
+ *  — matching, editing, combining, covers, tag writing, reveal — are not
+ *  offered there (see lib/serverLibrary.ts; the backend also refuses a
+ *  file rescan of one outright). Hearts are the server's favourites;
+ *  playlists are the server's where libraryHasPlaylists says so. */
+export function isServerLibrary(library: Pick<Library, "source"> | null | undefined): boolean {
+  return library != null && library.source !== "local";
+}
+
+/** Does this library have playlists? Every local library does. A server
+ *  library does where its playlists can be kept ON the server as that
+ *  server's own playlists: a Jellyfin library, music or video, and a
+ *  Subsonic library (music). */
+export function libraryHasPlaylists(library: Pick<Library, "source"> | null | undefined): boolean {
+  if (library == null) return false;
+  if (!isServerLibrary(library)) return true;
+  return library.source === "jellyfin" || library.source === "subsonic";
+}
+
+/** Are this library's playlists its SERVER's (the signed-in account's
+ *  own, which other apps of that server change too)? */
+export function hasServerPlaylists(library: Pick<Library, "source"> | null | undefined): boolean {
+  return isServerLibrary(library) && libraryHasPlaylists(library);
+}
+
+/** A saved media server (see the Servers dialog). Its sign-in lives in the
+ *  computer's password store and never reaches this side of the app. */
+export interface ServerSummary {
+  id: string;
+  /** "jellyfin" | "subsonic" — worked out when the server was added. */
+  kind: string;
+  name: string;
+  url: string;
+  username: string;
+  /** What the server said it is ("Jellyfin 10.10.3", "navidrome 0.53.3"). */
+  product: string | null;
+  is_admin: boolean;
+  /** False = the saved sign-in is gone from the password store. */
+  signed_in: boolean;
+  /** The waverunner libraries made from it. */
+  libraries: { id: string; name: string; format: string }[];
+}
+
+/** One of a server's own libraries, as a picker shows it. */
+export interface ServerView {
+  id: string;
+  name: string;
+  /** "movies" | "tvshows" | "mixed" | "music", or a type nothing here takes yet. */
+  kind: string;
+  /** The waverunner format it can feed ("video" | "music"); null = none yet. */
+  format: string | null;
+  /** Why it can't be used, when it can't. */
+  note: string | null;
+  /** The waverunner libraries already made from it. */
+  used_by: string[];
 }
 
 export interface EntriesResponse {
@@ -18,7 +93,7 @@ export interface EntriesResponse {
   format: string;
   selected_preset_id: number | null;
   presets: SortPreset[];
-  /** Albums/Sounds views only: loose-track count for the header button —
+  /** Albums view only: loose-track count for the header button —
    *  riding the grid payload keeps the button in the grid's render commit. */
   loose_count?: number | null;
   /** Music Albums view only: the shape hints (albums that look like one
@@ -178,9 +253,8 @@ export type ViewSpec =
   | { kind: "playlists";           libraryId: string }
   | { kind: "playlist-detail";    libraryId: string; playlistId: number; playlistName: string; collectionId: number | null }
   | { kind: "albums";             libraryId: string }
-  | { kind: "sounds";             libraryId: string }
   | { kind: "tracks";             libraryId: string }
-  | { kind: "loose-tracks";       libraryId: string; sounds: boolean }
+  | { kind: "loose-tracks";       libraryId: string }
   | { kind: "music-issues";       libraryId: string }
   /** The metadata center as a page (music: MusicBrainz review, with Sources
    *  as its first tab; video: TMDB match report). */
@@ -382,8 +456,9 @@ export interface MusicAlbumDetail {
   selected_cover: string | null;
   genres: string[];
   releases: MusicRelease[];
-  /** Sound-side entry (virtual collection) — swaps music affordances for
-   *  collection ones (move tracks between collections, etc.). */
+  /** A sound-marked container, not a music album: the MusicBrainz and
+   *  tag-writing affordances stand down. (Sounds have no album pages; this
+   *  only guards one reached by an old link.) */
   is_sound: boolean;
   /** Matched to a MusicBrainz release — enables the track-list check. */
   mb_matched: boolean;
@@ -420,6 +495,12 @@ export interface LibraryTrackRow {
   bitrate_mode: string | null;
   /** MusicBrainz match-state dot — matched · partial · unmatched · ignored. */
   mb_state: string | null;
+  /** A SOUND's categories (rows asked for with `sounds`; empty otherwise):
+   *  its own genres, A–Z, or — for a sound with none — the folder it sits
+   *  in (`genres_from_folder`). Empty = uncategorised. */
+  genres: string[];
+  /** `genres` is where the file sits, not a genre it carries. */
+  genres_from_folder: boolean;
 }
 
 // Backend row from get_track_queue_items — everything needed to build a
@@ -538,13 +619,57 @@ export interface TitleCounts {
   shows: number;
 }
 
+/** What "Add to playlist" is asked to add. A playlist holds movies, episodes
+ *  and tracks, each as its own item; a season or a show stands for its
+ *  episodes as they are right now, in play order (an `entry` that is a show
+ *  reads the same way). */
+export type PlaylistTarget =
+  | { kind: "entry"; id: number }
+  | { kind: "episode"; id: number }
+  | { kind: "season"; id: number }
+  | { kind: "show"; id: number };
+
+/** `playlist_count_present`: how much of a request a playlist already holds. */
+export interface PlaylistPresence {
+  /** Items the request stands for (a show counts its episodes). */
+  total: number;
+  present: number;
+  /** The playlist's server keeps one of each item (a Jellyfin library's
+   *  playlist), so what it already holds can't be added again. A local
+   *  playlist and a Subsonic server's take the same item twice. */
+  one_of_each: boolean;
+}
+
+/** `add_playlist_items`: what became of an add. */
+export interface PlaylistAddReport {
+  asked: number;
+  added: number;
+  /** Left out because the playlist already held them. */
+  skipped: number;
+}
+
+/** What `refresh_server_playlists` did to a server library's copy of its
+ *  account's playlists. */
+export interface PlaylistSync {
+  /** The copy here changed (a playlist added, renamed or gone; an item
+   *  added, removed or moved). */
+  changed: boolean;
+  /** Places in these playlists holding something that isn't an item of
+   *  this library: another library's, or one new on the server since the
+   *  library was last refreshed. */
+  unplaced: number;
+  /** For the person: what couldn't be read. */
+  notes: string[];
+}
+
 export interface PlaylistSummary {
   id: number;
   title: string;
   selected_cover: string | null;
   covers: string[];
   movie_count: number;
-  show_count: number;
+  episode_count: number;
+  track_count: number;
   /** Nested collections (recursive) — with the link counts, decides whether deletion confirms. */
   collection_count: number;
   /** Items at the playlist's top level only (links + collections) — the sidebar count. */
@@ -988,6 +1113,15 @@ export interface EpisodeRef {
   title: string;
 }
 
+/** One stop of a playlist being played through: a movie or an episode. */
+export interface PlaylistPlayItem {
+  kind: "movie" | "episode";
+  /** The movie's entry id, or the episode's id. */
+  id: number;
+  /** What the player shows while it plays ("Show — S2E5: Title"). */
+  title: string;
+}
+
 export type PlayerContext =
   | { kind: "none" }
   | { kind: "movie" }
@@ -998,6 +1132,15 @@ export type PlayerContext =
       showId: number;
       showTitle: string;
       episodes: EpisodeRef[];
+      index: number;
+    }
+  | {
+      /** Playing through a playlist: next / previous / what follows when
+       *  one ends are the PLAYLIST's, not the show's. */
+      kind: "playlist";
+      libraryId: string;
+      playlistName: string;
+      items: PlaylistPlayItem[];
       index: number;
     };
 
@@ -1030,6 +1173,34 @@ export interface InteractiveStatus {
   choice: InteractiveChoiceOpen | null;
 }
 
+/** The video player's Hardware decoding setting (`hardware_decoding`).
+ *  Automatic decodes on the processor and moves to the graphics card on
+ *  battery, for heavy files, or when playback falls behind. */
+export type HardwareDecoding = "auto" | "always" | "never";
+
+/** A mid-file decoder switch the player made on its own (never one the
+ *  viewer asked for through the setting). */
+export interface DecoderSwitched {
+  card: boolean;
+  why: "battery" | "plugged" | "stutter" | "failed";
+}
+
+/** The Quality group of the player's settings menu, for the Jellyfin video
+ *  playing (get_video_quality). The choice is a standing limit held against
+ *  each file, so only the steps that would change THIS file are listed. */
+export interface VideoQualityMenu {
+  /** "Original · 4K · HDR10 · 62 Mbps". */
+  original: string;
+  /** Steps that apply, best first; `key` is what set_video_quality takes. */
+  options: { key: string; label: string }[];
+  /** The standing choice is Auto. */
+  auto: boolean;
+  /** What is playing: "original" or a step's key. */
+  playing: string;
+  /** What is playing, in words. */
+  playing_label: string;
+}
+
 /** Live decode numbers for the stats panel (get_player_stats; snake_case). */
 export interface PlayerStats {
   file: string | null;
@@ -1039,7 +1210,32 @@ export interface PlayerStats {
   container_fps: number | null;
   estimated_fps: number | null;
   dropped_frames: number | null;
+  /** The hardware decoder really in use: "no" on the processor. */
   hwdec: string | null;
+  decoder_mode: HardwareDecoding;
+  /** Whether the player was asked for the graphics card, and why. */
+  decoder_card: boolean;
+  decoder_why: "always" | "never" | "stutter" | "heavy" | "battery" | "ordinary";
+  /** The card gave up partway through this file. */
+  decoder_fell_back: boolean;
+  /** A change is waiting for the next pause, seek or file. */
+  decoder_waiting: boolean;
+  decoder_switch_ms: number | null;
+  source_format: string | null;
+  source_transfer: string | null;
+  source_primaries: string | null;
+  source_peak: number | null;
+  /** The file's Dolby Vision profile, when its container declares one. */
+  dolby_vision_profile: number | null;
+  /** For a Jellyfin video: the original file, or a conversion and to what. */
+  stream: string | null;
+  /** What goes to the display; null on a renderer that doesn't report it. */
+  output_format: string | null;
+  output_transfer: string | null;
+  output_primaries: string | null;
+  output_peak: number | null;
+  renderer: string | null;
+  gpu_context: string | null;
   position: number | null;
   duration: number | null;
   cache_secs: number | null;

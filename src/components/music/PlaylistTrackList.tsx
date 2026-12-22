@@ -22,11 +22,12 @@ import { MediaEntry, MusicQueueItem, TrackQueueInfo } from "../../types";
 import { fmtTrackTime, trackDisplayTitle } from "./musicQueue";
 import { useDeselectOnBackgroundClick } from "./useTrackSelection";
 import { useMbHidden } from "@/lib/mbVisibility";
+import { useServerLibrary } from "@/lib/serverLibrary";
 
 // Must mirror MainContent's sortableIdFor so the shared DndContext machinery
 // (reorder, drop-into-collection, move-up zone) works on rows unchanged.
 // Duplicated (not imported) to avoid a MainContent ↔ this-file module cycle.
-function sortableIdFor(entry: MediaEntry): string | number {
+export function sortableIdFor(entry: MediaEntry): string | number {
   if (entry.link_id != null) return `link-${entry.link_id}`;
   if (entry.entry_type === "playlist_collection") return `pc-${entry.id}`;
   return entry.id;
@@ -56,14 +57,15 @@ interface PlaylistTrackListProps {
   libraryId?: string;
 }
 
-function displayCover(covers: string[], selected: string | null): string | null {
+export function displayCover(covers: string[], selected: string | null): string | null {
   if (selected && covers.includes(selected)) return selected;
   return covers[0] ?? null;
 }
 
 /** One sortable row. Collection rows double as drop targets ("pc-drop-N",
- *  same id scheme as their grid cards) so tracks can be dragged into them. */
-function Row({
+ *  same id scheme as their grid cards) so tracks can be dragged into them.
+ *  (Shared with the video playlist list — PlaylistVideoList.) */
+export function Row({
   entry,
   selected,
   children,
@@ -111,7 +113,7 @@ function Row({
 
 /** A collection inside the playlist. Memoized (as every row here): a window
  *  slice move re-renders only the rows entering the list. */
-const CollectionRow = memo(function CollectionRow({
+export const CollectionRow = memo(function CollectionRow({
   entry,
   getCoverUrl,
   onNavigate,
@@ -316,6 +318,7 @@ export function PlaylistTrackList({
   const [infos, setInfos] = useState<Map<number, TrackQueueInfo> | null>(null);
   // Per-library "hide MusicBrainz outside the center" (center map toggle).
   const mbHidden = useMbHidden(libraryId);
+  const server = useServerLibrary();
   const [editTrackId, setEditTrackId] = useState<number | null>(null);
   // Track being matched to MusicBrainz (its own dialog).
   const [matchTrack, setMatchTrack] = useState<number | null>(null);
@@ -478,10 +481,13 @@ export function PlaylistTrackList({
                 </ContextMenuItem>
               </>
             )}
-            <ContextMenuItem onClick={() => menuEntry && setEditTrackId(menuEntry.id)}>
-              <Pencil size={14} />
-              Edit metadata
-            </ContextMenuItem>
+            {/* A server library's tracks are the server's: nothing to edit. */}
+            {!server && (
+              <ContextMenuItem onClick={() => menuEntry && setEditTrackId(menuEntry.id)}>
+                <Pencil size={14} />
+                Edit metadata
+              </ContextMenuItem>
+            )}
             {/* Loose tracks only — album tracks match through their release pin. */}
             {!mbHidden && menuEntry && infos?.get(menuEntry.id)?.album_id == null && (
               <ContextMenuItem onClick={() => setMatchTrack(menuEntry.id)}>

@@ -48,6 +48,11 @@ symphonia = { version = "0.5", features = ["mp3", "aac", "alac", "isomp4"] }
 # ship). Fed the same symphonia decode as the waveform.
 rusty-chromaprint = "0.3"
 discord-rich-presence = "1.1"
+# Server libraries (Subsonic): the API signs each request with
+# md5(password + salt); the password itself lives in the OS credential
+# store, never in the app database.
+md-5 = "0.10"
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 
 # Audio decoding and fingerprinting run optimized even in `tauri dev`:
 # unoptimized, the FFT/resampler/FLAC path is ~10× slower (3.5 s per

@@ -22,6 +22,7 @@ import { MbDot } from "./MbDot";
 import { LibraryTrackRow, MusicQueueItem } from "../../types";
 import { fmtTrackTime, trackDisplayTitle } from "./musicQueue";
 import { useMbHidden } from "@/lib/mbVisibility";
+import { usePlaylistsOffered, useServerLibrary } from "@/lib/serverLibrary";
 
 interface TracksPageProps {
   libraryId: string;
@@ -233,6 +234,10 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
   const [filter, setFilter] = useState("");
   // Per-library "hide MusicBrainz outside the center" (center map toggle).
   const mbHidden = useMbHidden(libraryId);
+  // A server library is browse-and-play: no edit items; playlists where
+  // the library has them (the server's own).
+  const server = useServerLibrary();
+  const playlistsOffered = usePlaylistsOffered();
   const [editTrackId, setEditTrackId] = useState<number | null>(null);
   // Track being matched to MusicBrainz (its own dialog).
   const [matchTrack, setMatchTrack] = useState<number | null>(null);
@@ -500,7 +505,7 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
                       </ContextMenuItem>
                     </>
                   )}
-                  {!many && (
+                  {!many && !server && (
                     <ContextMenuItem onClick={() => setEditTrackId(menuTrackRef.current)}>
                       <Pencil size={14} />
                       Edit metadata
@@ -524,20 +529,22 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
                       }}
                     />
                   )}
-                  <ContextMenuItem
-                    onClick={() => {
-                      const ids = menuIds();
-                      if (ids.length > 1) {
-                        setPlaylistFor({ ids, title: null });
-                        return;
-                      }
-                      const t = rows?.find((r) => r.id === ids[0]);
-                      if (t) setPlaylistFor({ ids: [t.id], title: trackDisplayTitle(t.title, t.file_path) });
-                    }}
-                  >
-                    <ListPlus size={14} />
-                    {many ? `Add ${many} tracks to playlist` : "Add to playlist"}
-                  </ContextMenuItem>
+                  {playlistsOffered && (
+                    <ContextMenuItem
+                      onClick={() => {
+                        const ids = menuIds();
+                        if (ids.length > 1) {
+                          setPlaylistFor({ ids, title: null });
+                          return;
+                        }
+                        const t = rows?.find((r) => r.id === ids[0]);
+                        if (t) setPlaylistFor({ ids: [t.id], title: trackDisplayTitle(t.title, t.file_path) });
+                      }}
+                    >
+                      <ListPlus size={14} />
+                      {many ? `Add ${many} tracks to playlist` : "Add to playlist"}
+                    </ContextMenuItem>
+                  )}
                   {!many && <RevealMenuItem resolve={() => menuTrackRef.current} />}
                 </>
               );

@@ -9,7 +9,7 @@ import { MainContent } from "@/components/MainContent";
 import { useLibraryRunsHost } from "@/hooks/libraryRuns";
 import { LibraryRunBanner, LibraryScanView } from "@/components/LibraryRunUi";
 import { PlayerView } from "@/components/PlayerView";
-import { usePlayer } from "@/hooks/usePlayer";
+import { usePlayer, type PlayPlaylistArgs } from "@/hooks/usePlayer";
 import { useMusicPlayer, currentMusicItem } from "@/hooks/useMusicPlayer";
 import { NowPlayingBar } from "@/components/player/NowPlayingBar";
 import type { CenterFocus } from "@/components/music/MetadataCenter";
@@ -21,9 +21,10 @@ import { Button } from "@/components/ui/button";
 import { toast } from "@/lib/toast";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { Library, MediaEntry, EntriesResponse, BreadcrumbItem, ViewSpec, PersonInfo, PersonSummary, PersonRole, PlaylistSummary, PlaylistsResponse, PlaylistContents, SortPreset, LibraryCounts, GenreSummary, EntryWatchFlags, MusicQueueItem, ShapeHintLite } from "@/types";
+import { isServerLibrary, libraryHasPlaylists, libraryRootLabel, hasServerPlaylists, PlaylistSync, Library, MediaEntry, EntriesResponse, BreadcrumbItem, ViewSpec, PersonInfo, PersonSummary, PersonRole, PlaylistSummary, PlaylistsResponse, PlaylistContents, SortPreset, LibraryCounts, GenreSummary, EntryWatchFlags, MusicQueueItem, ShapeHintLite } from "@/types";
 import { KEYBINDS_SETTING, actionForKey, setRuntimeKeybinds } from "@/lib/playerKeybinds";
 import { viewCacheKey, scopeKeyFor } from "@/lib/complications";
+import { PlaylistsOfferedContext, ServerLibraryContext } from "@/lib/serverLibrary";
 
 // Mirrors the backend's generate_sort_title: leading articles stripped,
 // lowercase. Local re-sorts (music Artists / Albums) use it so their order
@@ -115,7 +116,7 @@ function App() {
   const [sortMode, setSortMode] = useState("alpha");
   const [selectedPresetId, setSelectedPresetId] = useState<number | null>(null);
   const [presets, setPresets] = useState<SortPreset[]>([]);
-  // Albums/Sounds views: loose-track count for the header button — delivered
+  // Albums view: loose-track count for the header button — delivered
   // in the grid payload/cache so button and grid render in one commit.
   const [looseCount, setLooseCount] = useState<number | null>(null);
   // Music Albums view: the shape hints (albums that look like one album),
@@ -210,6 +211,19 @@ function App() {
     [playerActions, musicActions]
   );
 
+  // A video playlist played through from one of its items.
+  const handlePlayPlaylist = useCallback(
+    async (args: PlayPlaylistArgs) => {
+      try {
+        await musicActions.stop();
+        await playerActions.playPlaylist(args);
+      } catch (e) {
+        toast.error(String(e));
+      }
+    },
+    [playerActions, musicActions]
+  );
+
   const handlePlayInteractive = useCallback(
     async (args: { libraryId: string; entryId: number; title: string; fresh?: boolean }) => {
       try {
@@ -265,6 +279,67 @@ function App() {
     window.addEventListener("waverunner:watch-changed", onChanged);
     return () => window.removeEventListener("waverunner:watch-changed", onChanged);
   }, []);
+
+  // Watch state changed underneath the app: a server library's marks were
+  // read from its server and differ (something was watched in another app
+  // of the account), or a play's final place has just been recorded. The
+  // grids' flags are patched here; open pages and the Home rails listen
+  // for the window event and re-read their own.
+  useEffect(() => {
+    const unlisten = listen("watch-marks-changed", () => {
+      refreshWatchFlagsRef.current();
+      window.dispatchEvent(new Event("waverunner:watch-synced"));
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  // The same for music: a server library's play counts and last-played
+  // dates were read from its server and differ (a track was played in
+  // another app of the account), or a play made here was just counted
+  // there. Pages showing counts already re-read on the scrobble event;
+  // the Home rails listen for the other.
+  useEffect(() => {
+    const unlisten = listen("music-plays-changed", () => {
+      window.dispatchEvent(new Event("waverunner:track-scrobbled"));
+      window.dispatchEvent(new Event("waverunner:plays-synced"));
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  // A server library's play history lives on the server: what was watched
+  // (a Jellyfin video library) and how often each track was played (a
+  // server music library, either kind). It is read when the app starts
+  // and again whenever the library is opened — no more than once every
+  // couple of minutes each (a title's own page asks for itself, and a
+  // play reports as it goes).
+  const marksReadAt = useRef<Record<string, number>>({});
+  const readWatchMarks = useCallback((library: Library | undefined) => {
+    if (!library) return;
+    const command =
+      library.source === "jellyfin" && library.format === "video"
+        ? "sync_watch_marks"
+        : library.format === "music" && (library.source === "jellyfin" || library.source === "subsonic")
+          ? "sync_music_plays"
+          : null;
+    if (!command) return;
+    if (Date.now() - (marksReadAt.current[library.id] ?? 0) < 2 * 60 * 1000) return;
+    marksReadAt.current[library.id] = Date.now();
+    // A server that is away isn't news: what was last read stays on screen.
+    invoke<boolean>(command, { libraryId: library.id }).catch((e) =>
+      console.log("[plays] not read from the server:", e),
+    );
+  }, []);
+  useEffect(() => {
+    libraries.forEach(readWatchMarks);
+  }, [libraries, readWatchMarks]);
+  const openLibraryId = activeView && "libraryId" in activeView ? activeView.libraryId : null;
+  useEffect(() => {
+    if (openLibraryId !== null) readWatchMarks(libraries.find((l) => l.id === openLibraryId));
+  }, [openLibraryId, libraries, readWatchMarks]);
 
   // Keep webview transparent while player is active (full or minimized), so
   // mpv video shows through the transparent dock/takeover region.
@@ -1070,15 +1145,13 @@ function App() {
           }
           case "movies-only":
           case "shows-only":
-          case "albums":
-          case "sounds": {
+          case "albums": {
             const res = await invoke<EntriesResponse>("get_entries", {
               libraryId: view.libraryId,
               parentId: null,
               entryTypeFilter:
                 view.kind === "movies-only" ? "movie"
                 : view.kind === "shows-only" ? "show"
-                : view.kind === "sounds" ? "sound"
                 : "album",
             });
             entries = res.entries;
@@ -1248,14 +1321,13 @@ function App() {
           entries: fresh, sort_mode: fresh_sort,
           selected_preset_id: fresh_selected_preset_id, presets: fresh_presets,
         });
-      } else if (view.kind === "movies-only" || view.kind === "shows-only" || view.kind === "albums" || view.kind === "sounds") {
+      } else if (view.kind === "movies-only" || view.kind === "shows-only" || view.kind === "albums") {
         const res = await invoke<EntriesResponse>("get_entries", {
           libraryId: view.libraryId,
           parentId: null,
           entryTypeFilter:
             view.kind === "movies-only" ? "movie"
             : view.kind === "shows-only" ? "show"
-            : view.kind === "sounds" ? "sound"
             : "album",
         });
         fresh = res.entries;
@@ -1372,7 +1444,7 @@ function App() {
       // always bakes the library name into its label so the user sees "<lib> - All".
       const libRoot: ViewSpec = { kind: "library-root", libraryId: library.id };
       loadView(view, null, [
-        { id: null, title: `${library.name} - ${library.format === "music" ? "Artists" : "All"}`, view: libRoot },
+        { id: null, title: `${library.name} - ${libraryRootLabel(library)}`, view: libRoot },
       ], false);
     },
     [loadView, alreadyAtRoot]
@@ -1428,12 +1500,13 @@ function App() {
 
   const runs = useLibraryRunsHost(libraries, {
     onLibrariesChanged: loadLibraries,
-    onScanStarted: (libraryId, name, isCreate) => {
-      // A new library opens on its scan view; a rescan of the library
-      // being browsed resets to its root (the page under it is being
-      // rewritten) — anywhere else, the sidebar row's spinner is enough.
+    onScanStarted: (libraryId, name, firstScan) => {
+      // A new library (or one whose first scan is being finished) opens on
+      // its scan view; a rescan of the library being browsed resets to its
+      // root (the page under it is being rewritten) — anywhere else, the
+      // sidebar row's spinner is enough.
       const v = navStateRef.current.view;
-      if (isCreate || (v && v.libraryId === libraryId)) openScanning(libraryId, name);
+      if (firstScan || (v && v.libraryId === libraryId)) openScanning(libraryId, name);
     },
     onScanFinished: async (libraryId) => {
       invalidateCache(libraryId);
@@ -1449,12 +1522,31 @@ function App() {
       if (!lib) return;
       const v = navStateRef.current.view;
       if (v && v.libraryId === libraryId) {
-        // Land on the Metadata page (user's call, 2026-09-26): after a
-        // scan — the first one or any rescan — the work is there: the
-        // first pass to run, and the video match question, which rides
-        // above that page only. Through the ref, since selectView is
-        // declared further down.
-        openMetadataRef.current(libraryId);
+        if (isServerLibrary(lib) && lib.setup_stage === "scan") {
+          // Its first read was stopped: nothing to browse yet (the sidebar
+          // row resumes it), so step off its page.
+          openHome();
+        } else if (isServerLibrary(lib) || lib.sounds) {
+          // A server library has no Metadata page — nothing is matched
+          // there — and neither has a Sounds library, so its read lands on
+          // the library itself. Loaded outright: the scan view stood on
+          // this same view without ever loading it, so "already there"
+          // doesn't hold.
+          const root: ViewSpec = { kind: "library-root", libraryId };
+          setActiveView(root);
+          setSelectedEntry(null);
+          setSearch("");
+          void loadView(root, null, [
+            { id: null, title: `${lib.name} - ${libraryRootLabel(lib)}`, view: root },
+          ], false);
+        } else {
+          // Land on the Metadata page (user's call, 2026-09-26): after a
+          // scan — the first one or any rescan — the work is there: the
+          // first pass to run, and the video match question, which rides
+          // above that page only. Through the ref, since selectView is
+          // declared further down.
+          openMetadataRef.current(libraryId);
+        }
       }
       afterLibraryChanged(lib);
     },
@@ -1536,7 +1628,7 @@ function App() {
       const rootLabel =
         entry.entry_type === "album"
           ? `${lib.name} - Albums`
-          : `${lib.name} - ${lib.format === "music" ? "Artists" : "All"}`;
+          : `${lib.name} - ${libraryRootLabel(lib)}`;
       setActiveView(root);
       setSearch("");
       pushHistory();
@@ -1566,7 +1658,7 @@ function App() {
         return;
       }
       saveScrollPosition(); // Home's scroll, for the return trip
-      const view: ViewSpec = { kind: "loose-tracks", libraryId, sounds: false };
+      const view: ViewSpec = { kind: "loose-tracks", libraryId };
       setActiveView(view);
       setSelectedEntry(null);
       setSearch("");
@@ -1626,14 +1718,13 @@ function App() {
       // views keep their own sub-crumbs after. No standalone library button.
       const rootLabel = (kind: ViewSpec["kind"]): string => {
         const section =
-          kind === "library-root" ? (lib?.format === "music" ? "Artists" : "All")
+          kind === "library-root" ? libraryRootLabel(lib)
           : kind === "movies-only" ? "Movies"
           : kind === "shows-only" ? "TV"
           : kind === "people-all" || kind === "people-list" || kind === "person-detail" ? "People"
           : kind === "playlists" || kind === "playlist-detail" ? "Playlists"
           : kind === "genres" ? "Genres"
           : kind === "albums" ? "Albums"
-          : kind === "sounds" ? "Sounds"
           : kind === "tracks" ? "Tracks"
           : kind === "music-issues" ? "Needs attention"
           : kind === "metadata" ? "Metadata"
@@ -1860,20 +1951,16 @@ function App() {
     [breadcrumbs, loadView, collapseLoop, saveScrollPosition]
   );
 
-  // Loose-tracks page (Albums/Sounds header button): appended to the current
+  // Loose-tracks page (Albums header button): appended to the current
   // chain like a genre — "Music - Albums > Loose tracks"; back returns to the
   // grid via the history stack.
   const openLooseTracks = useCallback(
-    (libraryId: string, sounds: boolean) => {
-      if (
-        activeView?.kind === "loose-tracks" &&
-        activeView.libraryId === libraryId &&
-        activeView.sounds === sounds
-      ) {
+    (libraryId: string) => {
+      if (activeView?.kind === "loose-tracks" && activeView.libraryId === libraryId) {
         return; // already there
       }
       saveScrollPosition();
-      const view: ViewSpec = { kind: "loose-tracks", libraryId, sounds };
+      const view: ViewSpec = { kind: "loose-tracks", libraryId };
       const newBreadcrumbs: BreadcrumbItem[] = [
         ...breadcrumbs,
         { id: null, title: "Loose tracks", view },
@@ -2320,6 +2407,75 @@ function App() {
     }
   }, [activeView, breadcrumbs, invalidateCache, loadView]);
 
+  // A server library's playlists are its ACCOUNT's: other apps of the
+  // server make, change and delete them too. This reads just the playlists
+  // again (seconds — nothing of the catalogue), from the Playlists node's
+  // menu and, quietly, when the playlists are opened.
+  const playlistRefresh = useRef({ handlePlaylistChanged, selectView, activeView });
+  playlistRefresh.current = { handlePlaylistChanged, selectView, activeView };
+  // When each library's playlists were last read, so opening them doesn't
+  // ask the server more than once every few minutes.
+  const playlistsReadAt = useRef<Record<string, number>>({});
+  const refreshServerPlaylists = useCallback(async (libraryId: string, quiet: boolean) => {
+    playlistsReadAt.current[libraryId] = Date.now();
+    try {
+      const res = await invoke<PlaylistSync>("refresh_server_playlists", { libraryId });
+      if (res.changed) {
+        const { handlePlaylistChanged, selectView, activeView } = playlistRefresh.current;
+        // The open playlist may be one that is gone now.
+        let gone = false;
+        if (activeView?.kind === "playlist-detail" && activeView.libraryId === libraryId) {
+          const now = await invoke<PlaylistsResponse>("get_playlists", { libraryId });
+          gone = !now.playlists.some((p) => p.id === activeView.playlistId);
+        }
+        // Drops the caches, re-reads the sidebar's list and the open view.
+        handlePlaylistChanged(libraryId);
+        if (gone) {
+          // Back to the list (after the caches went, so it loads fresh).
+          toast.info("This playlist is no longer on the server.");
+          selectView({ kind: "playlists", libraryId });
+        }
+      }
+      if (quiet) return;
+      for (const note of res.notes) toast.warning(note);
+      if (res.unplaced > 0) {
+        toast.info(
+          `${res.unplaced === 1 ? "1 item in these playlists isn't" : `${res.unplaced} items in these playlists aren't`} in this library, so ${res.unplaced === 1 ? "it isn't" : "they aren't"} listed. Anything new on the server comes in with “Refresh from server”.`,
+        );
+      } else if (res.notes.length === 0) {
+        toast.success(res.changed ? "Playlists updated from the server" : "Playlists are up to date");
+      }
+    } catch (e) {
+      // Opening the playlists mustn't nag when the server is away (or the
+      // library is mid-refresh, which reads them anyway).
+      if (quiet) console.log("Playlists not refreshed:", e);
+      else toast.error(String(e));
+    }
+  }, []);
+
+  // Asked for from the Playlists node's menu: says what it found.
+  const refreshPlaylistsNow = useCallback(
+    (libraryId: string) => void refreshServerPlaylists(libraryId, false),
+    [refreshServerPlaylists],
+  );
+
+  // Opening a server library's playlists — the list or one of them —
+  // brings them up to date, at most once every few minutes per library.
+  const playlistVisit =
+    activeView?.kind === "playlists"
+      ? `${activeView.libraryId}:list`
+      : activeView?.kind === "playlist-detail"
+        ? `${activeView.libraryId}:${activeView.playlistId}`
+        : null;
+  const playlistVisitLibrary = playlistVisit !== null ? activeView?.libraryId ?? null : null;
+  useEffect(() => {
+    if (playlistVisitLibrary === null) return;
+    if (!hasServerPlaylists(libraries.find((l) => l.id === playlistVisitLibrary))) return;
+    const last = playlistsReadAt.current[playlistVisitLibrary] ?? 0;
+    if (Date.now() - last < 3 * 60 * 1000) return;
+    void refreshServerPlaylists(playlistVisitLibrary, true);
+  }, [playlistVisit, playlistVisitLibrary, libraries, refreshServerPlaylists]);
+
   const changeSortMode = useCallback(
     async (mode: string) => {
       if (!selectedLibrary) return;
@@ -2423,13 +2579,10 @@ function App() {
       // LOCALLY (album entries carry sort_date), mirroring the backend's
       // order clauses — the reorder commits on the click frame, with no
       // refetch gap stuttering the start of the FLIP animation.
-      if (activeView?.kind === "albums" || activeView?.kind === "sounds") {
+      if (activeView?.kind === "albums") {
         const next = mode === "date" || mode === "date-desc" ? mode : "alpha";
         setSortMode(next);
-        const sortKey =
-          activeView.kind === "sounds"
-            ? `music_sounds_sort_mode:${selectedLibrary.id}`
-            : `music_albums_sort_mode:${selectedLibrary.id}`;
+        const sortKey = `music_albums_sort_mode:${selectedLibrary.id}`;
         invoke("set_setting", { key: sortKey, value: next }).catch(() => {});
         const byTitle = (a: MediaEntry, b: MediaEntry) =>
           sortTitleKey(a.title).localeCompare(sortTitleKey(b.title));
@@ -2513,6 +2666,9 @@ function App() {
           if (prev) viewEntriesCacheRef.current.set(key, { ...prev, selected_preset_id: null });
         } catch (e) {
           console.error("Failed to update playlist sort order:", e);
+          // A server playlist's order is saved on its server, which can say
+          // no; the reload below shows what it holds.
+          toast.error("The new order wasn't saved", { description: String(e) });
           viewEntriesCacheRef.current.delete(key);
           loadView(activeView, null, breadcrumbs, true);
         }
@@ -3028,8 +3184,8 @@ function App() {
             // Artist/album details highlight the section they were reached
             // from (Albums when browsing the albums grid, Artists otherwise).
             if (selectedEntry?.entry_type === "artist" || selectedEntry?.entry_type === "album") {
-              return activeView.kind === "albums" || activeView.kind === "sounds"
-                ? { kind: activeView.kind, libraryId: activeView.libraryId }
+              return activeView.kind === "albums"
+                ? { kind: "albums", libraryId: activeView.libraryId }
                 : { kind: "library-root", libraryId: activeView.libraryId };
             }
             if (activeView.kind === "person-detail") {
@@ -3093,6 +3249,7 @@ function App() {
           }}
           onOpenScanning={(libraryId) => openScanning(libraryId)}
           onPlaylistChanged={handlePlaylistChanged}
+          onRefreshPlaylists={refreshPlaylistsNow}
           sidebarPlaylists={sidebarPlaylists}
           sidebarCounts={sidebarCounts}
           sidebarGenres={sidebarGenres}
@@ -3129,6 +3286,8 @@ function App() {
             {activeRun?.kind === "prompt" && selectedLibrary && activeView?.kind === "metadata" && (
               <LibraryRunBanner run={activeRun} library={selectedLibrary} />
             )}
+          <ServerLibraryContext.Provider value={isServerLibrary(selectedLibrary)}>
+          <PlaylistsOfferedContext.Provider value={libraryHasPlaylists(selectedLibrary)}>
           <MainContent
             entries={entries}
             people={people}
@@ -3162,15 +3321,6 @@ function App() {
             onNavigateToPlaylist={navigateToPlaylist}
             onSelectGenre={navigateToGenre}
             onPlaylistChanged={handlePlaylistChanged}
-            onSoundCollectionsChanged={(libId) => {
-              // Same recipe as a rescan landing: drop caches, refresh the grid
-              // silently, and let self-fetching surfaces (loose sections, open
-              // collection pages) refetch off the event.
-              invalidateCache(libId);
-              refreshGridInPlace();
-              window.dispatchEvent(new Event("waverunner:library-rescanned"));
-              refreshMusicCountsFor(libId);
-            }}
             onOpenLooseTracks={openLooseTracks}
             looseCount={looseCount}
             shapeHints={shapeHints}
@@ -3215,6 +3365,7 @@ function App() {
             onPlayFile={handlePlayFile}
             onPlayInteractive={handlePlayInteractive}
             onPlayEpisode={handlePlayEpisode}
+            onPlayPlaylist={handlePlayPlaylist}
             onPlayMusicQueue={handlePlayMusicQueue}
             onEnqueueMusic={handleEnqueueMusic}
             onOpenMusicAlbum={openMusicAlbumFromBar}
@@ -3244,6 +3395,8 @@ function App() {
               refreshGenresFor(libraryId);
             }}
           />
+          </PlaylistsOfferedContext.Provider>
+          </ServerLibraryContext.Provider>
           </div>
         )}
       </div>

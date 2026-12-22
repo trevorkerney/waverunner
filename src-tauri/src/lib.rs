@@ -2,13 +2,17 @@ mod acoustid;
 mod content_hash;
 mod commands;
 mod db;
+mod decode;
 mod discord_presence;
 mod img_protocol;
 pub mod interactive;
 mod interactive_session;
+mod jellyfin;
 mod jobs;
 mod membership;
 mod watch;
+mod watch_sync;
+mod play_sync;
 mod mp3_frames;
 mod mpv;
 mod music;
@@ -17,11 +21,16 @@ mod music_boxmatch;
 mod music_edit;
 mod music_mb;
 mod music_player;
+mod music_quality;
 mod music_shape;
 mod music_tagwrite;
 mod notes;
 mod player;
+mod quality;
+mod remote;
+mod remote_video;
 mod rt;
+mod subsonic;
 mod tag_fields;
 mod tmdb;
 mod waveform;
@@ -119,6 +128,19 @@ pub fn run() {
                 discord_presence::init(enabled.as_deref() == Some("true"));
             }
 
+            // The video player's Hardware decoding setting (Automatic when
+            // never set); set_setting keeps it in step afterwards.
+            {
+                let pool = &app.state::<AppState>().app_db;
+                let saved: Option<String> = tauri::async_runtime::block_on(
+                    sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+                        .bind(decode::SETTING)
+                        .fetch_optional(pool),
+                )
+                .unwrap_or(None);
+                decode::set_mode(decode::Mode::parse(saved.as_deref()));
+            }
+
             if cfg!(debug_assertions) {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.set_title("waverunner_dev");
@@ -196,6 +218,14 @@ pub fn run() {
             commands::check_for_update,
             commands::download_and_install_update,
             commands::create_library,
+            remote::server_list,
+            remote::server_add,
+            remote::server_sign_in,
+            remote::server_remove,
+            remote::server_views,
+            remote::library_server_views,
+            remote::set_library_server_views,
+            remote::refresh_server_playlists,
             commands::cancel_library_creation,
             commands::get_running_scans,
             commands::delete_library,
@@ -275,10 +305,10 @@ pub fn run() {
             commands::rename_playlist_collection,
             commands::delete_playlist_collection,
             commands::create_playlist_collection,
-            commands::add_media_link,
+            commands::add_playlist_items,
             commands::remove_media_link,
             commands::set_link_cover,
-            commands::playlist_contains_target,
+            commands::playlist_count_present,
             commands::move_media_link,
             commands::move_playlist_collection,
             commands::set_playlist_sort_mode,
@@ -305,6 +335,8 @@ pub fn run() {
             watch::get_continue_watching,
             watch::get_recently_watched,
             watch::dismiss_recently_watched,
+            watch_sync::sync_watch_marks,
+            play_sync::sync_music_plays,
             music::dismiss_recent_listen,
             interactive_session::interactive_start,
             interactive_session::interactive_choose,
@@ -329,10 +361,6 @@ pub fn run() {
             music::get_artist_loved_counts,
             music::get_track_loved,
             music::get_track_queue_items,
-            music::list_sound_collections,
-            music::create_sound_collection,
-            music::delete_sound_collection,
-            music::move_sound_track,
             music_edit::get_tag_fields,
             music_edit::get_track_edit,
             music_edit::prematch_warning,
@@ -445,6 +473,9 @@ pub fn run() {
             player::player_command,
             player::set_player_property,
             player::get_player_tracks,
+            quality::get_video_quality,
+            quality::set_video_quality,
+            quality::player_select_track,
             player::thumbnailer_start,
             player::thumbnail_at,
             player::thumbnailer_stop,

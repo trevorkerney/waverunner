@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { PlayerState, PlayerActions } from "../../hooks/usePlayer";
+import { nextIndex, previousIndex } from "../../lib/episodeNav";
 import { Play, Pause, SkipBack, SkipForward, Maximize2, X, Volume2, VolumeX } from "lucide-react";
 import { Slider } from "../ui/slider";
 
@@ -64,8 +65,8 @@ export function PlayerDock({ state, actions }: PlayerDockProps) {
   }, [overflow, state.title]);
 
   const ctx = state.context;
-  const hasPrev = ctx.kind === "episode" && ctx.index > 0;
-  const hasNext = ctx.kind === "episode" && ctx.index < ctx.episodes.length - 1;
+  const hasPrev = previousIndex(ctx) >= 0;
+  const hasNext = nextIndex(ctx) >= 0;
 
   const handleVolume = (value: number | readonly number[]) => {
     const v = Array.isArray(value) ? value[0] : value;

@@ -29,6 +29,7 @@ import { useFlipList } from "@/hooks/useFlipList";
 import type { GridWindow } from "@/hooks/useGridWindow";
 import { WindowedGrid } from "@/components/WindowedGrid";
 import { useMbHidden } from "@/lib/mbVisibility";
+import { usePlaylistsOffered, useServerLibrary } from "@/lib/serverLibrary";
 import { MbDot } from "@/components/music/MbDot";
 import { Slider } from "@/components/ui/slider";
 import {
@@ -83,7 +84,7 @@ import {
 } from "lucide-react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { toast } from "@/lib/toast";
-import { Library, MediaEntry, BreadcrumbItem, MovieDetail, MovieDetailUpdate, SeasonInfo, EpisodeInfo, ShowDetail, SeasonDetailLocal, EpisodeDetailLocal, TmdbSeasonDetail, TmdbEpisodeDetail, TmdbShowFieldSelection, TmdbSeasonFieldSelection, TmdbEpisodeFieldSelection, CastUpdateInfo, CastInfo, RatingInfo, ViewSpec, PersonInfo, PersonDetail, PersonSummary, PersonRole, PlaylistSummary, GenreSummary, SortPreset, WatchState, EpisodeWatchInfo, ContinueTarget, ShowEpisodeFlat, MusicQueueItem, MusicAlbumCard, MusicAlbumDetail } from "@/types";
+import { Library, MediaEntry, BreadcrumbItem, MovieDetail, MovieDetailUpdate, SeasonInfo, EpisodeInfo, ShowDetail, SeasonDetailLocal, EpisodeDetailLocal, TmdbSeasonDetail, TmdbEpisodeDetail, TmdbShowFieldSelection, TmdbSeasonFieldSelection, TmdbEpisodeFieldSelection, CastUpdateInfo, CastInfo, RatingInfo, ViewSpec, PersonInfo, PersonDetail, PersonSummary, PersonRole, PlaylistSummary, GenreSummary, SortPreset, WatchState, EpisodeWatchInfo, ContinueTarget, ShowEpisodeFlat, MusicQueueItem, MusicAlbumCard, MusicAlbumDetail, PlaylistTarget } from "@/types";
 import { queueFromRelease, defaultRelease } from "@/components/music/musicQueue";
 import { scopeKeyFor, viewCacheKey } from "@/lib/complications";
 import { ExtrasDialog } from "@/components/ExtrasDialog";
@@ -108,6 +109,8 @@ import { RenameDialog } from "@/components/RenameDialog";
 import { NameDialog } from "@/components/NameDialog";
 import { ArtistDetailPage } from "@/components/music/ArtistDetailPage";
 import { PlaylistTrackList } from "@/components/music/PlaylistTrackList";
+import { PlaylistVideoList } from "@/components/PlaylistVideoList";
+import type { PlayPlaylistArgs } from "@/hooks/usePlayer";
 import { NoteBlock } from "@/components/NoteBlock";
 import { HomePage } from "@/components/HomePage";
 import { CombineSelectedDialog, type AlbumSelection, type DiscName, type DiscStart } from "@/components/music/CombineSelectedDialog";
@@ -141,7 +144,7 @@ import type { CenterFocus } from "@/components/music/MetadataCenter";
 import { TracksPage } from "@/components/music/TracksPage";
 import { LooseTracksSection } from "@/components/music/LooseTracksSection";
 import { LooseTracksPage } from "@/components/music/LooseTracksPage";
-import { NewSoundCollectionDialog } from "@/components/music/MoveToCollectionDialog";
+import { SoundsLibraryPage } from "@/components/music/SoundsLibraryPage";
 
 function letterForTitle(title: string): string {
   // Mirrors the backend's generate_sort_title: grids sort with leading English
@@ -236,12 +239,9 @@ interface MainContentProps {
   onPeopleModeChange: (mode: "top" | "all") => void;
   onNavigateToPlaylist: (playlist: PlaylistSummary) => void;
   onPlaylistChanged: (libraryId: string) => void;
-  /** Sound collections were created/deleted/re-membered — the host drops its
-   *  caches and refreshes the grid in place. */
-  onSoundCollectionsChanged?: (libraryId: string) => void;
-  /** Open the Loose-tracks page for a library (music or sounds side). */
-  onOpenLooseTracks?: (libraryId: string, sounds: boolean) => void;
-  /** Loose-track count for the Albums/Sounds header button — rides the grid
+  /** Open the Loose-tracks page for a music library. */
+  onOpenLooseTracks?: (libraryId: string) => void;
+  /** Loose-track count for the Albums header button — rides the grid
    *  payload/cache so the button renders in the same commit as the grid. */
   looseCount?: number | null;
   /** Music Albums view: the shape hints from the grid payload (null while
@@ -272,6 +272,8 @@ interface MainContentProps {
   onPlayFile?: (path: string, title: string, opts?: { watch?: { kind: "movie" | "episode"; id: number }; startSecs?: number }) => void | Promise<void>;
   onPlayInteractive?: (args: { libraryId: string; entryId: number; title: string; fresh?: boolean }) => void;
   onPlayEpisode?: (args: { libraryId: string; showId: number; showTitle: string; startEpisodeId: number; startSecs?: number }) => void | Promise<void>;
+  /** A video playlist played through, starting from one of its items. */
+  onPlayPlaylist?: (args: PlayPlaylistArgs) => void | Promise<void>;
   onPlayMusicQueue?: (items: MusicQueueItem[], startIndex: number) => void;
   /** "Play next" / "Add to queue" from music context menus. */
   onEnqueueMusic?: (items: MusicQueueItem[], mode: "next" | "last") => void;
@@ -341,7 +343,6 @@ export function MainContent({
   onPeopleModeChange,
   onNavigateToPlaylist,
   onPlaylistChanged,
-  onSoundCollectionsChanged,
   onOpenLooseTracks,
   looseCount,
   shapeHints,
@@ -368,6 +369,7 @@ export function MainContent({
   onPlayFile,
   onPlayInteractive,
   onPlayEpisode,
+  onPlayPlaylist,
   onPlayMusicQueue,
   onEnqueueMusic,
   onOpenMusicAlbum,
@@ -658,6 +660,13 @@ export function MainContent({
   // MusicBrainz outside this page" is on for the library.
   const gridMbHidden = useMbHidden(selectedLibrary?.format === "music" ? selectedLibrary.id : null);
   const showMbDots = selectedLibrary?.format === "music" && !gridMbHidden;
+  // A server library is browse-and-play: the grid offers no rename, select
+  // (which exists for combining) or two-tier heart sorts on it. Playlists
+  // are offered where the library has them (the server's own), without
+  // what a server playlist can't hold or isn't given here: folders, saved
+  // orders, a description.
+  const serverLibrary = useServerLibrary();
+  const playlistsOffered = usePlaylistsOffered();
 
   // Artists-page "hide feature-only" toggle (see isFeatureOnlyArtist).
   const [hideFeatureOnly, setHideFeatureOnlyState] = useState(cachedHideFeatureOnly ?? false);
@@ -689,10 +698,16 @@ export function MainContent({
     [isSearching, searchResults, isArtistsView, hideFeatureOnly, entries],
   );
 
+  // A video playlist's page is a plain list of movies and episodes. It has
+  // no jump rail: an episode files under its show's name, not its own title,
+  // so the rail's letters wouldn't be the list's.
+  const isVideoPlaylistList =
+    selectedLibrary?.format === "video" && activeView?.kind === "playlist-detail";
+
   // Jump rail for big grids — letters in alphabetical sort, decades in date sort.
   // Hidden while searching (ranked order) and for grids small enough to scan.
   const gridScrubber = useMemo(() => {
-    if (selectedEntry || loading || isSearching) return null;
+    if (selectedEntry || loading || isSearching || isVideoPlaylistList) return null;
     if (sortMode === "alpha") {
       const seen = new Set<string>();
       for (const e of filteredEntries) seen.add(letterForTitle(e.title));
@@ -730,7 +745,7 @@ export function MainContent({
       };
     }
     return null;
-  }, [selectedEntry, loading, isSearching, filteredEntries, sortMode]);
+  }, [selectedEntry, loading, isSearching, isVideoPlaylistList, filteredEntries, sortMode]);
 
   // Whether a jump rail applies to THIS entry set in *any* scrubbable mode (≥2
   // letters or ≥2 decades) — deliberately independent of the current sort. The
@@ -740,7 +755,7 @@ export function MainContent({
   // grid no longer reflows on the switch. Views with no grid rail at all
   // (detail/loading/search) reserve nothing.
   const scrubberApplies = useMemo(() => {
-    if (selectedEntry || loading || isSearching) return false;
+    if (selectedEntry || loading || isSearching || isVideoPlaylistList) return false;
     const letters = new Set<string>();
     for (const e of filteredEntries) {
       letters.add(letterForTitle(e.title));
@@ -753,7 +768,7 @@ export function MainContent({
       if (buckets.size >= 2) return true;
     }
     return false;
-  }, [selectedEntry, loading, isSearching, filteredEntries]);
+  }, [selectedEntry, loading, isSearching, isVideoPlaylistList, filteredEntries]);
 
   const [dragId, setDragId] = useState<string | number | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
@@ -787,7 +802,7 @@ export function MainContent({
   const gridWindowEnabled =
     !selectedEntry &&
     !isArtistsView &&
-    !(selectedLibrary?.format === "music" && activeView?.kind === "playlist-detail");
+    activeView?.kind !== "playlist-detail";
 
   const jumpToGridEntry = useCallback(
     (label: string) => {
@@ -873,7 +888,10 @@ export function MainContent({
 
   // Playlist-related dialog state (id/title is all the dialog needs — track
   // rows on the music pages funnel in here alongside full grid entries).
-  const [addToPlaylistFor, setAddToPlaylistFor] = useState<{ id: number; title: string } | null>(null);
+  // What "Add to playlist" was opened for: an entry (a movie, a track, or a
+  // show — which goes in as its episodes), or explicit targets (an episode,
+  // a season).
+  const [addToPlaylistFor, setAddToPlaylistFor] = useState<{ id: number; title: string; targets?: PlaylistTarget[] } | null>(null);
   const [createCollectionOpen, setCreateCollectionOpen] = useState(false);
   const [renameCollectionFor, setRenameCollectionFor] = useState<MediaEntry | null>(null);
 
@@ -885,21 +903,6 @@ export function MainContent({
       setDeletingId(null);
     }
   }, [onDeleteEntry]);
-
-  // Sounds grid: delete a virtual collection (tracks demote to the loose
-  // pool — nothing touches disk, so no confirmation gate).
-  const [newSoundCollectionOpen, setNewSoundCollectionOpen] = useState(false);
-  const deleteSoundCollection = useCallback(
-    async (entry: MediaEntry) => {
-      try {
-        await invoke("delete_sound_collection", { albumId: entry.id });
-        if (selectedLibrary) onSoundCollectionsChanged?.(selectedLibrary.id);
-      } catch (err) {
-        toast.error(String(err));
-      }
-    },
-    [selectedLibrary, onSoundCollectionsChanged],
-  );
 
   // Album-card "Play next" / "Add to queue": the whole default release, in order.
   const enqueueAlbum = useCallback(
@@ -1250,12 +1253,13 @@ export function MainContent({
     ? filteredEntries.find((e) => sortableIdFor(e) === dragId) ?? null
     : null;
 
-  // Music playlists render as a track LIST (a cover grid of near-identical
-  // album art reads terribly); everything else keeps the grid. The same
-  // DndContext/SortableContext drives both — only the strategy and the
-  // rendered children change.
-  const isMusicPlaylist =
-    selectedLibrary?.format === "music" && activeView?.kind === "playlist-detail";
+  // A playlist's contents render as a LIST — the order is the point: a
+  // music playlist's tracks (a cover grid of near-identical album art reads
+  // terribly), a video playlist's movies and episodes. Everything else keeps
+  // the grid. The same DndContext/SortableContext drives both — only the
+  // strategy and the rendered children change.
+  const isPlaylistList = activeView?.kind === "playlist-detail";
+  const isMusicPlaylist = isPlaylistList && selectedLibrary?.format === "music";
 
   // Default drops animate the overlay back to the source card. When the drop
   // went into a container (collection / move-up zone), fly into the target and
@@ -1324,10 +1328,11 @@ export function MainContent({
   // grid (cards drop into collections / the move-up zone). Everything else
   // — the Albums page above all — renders static cards and no drag context
   // at all.
+  // (A server library has no collections to drop into.)
   const dragEnabled =
     sortMode === "custom" ||
     activeView?.kind === "playlist-detail" ||
-    (activeView?.kind === "library-root" && selectedLibrary?.format === "video");
+    (activeView?.kind === "library-root" && selectedLibrary?.format === "video" && !serverLibrary);
   const Card = dragEnabled ? SortableCoverCard : CoverCard;
 
   // Which card a right-click landed on, for the shared grid menu. Captured
@@ -1382,7 +1387,7 @@ export function MainContent({
     ],
   );
   const captureMenuTarget = (e: ReactMouseEvent) => {
-    if (isMusicPlaylist) return;
+    if (isPlaylistList) return;
     const el = (e.target as Element).closest?.("[data-flip-id]") as HTMLElement | null;
     const entry = el?.dataset.flipId != null ? entryBySortableId.get(el.dataset.flipId) ?? null : null;
     // File-manager behavior: right-clicking an UNSELECTED card while
@@ -1439,7 +1444,7 @@ export function MainContent({
       : entry.unwatched || entry.has_progress;
     return (
       <>
-        {entry.link_id == null && (
+        {entry.link_id == null && !serverLibrary && (
           <ContextMenuItem onClick={() => setRenamingId(sortableIdFor(entry))}>
             <Pencil size={14} />
             Rename
@@ -1449,7 +1454,8 @@ export function MainContent({
             the dialog. For a playlist link the dialog works the same
             pool but sets the link's own pick (see openCoversMenu). */}
         <CoversMenuItem onOpen={() => openCoversMenu(entry)} />
-        {selectedLibrary && entry.link_id == null && isVideoItem && (
+        {/* A show goes into a playlist as its episodes. */}
+        {selectedLibrary && playlistsOffered && entry.link_id == null && isVideoItem && (
           <ContextMenuItem onClick={() => setAddToPlaylistFor(entry)}>
             <ListPlus size={14} />
             Add to playlist
@@ -1467,13 +1473,13 @@ export function MainContent({
             </ContextMenuItem>
           </>
         )}
-        {selectedLibrary?.format === "music" && entry.link_id == null && entry.entry_type === "album" && (
+        {selectedLibrary?.format === "music" && !serverLibrary && entry.link_id == null && entry.entry_type === "album" && (
           <ContextMenuItem onClick={() => startAlbumSelect(entry)}>
             <ListChecks size={14} />
             Select
           </ContextMenuItem>
         )}
-        {activeView?.kind === "person-detail" && activeView.role === "actor" && isVideoItem && (
+        {activeView?.kind === "person-detail" && activeView.role === "actor" && isVideoItem && !serverLibrary && (
           <ContextMenuItem
             onClick={() =>
               setCharacterEdit({
@@ -1543,17 +1549,6 @@ export function MainContent({
             Delete collection
           </ContextMenuItem>
         )}
-        {/* Sound collections are virtual — deleting one demotes its tracks
-            to the loose pool; nothing touches disk. */}
-        {activeView?.kind === "sounds" && entry.link_id == null && entry.entry_type === "album" && (
-          <ContextMenuItem
-            onClick={() => void deleteSoundCollection(entry)}
-            className="text-destructive focus:text-destructive"
-          >
-            <Trash2 size={14} />
-            Delete collection
-          </ContextMenuItem>
-        )}
       </>
     );
   };
@@ -1571,13 +1566,13 @@ export function MainContent({
         {isInsideCollection && <MoveUpDropZone isActive={dragId != null} />}
         <SortableContext
           items={filteredEntries.map(sortableIdFor)}
-          strategy={isMusicPlaylist ? verticalListSortingStrategy : rectSortingStrategy}
+          strategy={isPlaylistList ? verticalListSortingStrategy : rectSortingStrategy}
         >
           {body}
         </SortableContext>
         <DragOverlay dropAnimation={dropAnimation}>
           {dragEntry &&
-            (isMusicPlaylist ? (
+            (isPlaylistList ? (
               <div className="rounded-md border bg-background px-3 py-1.5 text-sm shadow-lg">
                 {dragEntry.title}
               </div>
@@ -1769,6 +1764,26 @@ export function MainContent({
     );
   }
 
+  // A Sounds library's own page: every sound, by category. It fetches for
+  // itself like the Tracks page — the library root's entry grid (artists,
+  // for music) has nothing to show here.
+  if (selectedLibrary?.sounds && activeView?.kind === "library-root" && activeView.libraryId === selectedLibrary.id) {
+    return (
+      <main className="flex flex-1 flex-col overflow-hidden bg-background">
+        <div ref={scrollContainerRef} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-gutter:stable]">
+          <SoundsLibraryPage
+            libraryId={activeView.libraryId}
+            onPlayQueue={(items, startIndex) => onPlayMusicQueue?.(items, startIndex)}
+            currentTrackId={musicCurrentTrackId ?? null}
+            playing={musicPlaying ?? false}
+            onPlaylistsChanged={() => onPlaylistChanged(activeView.libraryId)}
+            onEnqueue={onEnqueueMusic}
+          />
+        </div>
+      </main>
+    );
+  }
+
   if (activeView?.kind === "loose-tracks") {
     return (
       <main className="flex flex-1 flex-col overflow-hidden bg-background">
@@ -1778,14 +1793,12 @@ export function MainContent({
         <div ref={scrollContainerRef} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
           <LooseTracksPage
             libraryId={activeView.libraryId}
-            sounds={activeView.sounds}
             focusRequest={musicTracksFocusRequest ?? null}
             onPlayQueue={(items, startIndex) => onPlayMusicQueue?.(items, startIndex)}
             currentTrackId={musicCurrentTrackId ?? null}
             playing={musicPlaying ?? false}
             onPlaylistsChanged={() => onPlaylistChanged(activeView.libraryId)}
             onEnqueue={onEnqueueMusic}
-            onCollectionsChanged={() => onSoundCollectionsChanged?.(activeView.libraryId)}
             onNavigateToArtist={(artistId, artistTitle) => onNavigate({
               id: artistId,
               title: artistTitle,
@@ -1932,15 +1945,6 @@ export function MainContent({
               />
             </div>
             <div className="flex items-center gap-1.5">
-            {activeView?.kind === "sounds" && (
-              <button
-                onClick={() => setNewSoundCollectionOpen(true)}
-                className="flex h-8 items-center gap-1.5 rounded-md border border-input bg-background px-2.5 text-xs text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-              >
-                <FolderPlus size={12} />
-                New collection
-              </button>
-            )}
             <DropdownMenu>
               <DropdownMenuTrigger className="flex h-8 items-center gap-1.5 rounded-md border border-input bg-background px-2.5 text-xs text-muted-foreground hover:bg-accent hover:text-accent-foreground">
                 <ArrowUpDown size={12} />
@@ -1954,7 +1958,7 @@ export function MainContent({
                       : sortMode === "liked" ? "Most liked"
                       : "Alphabetical";
                   }
-                  if (activeView?.kind === "albums" || activeView?.kind === "sounds") {
+                  if (activeView?.kind === "albums") {
                     return sortMode === "date" ? "Oldest first"
                       : sortMode === "date-desc" ? "Newest first"
                       : "Alphabetical";
@@ -1987,14 +1991,17 @@ export function MainContent({
                     <DropdownMenuItem onClick={() => onSortModeChange("liked")}>
                       Most liked
                     </DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => onSortModeChange("loved")}>
-                      Most loved
-                    </DropdownMenuItem>
+                    {/* One heart tier on a server library: nothing is loved. */}
+                    {!serverLibrary && (
+                      <DropdownMenuItem onClick={() => onSortModeChange("loved")}>
+                        Most loved
+                      </DropdownMenuItem>
+                    )}
                   </>
                 )}
-                {isArtistsView ? null : activeView?.kind === "albums" || activeView?.kind === "sounds" ? (
-                  // Albums/Sounds: both date directions, no custom order or
-                  // presets — their sorts are settings keys, not sort_orders.
+                {isArtistsView ? null : activeView?.kind === "albums" ? (
+                  // Albums: both date directions, no custom order or
+                  // presets — its sort is a settings key, not sort_orders.
                   <>
                     <DropdownMenuItem onClick={() => onSortModeChange("date")}>
                       Oldest first
@@ -2078,6 +2085,9 @@ export function MainContent({
             {/* Save-preset button: visible only in pristine custom sort at a sortable scope
                 with items to save. Clicking opens the name dialog. */}
             {activeView?.kind === "playlist-detail"
+              // A server playlist's order is the server's one order: there
+              // is nowhere to keep a second, saved one.
+              && !serverLibrary
               && sortMode === "custom"
               && selectedPresetId === null
               && activeView
@@ -2094,7 +2104,8 @@ export function MainContent({
               )
             }
             </div>
-            {!isArtistsView && (
+            {/* A playlist's page is a list: there are no cards to size. */}
+            {!isArtistsView && activeView?.kind !== "playlist-detail" && (
               <div className="flex w-32 items-center gap-2">
                 <Slider
                   value={[coverSize]}
@@ -2118,7 +2129,7 @@ export function MainContent({
       <div ref={scrollContainerRef} className={`min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-4 ${scrubberApplies ? "pr-10" : ""}`}>
       {selectedEntry ? (
         selectedEntry.entry_type === "show"
-          ? <ShowDetailPage entry={selectedEntry} selectedLibrary={selectedLibrary!} getCoverUrl={getCoverUrl} getFullCoverUrl={getFullCoverUrl} onEntryChanged={onEntryChanged} onTitleChanged={onTitleChanged} onPlayEpisode={onPlayEpisode} onPlayFile={onPlayFile} onNavigateToPerson={onNavigateToPerson} onSelectGenre={onSelectGenre} />
+          ? <ShowDetailPage entry={selectedEntry} selectedLibrary={selectedLibrary!} getCoverUrl={getCoverUrl} getFullCoverUrl={getFullCoverUrl} onEntryChanged={onEntryChanged} onTitleChanged={onTitleChanged} onPlayEpisode={onPlayEpisode} onPlayFile={onPlayFile} onNavigateToPerson={onNavigateToPerson} onSelectGenre={onSelectGenre} onAddToPlaylist={playlistsOffered ? setAddToPlaylistFor : undefined} />
         : selectedEntry.entry_type === "artist"
           ? <ArtistDetailPage
               entryId={selectedEntry.id}
@@ -2172,7 +2183,7 @@ export function MainContent({
               playing={musicPlaying ?? false}
               onMetadataChanged={onEntryChanged}
               onTitleChanged={onTitleChanged}
-              onAddToPlaylist={(t) => setAddToPlaylistFor(t)}
+              onAddToPlaylist={playlistsOffered ? (t) => setAddToPlaylistFor(t) : undefined}
               onEnqueue={onEnqueueMusic}
             />
         : selectedEntry.entry_type === "album"
@@ -2210,7 +2221,7 @@ export function MainContent({
               }
               onMetadataChanged={onEntryChanged}
               onTitleChanged={onTitleChanged}
-              onAddToPlaylist={(t) => setAddToPlaylistFor(t)}
+              onAddToPlaylist={playlistsOffered ? (t) => setAddToPlaylistFor(t) : undefined}
               onEnqueue={onEnqueueMusic}
             />
           : <EntryDetailPage entry={selectedEntry} selectedLibrary={selectedLibrary!} getCoverUrl={getCoverUrl} getFullCoverUrl={getFullCoverUrl} onEntryChanged={onEntryChanged} onTitleChanged={onTitleChanged} onPlayFile={onPlayFile} onPlayInteractive={onPlayInteractive} onNavigateToPerson={onNavigateToPerson} onSelectGenre={onSelectGenre} />
@@ -2265,6 +2276,9 @@ export function MainContent({
               subjectId={activeView.playlistId}
               subject={activeView.playlistName}
               label="description"
+              // A server's playlist is a name and tracks: a description
+              // written here would live nowhere a refresh keeps.
+              editable={!serverLibrary}
               className="mb-4"
             />
           )
@@ -2274,8 +2288,7 @@ export function MainContent({
         )}
         {/* Albums page: album-less tracks get a header button above the grid —
             their hidden containers never surface as cards, so this is their
-            only album-side entrance. The Sounds page gets the same button for
-            its loose pool (base-root + misc-folder files). Hidden at zero. */}
+            only album-side entrance. Hidden at zero. */}
         {/* The count arrives IN the grid payload (and its cache), so this
             renders in the exact same commit as the grid — no separate fetch,
             no pop-in either direction. */}
@@ -2285,12 +2298,10 @@ export function MainContent({
         {shapeLibraryId && !searchResults && (shapeHints?.length ?? 0) > 0 && (
           <ShapeHintsBanner count={shapeHints!.length} onReview={() => setShapeReviewOpen(true)} />
         )}
-        {(activeView?.kind === "albums" || activeView?.kind === "sounds") && !searchResults && selectedLibrary && (
+        {activeView?.kind === "albums" && !searchResults && selectedLibrary && (
           <LooseTracksSection
             count={looseCount ?? 0}
-            onOpen={() =>
-              onOpenLooseTracks?.(activeView.libraryId, activeView.kind === "sounds")
-            }
+            onOpen={() => onOpenLooseTracks?.(activeView.libraryId)}
           />
         )}
         {!selectedLibrary ? (
@@ -2345,6 +2356,42 @@ export function MainContent({
                         setDeletePlaylistCollectionTarget(e);
                       }
                     }}
+                  />
+                </div>
+              ) : isPlaylistList ? (
+                <div ref={gridRef}>
+                  <PlaylistVideoList
+                    entries={filteredEntries}
+                    getCoverUrl={getCoverUrl}
+                    onPlayFrom={(items, startIndex) => {
+                      if (!selectedLibrary || activeView?.kind !== "playlist-detail") return;
+                      void onPlayPlaylist?.({
+                        libraryId: selectedLibrary.id,
+                        playlistName: activeView.playlistName,
+                        items,
+                        startIndex,
+                      });
+                    }}
+                    onNavigate={onNavigate}
+                    onRemoveLink={async (linkId) => {
+                      try {
+                        await invoke("remove_media_link", { linkId });
+                        if (selectedLibrary) onPlaylistChanged(selectedLibrary.id);
+                      } catch (err) {
+                        toast.error(String(err));
+                      }
+                    }}
+                    onAddToPlaylist={(t) => setAddToPlaylistFor(t)}
+                    onRenameCollection={(e) => setRenameCollectionFor(e)}
+                    onCollectionCover={(e) => void onAddCover(e.id, { playlistCollection: true })}
+                    onDeleteCollection={(e) => {
+                      if (e.child_count === 0) {
+                        void deletePlaylistCollection(e.id);
+                      } else {
+                        setDeletePlaylistCollectionTarget(e);
+                      }
+                    }}
+                    onCreateCollection={serverLibrary ? undefined : () => setCreateCollectionOpen(true)}
                   />
                 </div>
               ) : (
@@ -2409,13 +2456,14 @@ export function MainContent({
               cardMenuItems(menuEntry)
             ) : (
               <>
-            {activeView?.kind === "playlist-detail" && (
+            {/* A server's playlist has no folders: it is a name and tracks. */}
+            {activeView?.kind === "playlist-detail" && !serverLibrary && (
               <ContextMenuItem onClick={() => setCreateCollectionOpen(true)}>
                 <FolderPlus size={14} />
                 Create collection here
               </ContextMenuItem>
             )}
-            {activeView?.kind === "library-root" && selectedLibrary?.format === "video" && (
+            {activeView?.kind === "library-root" && selectedLibrary?.format === "video" && !serverLibrary && (
               <ContextMenuItem onClick={() => setNewCollectionOpen(true)}>
                 <FolderPlus size={14} />
                 New Collection
@@ -2433,7 +2481,7 @@ export function MainContent({
                 );
               }}>
                 <RefreshCw size={14} />
-                Rescan
+                {serverLibrary ? "Refresh from server" : "Rescan"}
               </ContextMenuItem>
             )}
               </>
@@ -2568,19 +2616,10 @@ export function MainContent({
         onOpenChange={(o) => { if (!o) setAddToPlaylistFor(null); }}
         libraryId={selectedLibrary?.id ?? null}
         entryId={addToPlaylistFor?.id ?? null}
+        targets={addToPlaylistFor?.targets}
         entryTitle={addToPlaylistFor?.title ?? null}
         onAdded={() => {
           if (selectedLibrary) onPlaylistChanged(selectedLibrary.id);
-        }}
-      />
-
-      {/* Sounds toolbar: create an empty virtual collection. */}
-      <NewSoundCollectionDialog
-        libraryId={activeView?.kind === "sounds" ? activeView.libraryId : null}
-        open={newSoundCollectionOpen}
-        onOpenChange={setNewSoundCollectionOpen}
-        onCreated={() => {
-          if (activeView?.kind === "sounds") onSoundCollectionsChanged?.(activeView.libraryId);
         }}
       />
 
@@ -3470,6 +3509,9 @@ function EntryDetailPage({
   // Entry id everything below has finished loading for. Render is gated on it so
   // the page appears in one piece instead of sections popping in one by one.
   const [loadedId, setLoadedId] = useState<number | null>(null);
+  // A server library's movie is the server's: played and marked watched
+  // here, not edited, matched or re-covered.
+  const serverLibrary = useServerLibrary();
 
   // Watch indicators refresh when the player closes — that's when the
   // session's progress recording has settled.
@@ -3480,7 +3522,12 @@ function EntryDetailPage({
         .catch(() => {});
     };
     window.addEventListener("waverunner:player-closed", refresh);
-    return () => window.removeEventListener("waverunner:player-closed", refresh);
+    // Also when watch state changed underneath (a server's marks arrived).
+    window.addEventListener("waverunner:watch-synced", refresh);
+    return () => {
+      window.removeEventListener("waverunner:player-closed", refresh);
+      window.removeEventListener("waverunner:watch-synced", refresh);
+    };
   }, [entry.id]);
 
   useEffect(() => {
@@ -3615,24 +3662,31 @@ function EntryDetailPage({
         </>
       )}
       <CoversMenuItem onOpen={() => setCoversOpen(true)} />
-      <ContextMenuItem onClick={() => setBackdropDialogOpen(true)}>
-        <ImageIcon size={14} />
-        Backdrops
-      </ContextMenuItem>
-      <ContextMenuSeparator />
-      <ContextMenuItem onClick={startEditing}>
-        <Pencil size={14} />
-        Edit
-      </ContextMenuItem>
-      <ContextMenuItem onClick={() => setTmdbDialogOpen(true)}>
-        <Film size={14} />
-        {detail?.tmdb_id ? "Rematch TMDB" : "Match TMDB"}
-      </ContextMenuItem>
-      {omdbEnabled && (
-        <ContextMenuItem onClick={fetchRatings}>
-          <RefreshCw size={14} />
-          Get ratings
-        </ContextMenuItem>
+      {/* A server library's artwork and details are the server's: nothing
+          here picks, edits or matches them. Watched stays — it is this
+          app's own record. */}
+      {!serverLibrary && (
+        <>
+          <ContextMenuItem onClick={() => setBackdropDialogOpen(true)}>
+            <ImageIcon size={14} />
+            Backdrops
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem onClick={startEditing}>
+            <Pencil size={14} />
+            Edit
+          </ContextMenuItem>
+          <ContextMenuItem onClick={() => setTmdbDialogOpen(true)}>
+            <Film size={14} />
+            {detail?.tmdb_id ? "Rematch TMDB" : "Match TMDB"}
+          </ContextMenuItem>
+          {omdbEnabled && (
+            <ContextMenuItem onClick={fetchRatings}>
+              <RefreshCw size={14} />
+              Get ratings
+            </ContextMenuItem>
+          )}
+        </>
       )}
       {/* Watched is the default; flagged-unwatched and in-progress titles
           offer Mark watched. */}
@@ -3859,8 +3913,10 @@ function EntryDetailPage({
             {detail.plot && <p className="text-sm leading-relaxed">{detail.plot}</p>}
 
             {/* The user's own note on the movie — below the plot, above the
-                credits; the edit form above has its own fields. */}
-            <NoteBlock kind="entry" subjectId={entry.id} subject={entry.title} />
+                credits; the edit form above has its own fields. Not taken
+                on a server library (nothing is kept there that the server
+                doesn't hold). */}
+            <NoteBlock kind="entry" subjectId={entry.id} subject={entry.title} editable={!serverLibrary} />
 
             {(detail.directors.length > 0 || detail.composers.length > 0) && (
               <div className="flex flex-wrap gap-x-12 gap-y-4">
@@ -3929,7 +3985,7 @@ function EntryDetailPage({
       {detail && !editing && (detail.cast.length > 0 || detail.studios.length > 0 || detail.tmdb_id || detail.imdb_id || detail.rotten_tomatoes_id) && (
         <div className="flex w-full min-w-0 flex-col gap-5">
           {detail.cast.length > 0 && (
-            <CastBand cast={detail.cast} onNavigateToPerson={onNavigateToPerson} onEditCharacter={setCharacterEditFor} />
+            <CastBand cast={detail.cast} onNavigateToPerson={onNavigateToPerson} onEditCharacter={serverLibrary ? undefined : setCharacterEditFor} />
           )}
 
           {(detail.studios.length > 0 || detail.tmdb_id || detail.imdb_id || detail.rotten_tomatoes_id) && (
@@ -4006,6 +4062,7 @@ function ShowDetailPage({
   onPlayFile,
   onNavigateToPerson,
   onSelectGenre,
+  onAddToPlaylist,
 }: {
   entry: MediaEntry;
   selectedLibrary: Library;
@@ -4018,6 +4075,10 @@ function ShowDetailPage({
   onPlayFile?: (path: string, title: string) => void;
   onNavigateToPerson?: (person: PersonInfo, role: PersonRole) => void;
   onSelectGenre?: (libraryId: string, genre: string) => void;
+  /** "Add to playlist" for the show, a season or one episode (the show and
+   *  a season go in as their episodes). Absent where the library has no
+   *  playlists. */
+  onAddToPlaylist?: (item: { id: number; title: string; targets: PlaylistTarget[] }) => void;
 }) {
   const [detail, setDetail] = useState<ShowDetail | null>(null);
   const [slowPlay, runSlowPlay] = useSlowAction();
@@ -4052,6 +4113,9 @@ function ShowDetailPage({
   // Entry id everything below has finished loading for. Render is gated on it so
   // the page appears in one piece instead of sections popping in one by one.
   const [loadedId, setLoadedId] = useState<number | null>(null);
+  // A server library's show is the server's: played and marked watched
+  // here, not edited, matched or re-covered.
+  const serverLibrary = useServerLibrary();
   // Watch history: per-episode rows, the continue-watching target for the
   // header Play button, and the show's first episode (plain Play fallback).
   const [epWatch, setEpWatch] = useState<Map<number, EpisodeWatchInfo>>(new Map());
@@ -4082,7 +4146,12 @@ function ShowDetailPage({
       loadWatch();
     };
     window.addEventListener("waverunner:player-closed", refresh);
-    return () => window.removeEventListener("waverunner:player-closed", refresh);
+    // Also when watch state changed underneath (a server's marks arrived).
+    window.addEventListener("waverunner:watch-synced", refresh);
+    return () => {
+      window.removeEventListener("waverunner:player-closed", refresh);
+      window.removeEventListener("waverunner:watch-synced", refresh);
+    };
   }, [loadWatch]);
 
   const loadDetail = useCallback(async () => {
@@ -4470,6 +4539,29 @@ function ShowDetailPage({
   const hasTmdb = !!detail?.tmdb_id;
   const canSeasonTmdb = hasTmdb && selectedSeason?.season_number != null;
 
+  const seasonLabel = (s: SeasonInfo) =>
+    s.season_number === 0 ? "Specials" : s.season_number != null ? `Season ${s.season_number}` : s.title;
+
+  // A whole season into a playlist, as its episodes in order (its pill's
+  // menu and its header band's).
+  const addSeasonToPlaylist = (s: SeasonInfo) =>
+    onAddToPlaylist?.({
+      id: s.id,
+      title: `${entry.title} — ${seasonLabel(s)}`,
+      targets: [{ kind: "season", id: s.id }],
+    });
+
+  // "Add to playlist" for one episode (its row's menu and its panel's).
+  const episodePlaylistItem = (ep: EpisodeInfo) =>
+    onAddToPlaylist && (
+      <ContextMenuItem
+        onClick={() => onAddToPlaylist({ id: ep.id, title: ep.title, targets: [{ kind: "episode", id: ep.id }] })}
+      >
+        <ListPlus size={14} />
+        Add to playlist
+      </ContextMenuItem>
+    );
+
   // One menu shared by the cover image and the hero/content area — identical
   // items. Grouped: watch → artwork → metadata → destructive.
   const detailMenuItems = () => (
@@ -4484,24 +4576,40 @@ function ShowDetailPage({
         </>
       )}
       <CoversMenuItem onOpen={() => setCoversOpen(true)} />
-      <ContextMenuItem onClick={() => setBackdropDialogOpen(true)}>
-        <ImageIcon size={14} />
-        Backdrops
-      </ContextMenuItem>
-      <ContextMenuSeparator />
-      <ContextMenuItem onClick={startEditShow} disabled={!detail}>
-        <Pencil size={14} />
-        Edit
-      </ContextMenuItem>
-      <ContextMenuItem onClick={() => setTmdbDialogOpen(true)}>
-        <Film size={14} />
-        {detail?.tmdb_id ? "Rematch TMDB" : "Match TMDB"}
-      </ContextMenuItem>
-      {omdbEnabled && (
-        <ContextMenuItem onClick={fetchRatings}>
-          <RefreshCw size={14} />
-          Get ratings
+      {/* The whole show, as its episodes in play order. */}
+      {onAddToPlaylist && (
+        <ContextMenuItem
+          disabled={episodeIds.length === 0}
+          onClick={() => onAddToPlaylist({ id: entry.id, title: entry.title, targets: [{ kind: "show", id: entry.id }] })}
+        >
+          <ListPlus size={14} />
+          Add show to playlist
         </ContextMenuItem>
+      )}
+      {/* A server library's artwork and details are the server's (see the
+          movie page). */}
+      {!serverLibrary && (
+        <>
+          <ContextMenuItem onClick={() => setBackdropDialogOpen(true)}>
+            <ImageIcon size={14} />
+            Backdrops
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem onClick={startEditShow} disabled={!detail}>
+            <Pencil size={14} />
+            Edit
+          </ContextMenuItem>
+          <ContextMenuItem onClick={() => setTmdbDialogOpen(true)}>
+            <Film size={14} />
+            {detail?.tmdb_id ? "Rematch TMDB" : "Match TMDB"}
+          </ContextMenuItem>
+          {omdbEnabled && (
+            <ContextMenuItem onClick={fetchRatings}>
+              <RefreshCw size={14} />
+              Get ratings
+            </ContextMenuItem>
+          )}
+        </>
       )}
       {(() => {
         // Show-wide toggle. Fully flagged OR partway through (some episodes
@@ -4697,7 +4805,7 @@ function ShowDetailPage({
 
             {/* The user's own note on the show — below the plot, above the
                 credits. Show-level only; seasons and episodes carry none. */}
-            <NoteBlock kind="entry" subjectId={entry.id} subject={entry.title} />
+            <NoteBlock kind="entry" subjectId={entry.id} subject={entry.title} editable={!serverLibrary} />
 
             {(detail.creators.length > 0 || detail.composers.length > 0) && (
               <div className="flex flex-wrap gap-x-12 gap-y-4">
@@ -4769,18 +4877,31 @@ function ShowDetailPage({
             <div className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1">
               {seasons.map((s) => {
                 const active = s.id === selectedSeasonId;
+                const pillClass = `shrink-0 rounded-full px-3 py-1 text-sm transition-colors ${
+                  active
+                    ? "bg-primary font-medium text-primary-foreground"
+                    : "bg-secondary text-secondary-foreground hover:bg-accent"
+                }`;
+                if (!onAddToPlaylist) {
+                  return (
+                    <button key={s.id} onClick={() => selectSeason(s.id)} className={pillClass}>
+                      {seasonLabel(s)}
+                    </button>
+                  );
+                }
+                // Right-click a pill: that season (selected or not) into a playlist.
                 return (
-                  <button
-                    key={s.id}
-                    onClick={() => selectSeason(s.id)}
-                    className={`shrink-0 rounded-full px-3 py-1 text-sm transition-colors ${
-                      active
-                        ? "bg-primary font-medium text-primary-foreground"
-                        : "bg-secondary text-secondary-foreground hover:bg-accent"
-                    }`}
-                  >
-                    {s.season_number === 0 ? "Specials" : s.season_number != null ? `Season ${s.season_number}` : s.title}
-                  </button>
+                  <ContextMenu key={s.id}>
+                    <ContextMenuTrigger render={<button onClick={() => selectSeason(s.id)} className={pillClass} />}>
+                      {seasonLabel(s)}
+                    </ContextMenuTrigger>
+                    <ContextMenuContent>
+                      <ContextMenuItem onClick={() => addSeasonToPlaylist(s)}>
+                        <ListPlus size={14} />
+                        Add season to playlist
+                      </ContextMenuItem>
+                    </ContextMenuContent>
+                  </ContextMenu>
                 );
               })}
             </div>
@@ -4807,7 +4928,22 @@ function ShowDetailPage({
                         character exits. It's merged into the show-wide Cast band instead. */}
                     {seasonDetail?.plot && <p className="text-sm">{seasonDetail.plot}</p>}
                   </ContextMenuTrigger>
+                  {/* Editing and TMDB are a local library's; a server
+                      library's seasons and episodes get only "Add to
+                      playlist" (here and below), or no menu at all. */}
+                  {(!serverLibrary || onAddToPlaylist) && (
                   <ContextMenuContent>
+                    {onAddToPlaylist && (
+                      <ContextMenuItem
+                        disabled={episodes.length === 0}
+                        onClick={() => addSeasonToPlaylist(selectedSeason)}
+                      >
+                        <ListPlus size={14} />
+                        Add season to playlist
+                      </ContextMenuItem>
+                    )}
+                    {!serverLibrary && (
+                      <>
                     <ContextMenuItem onClick={startEditSeason} disabled={!seasonDetail}>
                       <Pencil size={14} />
                       Edit
@@ -4820,7 +4956,10 @@ function ShowDetailPage({
                       <Film size={14} />
                       {bulkEpisodesLoading ? "Loading..." : "Fetch all episodes' details"}
                     </ContextMenuItem>
+                      </>
+                    )}
                   </ContextMenuContent>
+                  )}
                 </ContextMenu>
               );
             })()}
@@ -4911,7 +5050,11 @@ function ShowDetailPage({
                         {slowPlay === `ep-${ep.id}` ? <Spinner className="size-3.5" /> : <Play size={14} />}
                       </Button>
                       </ContextMenuTrigger>
+                      {(!serverLibrary || onAddToPlaylist) && (
                       <ContextMenuContent>
+                        {episodePlaylistItem(ep)}
+                        {!serverLibrary && (
+                          <>
                         <ContextMenuItem
                           onClick={() => handleEpisodeTmdb(ep)}
                           disabled={!canSeasonTmdb || ep.episode_number == null || episodeTmdbLoading === ep.id}
@@ -4926,7 +5069,10 @@ function ShowDetailPage({
                           <Film size={14} />
                           Fetch from a specific TMDB episode…
                         </ContextMenuItem>
+                          </>
+                        )}
                       </ContextMenuContent>
+                      )}
                     </ContextMenu>
                     {/* Expanded panel slides open via the 0fr→1fr grid-rows trick; loaded
                         panels stay mounted (height 0) so collapse animates instead of snapping */}
@@ -5016,7 +5162,11 @@ function ShowDetailPage({
                             </>
                           )}
                         </ContextMenuTrigger>
+                        {(!serverLibrary || onAddToPlaylist) && (
                         <ContextMenuContent>
+                          {episodePlaylistItem(ep)}
+                          {!serverLibrary && (
+                            <>
                           <ContextMenuItem onClick={() => startEditEpisode(ep)} disabled={!epDetail}>
                             <Pencil size={14} />
                             Edit
@@ -5035,7 +5185,10 @@ function ShowDetailPage({
                             <Film size={14} />
                             Fetch from a specific TMDB episode…
                           </ContextMenuItem>
+                            </>
+                          )}
                         </ContextMenuContent>
+                        )}
                       </ContextMenu>
                     )}
                     {isExpanded && editingEpisodeId === ep.id && (
@@ -5074,7 +5227,7 @@ function ShowDetailPage({
       {detail && !showEditing && (detail.cast.length > 0 || detail.studios.length > 0 || detail.tmdb_id || detail.imdb_id) && (
         <div className="flex w-full min-w-0 flex-col gap-5">
           {detail.cast.length > 0 && (
-            <CastBand cast={detail.cast} onNavigateToPerson={onNavigateToPerson} onEditCharacter={setCharacterEditFor} />
+            <CastBand cast={detail.cast} onNavigateToPerson={onNavigateToPerson} onEditCharacter={serverLibrary ? undefined : setCharacterEditFor} />
           )}
           {(detail.studios.length > 0 || detail.tmdb_id || detail.imdb_id) && (
             <p className="text-xs text-muted-foreground/70">
@@ -5361,6 +5514,7 @@ function PersonDetailHeader({
   const [bioExpanded, setBioExpanded] = useState(false);
   const [matchOpen, setMatchOpen] = useState(false);
   const [working, setWorking] = useState(false);
+  const serverLibrary = useServerLibrary();
 
   // Whether the collapsed bio actually overflows its clamp — short bios get no
   // "see more". Measured after render and on resize (clamping is width-driven).
@@ -5455,9 +5609,11 @@ function PersonDetailHeader({
             )}
             {/* The user's own note on the person — global, like the person
                 row itself, so it shows on their page in every video library. */}
-            <NoteBlock kind="person" subjectId={personId} subject={displayName} className="mt-1.5" />
+            <NoteBlock kind="person" subjectId={personId} subject={displayName} editable={!serverLibrary} className="mt-1.5" />
           </div>
         </ContextMenuTrigger>
+        {/* Matching people is a files-side tool, like the rest of TMDB. */}
+        {!serverLibrary && (
         <ContextMenuContent>
           <ContextMenuItem disabled={working} onClick={() => setMatchOpen(true)}>
             <Search size={14} />
@@ -5486,6 +5642,7 @@ function PersonDetailHeader({
             </>
           )}
         </ContextMenuContent>
+        )}
       </ContextMenu>
       <TmdbPersonSearchDialog
         open={matchOpen}
@@ -5552,6 +5709,10 @@ function PlaylistsView({
   const [deletePresetTarget, setDeletePresetTarget] = useState<SortPreset | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
 
+  // A server library's playlists are the server's own: no cover to add,
+  // and deleting one deletes it there.
+  const serverLibrary = useServerLibrary();
+
   async function deletePlaylist(p: PlaylistSummary) {
     try {
       await invoke("delete_playlist", { playlistId: p.id });
@@ -5562,9 +5723,11 @@ function PlaylistsView({
   }
 
   // Empty playlists delete straight away; ones holding anything (links, or
-  // nested collections even when those are empty) confirm first.
+  // nested collections even when those are empty) confirm first. The
+  // top-level count is the test: it counts tracks too, which the movie and
+  // show counts don't.
   function handleDelete(p: PlaylistSummary) {
-    if (p.movie_count + p.show_count + p.collection_count === 0) {
+    if (p.root_item_count === 0) {
       void deletePlaylist(p);
     } else {
       setDeletePlaylistTarget(p);
@@ -5731,7 +5894,7 @@ function PlaylistsView({
                         onRename={() => setRenameTarget(pl)}
                         onDelete={() => handleDelete(pl)}
                         onCreatePeer={() => setCreateOpen(true)}
-                        onAddCover={() => handleAddCover(pl)}
+                        onAddCover={serverLibrary ? undefined : () => handleAddCover(pl)}
                       />
                     )}
                     gridRef={gridRef}
@@ -5757,6 +5920,7 @@ function PlaylistsView({
       </ContextMenu>
       <CreatePlaylistDialog
         libraryId={libraryId}
+        server={serverLibrary}
         open={createOpen}
         onOpenChange={setCreateOpen}
         onCreated={() => onPlaylistChanged(libraryId)}
@@ -5780,7 +5944,11 @@ function PlaylistsView({
         open={deletePlaylistTarget != null}
         onOpenChange={(o) => { if (!o) setDeletePlaylistTarget(null); }}
         title="Delete Playlist"
-        message={<>Delete &ldquo;{deletePlaylistTarget?.title}&rdquo;? The linked media will not be deleted.</>}
+        message={
+          serverLibrary
+            ? <>Delete &ldquo;{deletePlaylistTarget?.title}&rdquo;? It is deleted on the server too. What it holds is not.</>
+            : <>Delete &ldquo;{deletePlaylistTarget?.title}&rdquo;? The linked media will not be deleted.</>
+        }
         onConfirm={() => { if (deletePlaylistTarget) void deletePlaylist(deletePlaylistTarget); }}
       />
       <ConfirmDialog
@@ -5817,14 +5985,17 @@ function PlaylistCard({
   onRename: () => void;
   onDelete: () => void;
   onCreatePeer: () => void;
-  onAddCover: () => void;
+  /** Absent on a server library's playlist: it has no cover of its own. */
+  onAddCover?: () => void;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: playlist.id, disabled: !sortable });
   const coverSrc = playlist.selected_cover ? convertFileSrc(playlist.selected_cover) : null;
-  // Subtitle mirrors the library grid: "N movies and M shows · 2008–2014".
+  // Subtitle counts what it holds: "N movies and M episodes, 2008–2014"
+  // (a music playlist: "N tracks").
   const countPart = [
     playlist.movie_count > 0 ? (playlist.movie_count === 1 ? "1 movie" : `${playlist.movie_count} movies`) : null,
-    playlist.show_count > 0 ? (playlist.show_count === 1 ? "1 show" : `${playlist.show_count} shows`) : null,
+    playlist.episode_count > 0 ? (playlist.episode_count === 1 ? "1 episode" : `${playlist.episode_count} episodes`) : null,
+    playlist.track_count > 0 ? (playlist.track_count === 1 ? "1 track" : `${playlist.track_count} tracks`) : null,
   ].filter(Boolean).join(" and ");
   const yearPart = playlist.year ? `${playlist.year}${playlist.end_year ? `–${playlist.end_year}` : ""}` : null;
   const subtitle = [countPart || null, yearPart].filter(Boolean).join(", ");
@@ -5866,10 +6037,12 @@ function PlaylistCard({
         </ContextMenuItem>
         {/* One cover per playlist: adding replaces it, and it goes with the
             playlist — no delete. */}
-        <ContextMenuItem onClick={onAddCover}>
-          <ImageIcon size={14} />
-          {playlist.covers.length > 0 ? "Change cover" : "Add cover"}
-        </ContextMenuItem>
+        {onAddCover && (
+          <ContextMenuItem onClick={onAddCover}>
+            <ImageIcon size={14} />
+            {playlist.covers.length > 0 ? "Change cover" : "Add cover"}
+          </ContextMenuItem>
+        )}
         <ContextMenuItem onClick={onCreatePeer}>
           <FolderPlus size={14} />
           Create playlist

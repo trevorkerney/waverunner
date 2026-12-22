@@ -521,7 +521,6 @@ async fn work_list(pool: &SqlitePool, library_id: &str) -> Result<Vec<Item>, Str
          LEFT JOIN audio_fingerprint f ON f.audio_hash = t.audio_hash
          WHERE me.library_id = ?2 AND t.audio_hash IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = me.parent_id)
-           AND NOT EXISTS (SELECT 1 FROM sound_track_home sh WHERE sh.track_id = t.id)
            AND (f.audio_hash IS NULL OR f.version < ?1
                 OR (f.status = 'ok' AND NOT EXISTS (
                         SELECT 1 FROM acoustid_lookup l
@@ -884,6 +883,10 @@ async fn prepare(pool: &SqlitePool, item: Item) -> (Item, Decode) {
     let Some(abs) = crate::music_player::fresh_track_path(pool, item.track_id).await else {
         return (item, None);
     };
+    // A server library's track has no file here to decode.
+    if crate::remote::is_locator(&abs) {
+        return (item, None);
+    }
     let handle = tauri::async_runtime::spawn_blocking(move || {
         compute_fingerprint(Path::new(&abs), PRINT_SECONDS)
     });
@@ -906,30 +909,17 @@ async fn run(pool: &SqlitePool, items: Vec<Item>, job: &crate::jobs::JobHandle) 
         Some(item) => Some(prepare(pool, item).await),
         None => None,
     };
-    // Stage timings, logged every 25 tracks: where a slow run spends it.
-    let mut t_wait = 0u128;
-    let mut t_store_print = 0u128;
-    let mut t_prepare = 0u128;
-    let mut t_lookup = 0u128;
-    let mut t_store_lookup = 0u128;
-    let mut t_other = 0u128;
-    let mut window_start = Instant::now();
     while let Some((item, decode)) = next.take() {
         if job.cancelled() {
             break;
         }
-        let t0 = Instant::now();
         let byline = track_byline(pool, item.track_id).await;
         job.progress(done, total, byline.clone());
-        t_other += t0.elapsed().as_millis();
         // The print to look up, once this item's stage 1 is settled.
-        let t1 = Instant::now();
         let decoded = match decode {
             Some(handle) => Some(handle.await),
             None => None,
         };
-        t_wait += t1.elapsed().as_millis();
-        let t2 = Instant::now();
         let print: Option<(String, i64)> = match decoded {
             Some(Ok(Ok(p))) => {
                 let duration = p.duration.or(item.runtime).unwrap_or(0);
@@ -947,23 +937,15 @@ async fn run(pool: &SqlitePool, items: Vec<Item>, job: &crate::jobs::JobHandle) 
                 .as_ref()
                 .map(|(f, d)| (print_text(f), d.or(item.runtime).unwrap_or(0))),
         };
-        t_store_print += t2.elapsed().as_millis();
         // Stage 1 of the next item overlaps this item's lookup.
-        let t3 = Instant::now();
         next = match iter.next() {
             Some(it) => Some(prepare(pool, it).await),
             None => None,
         };
-        t_prepare += t3.elapsed().as_millis();
         if let Some((fingerprint, duration)) = print {
-            let t4 = Instant::now();
-            let looked = lookup(&client, &fingerprint, duration).await;
-            t_lookup += t4.elapsed().as_millis();
-            let t5 = Instant::now();
-            match looked {
+            match lookup(&client, &fingerprint, duration).await {
                 Ok(results) => {
                     store_lookup(pool, &item.audio_hash, &results).await?;
-                    t_store_lookup += t5.elapsed().as_millis();
                     transient_streak = 0;
                 }
                 Err(e) => {
@@ -983,25 +965,6 @@ async fn run(pool: &SqlitePool, items: Vec<Item>, job: &crate::jobs::JobHandle) 
         }
         done += 1;
         job.progress(done, total, byline);
-        if done % 25 == 0 {
-            let wall = window_start.elapsed().as_millis();
-            eprintln!(
-                "[acoustid] 25 tracks in {wall} ms — per track: decode-wait {}, store-print {}, prepare {}, lookup {}, store-lookup {}, other {} ms",
-                t_wait / 25,
-                t_store_print / 25,
-                t_prepare / 25,
-                t_lookup / 25,
-                t_store_lookup / 25,
-                t_other / 25
-            );
-            t_wait = 0;
-            t_store_print = 0;
-            t_prepare = 0;
-            t_lookup = 0;
-            t_store_lookup = 0;
-            t_other = 0;
-            window_start = Instant::now();
-        }
     }
     Ok(())
 }

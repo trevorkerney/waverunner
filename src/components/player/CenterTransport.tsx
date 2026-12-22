@@ -26,6 +26,7 @@ export function CenterTransport({
       }`}
     >
       <div
+        data-player-controls
         className="pointer-events-auto grid items-center"
         style={{ gridTemplateColumns: "80px 96px 80px", gap: "32px" }}
         onClick={(e) => e.stopPropagation()}

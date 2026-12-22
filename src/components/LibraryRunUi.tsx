@@ -33,10 +33,28 @@ export const MATCH_STAGES = [
   ["apply", "Applying matches"],
   ["hints", "Updating suggestions"],
 ] as const;
+/** "finish" = what follows the last album or title: the work over the
+ *  library as a whole (removing what is gone, sorting out artists, hearts,
+ *  playlists). It has no count; the line under the headline names the step
+ *  (their ask, 2026-12-20: the screen sat on the last item through it). */
 const SCAN_STAGES = [
   ["read-tags", "Reading tags"],
   ["build", "Building the library"],
+  ["finish", "Finishing up"],
 ] as const;
+/** A server library has no files to read: its scan is the server's
+ *  catalogue, then the covers it doesn't have yet, then the same build. */
+const SERVER_SCAN_STAGES = [
+  ["fetch", "Reading the server's catalogue"],
+  ["covers", "Fetching covers"],
+  ["build", "Building the library"],
+  ["finish", "Finishing up"],
+] as const;
+/** Is this scan a sync from a media server? The run doesn't carry the
+ *  library's source — its stages say so. */
+function isServerScan(run: ScanRun) {
+  return run.phase === "fetch" || run.phase === "covers" || "fetch" in run.sub;
+}
 
 /** Segmented progress across a run's stages: one thin segment per stage,
  *  filled as stages finish, the current one pulsing. Finished stages carry
@@ -86,40 +104,54 @@ function stageLine(stages: readonly (readonly [string, string])[], currentKey: s
 /** Stands in for the library's page while its scan runs. */
 export function LibraryScanView({ run }: { run: ScanRun }) {
   const { stopScan } = useLibraryRuns();
-  const phased = run.phase != null && run.total != null;
+  const server = isServerScan(run);
+  const stages = server ? SERVER_SCAN_STAGES : SCAN_STAGES;
+  // A stage whose total isn't known yet (the server is still listing what
+  // it has) shows no count instead of "0/0".
+  const phased = run.phase != null && !!run.total;
   const headline =
     run.phase === "read-tags"
       ? "Reading file tags"
-      : run.phase === "build"
-        ? "Building your library"
-        : "Scanning your library…";
+      : run.phase === "fetch"
+        ? "Reading the server's catalogue"
+        : run.phase === "covers"
+          ? "Fetching covers"
+          : run.phase === "build"
+            ? "Building your library"
+            : run.phase === "finish"
+              ? "Finishing up"
+              : "Scanning your library…";
   return (
     <main className="flex flex-1 flex-col items-center justify-center overflow-hidden bg-background px-6 text-center">
       <div className="flex w-full max-w-md flex-col items-center gap-3">
         <Spinner className="size-6" />
         <p className="text-sm font-medium">
-          {run.isCreate ? "Creating" : "Rescanning"} “{run.name}”
+          {run.firstScan ? "Creating" : server ? "Refreshing" : "Rescanning"} “{run.name}”
         </p>
         <p className="w-full min-w-0 truncate text-sm">
           {headline}
           {phased ? ` — ${Math.min((run.done ?? 0) + 1, run.total!)}/${run.total}` : ""}
         </p>
         <p className="min-h-4 w-full min-w-0 truncate text-xs text-muted-foreground">
-          {run.folder || "Reading folders…"}
+          {run.folder || (server ? "Asking the server what it has…" : "Reading folders…")}
         </p>
         {/* Music scans have two honest halves with known totals; video scans
             emit no phase, so the bar never shows for them. */}
         {Object.keys(run.sub).length > 0 && (
           <div className="w-56">
-            <StageBar stages={SCAN_STAGES} currentKey={run.phase} sub={run.sub} className="mt-1" />
-            <p className="mt-1.5 text-[11px] text-muted-foreground">{stageLine(SCAN_STAGES, run.phase)}</p>
+            <StageBar stages={stages} currentKey={run.phase} sub={run.sub} className="mt-1" />
+            <p className="mt-1.5 text-[11px] text-muted-foreground">{stageLine(stages, run.phase)}</p>
           </div>
         )}
         {/* Reading: drive spin-up and file sizes make the pace lurch, so an
             honest placeholder. Building: a known album count at a steady
             cost — the per-phase estimate, once it has enough behind it. */}
         <p className="text-xs text-muted-foreground">
-          {run.etaSecs != null ? fmtEta(run.etaSecs) : "indeterminate time remaining"}
+          {run.etaSecs != null
+            ? fmtEta(run.etaSecs)
+            : run.phase === "finish"
+              ? "nearly done"
+              : "indeterminate time remaining"}
         </p>
         {/* Rescans stop safely: the read phase writes nothing and the build
             phase stops between artists — a later rescan completes the rest.
@@ -131,7 +163,7 @@ export function LibraryScanView({ run }: { run: ScanRun }) {
           disabled={run.stopRequested}
           onClick={() => void stopScan(run.libraryId)}
         >
-          {run.stopRequested ? "Stopping…" : run.isCreate ? "Stop & finish later" : "Stop rescan"}
+          {run.stopRequested ? "Stopping…" : run.firstScan ? "Stop & finish later" : server ? "Stop refresh" : "Stop rescan"}
         </Button>
       </div>
     </main>

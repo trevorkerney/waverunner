@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { PlayerState, PlayerActions } from "../../hooks/usePlayer";
+import { HardwareDecoding, VideoQualityMenu } from "../../types";
+import { toast } from "@/lib/toast";
 import { Slider } from "../ui/slider";
 import {
   Volume2,
@@ -19,9 +22,26 @@ import { Switch } from "../ui/switch";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
+
+/** The Hardware decoding choices, in menu order. Decoding is exact on either
+ *  side, so the hints talk about power and keeping up, not picture quality. */
+const HARDWARE_DECODING: { value: HardwareDecoding; label: string; hint: string }[] = [
+  {
+    value: "auto",
+    label: "Automatic",
+    hint: "Decodes on the processor. Moves to the graphics card on battery, for very heavy files, or when playback falls behind.",
+  },
+  { value: "always", label: "Always", hint: "Decodes on the graphics card whenever it supports the format." },
+  { value: "never", label: "Never", hint: "Decodes on the processor only." },
+];
 
 interface ControlsOverlayProps {
   state: PlayerState;
@@ -86,6 +106,67 @@ export function ControlsOverlay({
   // whole app) and the thumb tracks the cursor. Mirrors the seek bar.
   const [volumeDragValue, setVolumeDragValue] = useState<number | null>(null);
   const volumeDragRef = useRef<number | null>(null);
+
+  // Hardware decoding (settings cog). An in-player preference: saved the
+  // moment it's picked, and the backend moves the live player to the new
+  // decoder right away (set_setting → player::decoding_mode_changed).
+  const [hardwareDecoding, setHardwareDecoding] = useState<HardwareDecoding>("auto");
+  useEffect(() => {
+    let live = true;
+    invoke<Record<string, string>>("get_settings")
+      .then((settings) => {
+        const saved = settings["hardware_decoding"];
+        if (live && (saved === "always" || saved === "never")) setHardwareDecoding(saved);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+  // Quality (settings cog) — only for a video playing from a Jellyfin
+  // library; null hides the group. The choice is a standing limit, held
+  // against each file, so the list is the file's own: read when a file loads
+  // and again when the menu opens. Picking an entry makes it the standing
+  // choice; this file reloads at the same position when it comes out
+  // different under it. A pick the server refuses changes nothing.
+  const [quality, setQuality] = useState<VideoQualityMenu | null>(null);
+  const qualityBusy = useRef(false);
+  const readQuality = useCallback(() => {
+    invoke<VideoQualityMenu | null>("get_video_quality")
+      .then(setQuality)
+      .catch(() => setQuality(null));
+  }, []);
+  useEffect(() => {
+    readQuality();
+    let unlisten: UnlistenFn | undefined;
+    let disposed = false;
+    listen("mpv-file-loaded", readQuality).then((u) => {
+      if (disposed) u();
+      else unlisten = u;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [readQuality]);
+  const chooseQuality = async (choice: string) => {
+    if (qualityBusy.current) return;
+    qualityBusy.current = true;
+    try {
+      setQuality(await invoke<VideoQualityMenu | null>("set_video_quality", { choice }));
+    } catch (e) {
+      toast.warning(String(e));
+    } finally {
+      qualityBusy.current = false;
+    }
+  };
+
+  const chooseHardwareDecoding = (next: HardwareDecoding) => {
+    setHardwareDecoding(next);
+    invoke("set_setting", { key: "hardware_decoding", value: next }).catch((e) =>
+      console.log("[player] hardware decoding setting not saved:", e),
+    );
+  };
 
   // Live playback position from the isolated store — subscribing here means
   // only this overlay re-renders on position ticks, not the whole app.
@@ -244,7 +325,10 @@ export function ControlsOverlay({
       onClick={(e) => e.stopPropagation()}
     >
       {/* Top bar */}
-      <div className="flex items-center justify-between px-4 pt-3 pb-6 bg-gradient-to-b from-black/70 to-transparent">
+      <div
+        data-player-controls
+        className="flex items-center justify-between px-4 pt-3 pb-6 bg-gradient-to-b from-black/70 to-transparent"
+      >
         <h2 className="text-white text-sm font-medium truncate max-w-[70%]">
           {state.title}
         </h2>
@@ -274,7 +358,7 @@ export function ControlsOverlay({
       <div className="flex-1" style={{ pointerEvents: "none" }} />
 
       {/* Bottom bar */}
-      <div className="px-4 pb-3 pt-6 bg-gradient-to-t from-black/70 to-transparent">
+      <div data-player-controls className="px-4 pb-3 pt-6 bg-gradient-to-t from-black/70 to-transparent">
         {/* Seek bar */}
         {!isInteractive && (
         <div
@@ -399,8 +483,8 @@ export function ControlsOverlay({
           {/* Spacer */}
           <div className="flex-1" />
 
-          {/* Auto-play next (episodes only) */}
-          {state.context.kind === "episode" && (
+          {/* Auto-play next (a show's episodes, or a playlist played through) */}
+          {(state.context.kind === "episode" || state.context.kind === "playlist") && (
             <label className="flex items-center gap-2 mr-4 text-white/80 text-xs select-none cursor-pointer">
               <Switch
                 checked={state.autoPlayNext}
@@ -466,8 +550,11 @@ export function ControlsOverlay({
                   <Subtitles className="h-5 w-5" />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="bg-black/90 border-white/20">
+                {/* Off = no subtitle track (id 0), not a hidden one: a subtitle
+                    the server draws into a converted picture can only be
+                    turned off by dropping it. */}
                 <DropdownMenuItem
-                  onClick={() => actions.toggleSubtitles()}
+                  onClick={() => actions.setSubtitleTrack(0)}
                   className="text-white/80 hover:text-white"
                 >
                   Off
@@ -515,11 +602,17 @@ export function ControlsOverlay({
           </button>
 
           {/* Player settings (stats now; more later) */}
-          <DropdownMenu>
+          <DropdownMenu
+            onOpenChange={(open) => {
+              if (open) readQuality();
+            }}
+          >
             <DropdownMenuTrigger className="text-white/80 hover:text-white transition-colors" title="Player settings">
               <Settings className="h-5 w-5" />
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="bg-black/90 border-white/20">
+            {/* As wide as its longest line (the Original entry names the
+                file's size, range and bitrate), not the cog's own width. */}
+            <DropdownMenuContent align="end" className="w-max max-w-96 bg-black/90 border-white/20">
               <DropdownMenuItem
                 onClick={() => {
                   onToggleStats();
@@ -540,6 +633,79 @@ export function ControlsOverlay({
                   Previous choices
                 </DropdownMenuItem>
               )}
+              {quality && (
+                <>
+                  <DropdownMenuSeparator className="bg-white/15" />
+                  <DropdownMenuGroup>
+                    <DropdownMenuLabel className="text-white/45">Quality</DropdownMenuLabel>
+                    {/* The mark is on what is PLAYING (or on Auto when that
+                        is the standing choice). Each entry acts on click, the
+                        marked one too: on a file already under the limit the
+                        original is what plays, and clicking Original there is
+                        how the limit itself is dropped. */}
+                    <DropdownMenuRadioGroup value={quality.auto ? "auto" : quality.playing}>
+                      <DropdownMenuRadioItem
+                        value="original"
+                        onClick={() => {
+                          chooseQuality("original");
+                          onInteraction();
+                        }}
+                        className="text-white/80 hover:text-white"
+                      >
+                        {quality.original}
+                      </DropdownMenuRadioItem>
+                      {(quality.auto || quality.options.length > 0) && (
+                        <DropdownMenuRadioItem
+                          value="auto"
+                          title="Measures the connection when a video starts and picks the best quality it can carry."
+                          onClick={() => {
+                            chooseQuality("auto");
+                            onInteraction();
+                          }}
+                          className="text-white/80 hover:text-white"
+                        >
+                          {quality.auto ? `Auto · ${quality.playing_label}` : "Auto"}
+                        </DropdownMenuRadioItem>
+                      )}
+                      {quality.options.map((option) => (
+                        <DropdownMenuRadioItem
+                          key={option.key}
+                          value={option.key}
+                          onClick={() => {
+                            chooseQuality(option.key);
+                            onInteraction();
+                          }}
+                          className="text-white/80 hover:text-white"
+                        >
+                          {option.label}
+                        </DropdownMenuRadioItem>
+                      ))}
+                    </DropdownMenuRadioGroup>
+                  </DropdownMenuGroup>
+                </>
+              )}
+              <DropdownMenuSeparator className="bg-white/15" />
+              <DropdownMenuGroup>
+                <DropdownMenuLabel className="text-white/45">Hardware decoding</DropdownMenuLabel>
+                <DropdownMenuRadioGroup
+                  value={hardwareDecoding}
+                  onValueChange={(value) => {
+                    chooseHardwareDecoding(value as HardwareDecoding);
+                    onInteraction();
+                  }}
+                >
+                  {HARDWARE_DECODING.map((choice) => (
+                    <DropdownMenuRadioItem
+                      key={choice.value}
+                      value={choice.value}
+                      title={choice.hint}
+                      className="text-white/80 hover:text-white"
+                    >
+                      {choice.label}
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+              </DropdownMenuGroup>
             </DropdownMenuContent>
           </DropdownMenu>
         </div>

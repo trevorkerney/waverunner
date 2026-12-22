@@ -2414,7 +2414,7 @@ pub async fn get_tier_matrix(
         }
     }
 
-    // Real albums (not loose containers, not sound collections), filed under
+    // Real albums (not loose containers, not sound-marked ones), filed under
     // their first credit's artist — the same rule the artist pages use.
     let albums: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
         "SELECT al.id, al.title,

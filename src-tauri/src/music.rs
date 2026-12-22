@@ -176,6 +176,10 @@ pub struct ScannedAlbum {
     /// "id:<token>" (the user's identity_key), "rg:<MusicBrainz release
     /// group>" (tagged or matched), else "key:<album artist>\x1f<album>".
     pub key: String,
+    /// A server library's album has no folder to look for art in: its
+    /// covers are these (cache filename, where the bytes already sit) and
+    /// nothing else. None = an album of files — look in its folders.
+    pub cover_files: Option<Vec<(String, PathBuf)>>,
 }
 
 /// The grouping key of one release's tracks: the user's identity token
@@ -296,7 +300,7 @@ fn strip_feats(s: &str) -> (String, Vec<String>) {
 /// Ordered, de-duplicated credit list for one track: main artist(s) first,
 /// then features from the artist tag, multi-value ARTISTS frames, and the
 /// title parenthetical.
-fn parse_credits(artist_display: &str, extra_artists: &[String], title: &str) -> Vec<String> {
+pub(crate) fn parse_credits(artist_display: &str, extra_artists: &[String], title: &str) -> Vec<String> {
     let mut credits: Vec<String> = Vec::new();
     let push = |name: &str, credits: &mut Vec<String>| {
         let name = name.trim();
@@ -974,10 +978,9 @@ pub fn scan_base(
                 if let Some(pl) = layer.and_then(|l| l.by_path.get(&t.rel)) {
                     tag_fields::overlay(&mut t, pl);
                 }
-                // Sounds are fully virtual: no tag- or folder-derived albums.
-                // Every sound track pools into the library's sound loose
-                // container; apply_sound_homes then places it in a virtual
-                // collection (folder-mimicked once, user-directed after).
+                // A sound has no album: no tag- or folder-derived albums.
+                // Every sound pools into its library's one sound container
+                // and is told apart there by category (its genres).
                 // Clearing the artist too keeps sounds from spawning artist
                 // pages and routes everything through the one root container.
                 if sound {
@@ -1200,6 +1203,18 @@ fn desired_covers(folder_abs: &Path, album: Option<&ScannedAlbum>) -> Vec<(Strin
     let room = MAX_POOLED_COVERS.saturating_sub(out.len());
     out.extend(rank_and_cap(above).into_iter().take(room));
     out
+}
+
+/// The covers an album's card pools: what its folders hold, or — for an
+/// album synced from a server — exactly the pictures the sync fetched.
+fn album_covers(album: &ScannedAlbum) -> Vec<(String, CoverSource)> {
+    match &album.cover_files {
+        Some(files) => files
+            .iter()
+            .map(|(name, path)| (name.clone(), CoverSource::File(path.clone())))
+            .collect(),
+        None => desired_covers(&album.folder_abs, Some(album)),
+    }
 }
 
 fn produce_cover_bytes(src: &CoverSource) -> Option<Vec<u8>> {
@@ -1513,7 +1528,78 @@ pub(crate) async fn write_track_side_tables(
             crate::music_edit::invalidate_field(pool, track_id, field).await?;
         }
     }
+    // A sound has no album to keep its genres on: they are the sound's own
+    // (track_genre) — its categories in a Sounds library.
+    if t.sound {
+        write_track_genres(pool, track_id, &t.genres).await?;
+    }
     Ok(())
+}
+
+/// Make a sound track's own genres (track_genre) the ones given. Written
+/// only when they differ: nearly every refresh finds them as they were.
+async fn write_track_genres(pool: &SqlitePool, track_id: i64, genres: &[String]) -> Result<(), String> {
+    let wanted: HashSet<&str> = genres.iter().map(|g| g.trim()).filter(|g| !g.is_empty()).collect();
+    let have: Vec<(String,)> = sqlx::query_as(
+        "SELECT g.name FROM track_genre tg JOIN genre g ON g.id = tg.genre_id WHERE tg.track_id = ?",
+    )
+    .bind(track_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if have.len() == wanted.len() && have.iter().all(|(g,)| wanted.contains(g.as_str())) {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM track_genre WHERE track_id = ?")
+        .bind(track_id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    for g in wanted {
+        sqlx::query("INSERT OR IGNORE INTO genre (name) VALUES (?)")
+            .bind(g)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("INSERT OR IGNORE INTO track_genre (track_id, genre_id) SELECT ?, id FROM genre WHERE name = ?")
+            .bind(track_id)
+            .bind(g)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// A Sounds library keeps no creator (their call, 2026-12-21): a sound is a
+/// title, a length and its categories. Whatever the file's artist tag says
+/// stays in the file (and in the track's tag tier); it just isn't carried
+/// onto the row, so nothing shows it and no artist is made from it.
+pub(crate) fn drop_sound_creators(tracks: &mut [ScannedTrack]) {
+    for t in tracks.iter_mut().filter(|t| t.sound) {
+        t.artist = None;
+        t.credits.clear();
+    }
+}
+
+/// The category a sound takes from WHERE IT SITS, for a sound with no genre
+/// of its own (most sound files carry no tags at all): the folder it is
+/// in. `folders` = the folders above the file, below the top folder of its
+/// library. None = it sits in the top folder itself, or somewhere under a
+/// "misc" folder — nowhere that says what it is.
+pub(crate) fn sound_folder_category(folders: &[&str]) -> Option<String> {
+    if folders.iter().any(|c| is_misc_component(c)) {
+        return None;
+    }
+    folders.last().map(|leaf| leaf.trim().to_string()).filter(|leaf| !leaf.is_empty())
+}
+
+/// A path's folders, top first, without its file name; either slash.
+pub(crate) fn folders_of(path: &str) -> Vec<String> {
+    let norm = path.replace('\\', "/");
+    let mut comps: Vec<String> = norm.split('/').filter(|c| !c.is_empty()).map(str::to_string).collect();
+    comps.pop();
+    comps
 }
 
 /// The TAG tier of the album's editable fields — what the files say, stored
@@ -1757,7 +1843,7 @@ async fn insert_album(
         library_id,
         cache_base,
         &album.folder_rel,
-        &desired_covers(&album.folder_abs, Some(album)),
+        &album_covers(album),
     )
     .await?;
     // The album-level fields (title, date, type) resolve over the tag tier
@@ -2012,6 +2098,117 @@ fn track_unchanged(t: &ScannedTrack, s: &TrackSnapshot, album_id: i64, sort_orde
         && s.credits == credits
 }
 
+/// Part of every album stamp. Bump it when the build half starts writing
+/// something different for the SAME scanned album: every stored stamp then
+/// stops matching, and the next refresh builds each album once more.
+const ALBUM_STAMP_VERSION: u32 = 1;
+
+/// A digest of everything the build half reads from a scanned album, and
+/// the album's place among its artist's albums. Two refreshes that find the
+/// same album produce the same stamp, so (see album_settled) the second
+/// has nothing to write for it. Stored in album_scan_stamp.
+fn album_stamp(album: &ScannedAlbum, sort_order: i64) -> i64 {
+    use std::fmt::Write as _;
+    // Each shape is taken apart WITHOUT `..` on purpose: a field added to
+    // one of them doesn't compile until it is put in the digest here. A
+    // field left out would mean an album that changed reads as unchanged.
+    let ScannedAlbum { folder_rel, folder_abs, releases, default_release, key, cover_files } = album;
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        "{ALBUM_STAMP_VERSION} {sort_order} {:?}",
+        (folder_rel, folder_abs, default_release, key, cover_files, releases.len())
+    );
+    for release in releases {
+        let ScannedRelease { label, folder_rel, folder_abs, tracks, cue_pre_emphasis } = release;
+        let _ = write!(s, "{:?}", (label, folder_rel, folder_abs, cue_pre_emphasis, tracks.len()));
+        for t in tracks {
+            let ScannedTrack {
+                rel,
+                abs,
+                title,
+                artist,
+                album_artist,
+                album,
+                track_number,
+                disc_number,
+                date,
+                genres,
+                duration_secs,
+                codec,
+                bitrate_kbps,
+                sample_rate_hz,
+                bitrate_mode,
+                disc_subtitle,
+                stacked_tags,
+                mb_recording_id,
+                mb_release_id,
+                mb_release_group_id,
+                flag_compilation,
+                credits,
+                sound,
+                album_artist_credits,
+                audio_hash,
+                content_size,
+                content_mtime,
+                extra,
+                release_key,
+                identity_key,
+                tag_tier,
+            } = t;
+            // A map lists its entries in no fixed order.
+            let mut extra: Vec<(&&str, &String)> = extra.iter().collect();
+            extra.sort();
+            let _ = write!(
+                s,
+                "{:?}",
+                (
+                    (rel, abs, title, artist, album_artist, album, track_number, disc_number),
+                    (date, genres, duration_secs, codec, bitrate_kbps, sample_rate_hz, bitrate_mode, disc_subtitle),
+                    (stacked_tags, mb_recording_id, mb_release_id, mb_release_group_id, flag_compilation, credits),
+                    (sound, album_artist_credits, audio_hash, content_size, content_mtime),
+                    (extra, release_key, identity_key, tag_tier),
+                )
+            );
+        }
+    }
+    xxhash_rust::xxh3::xxh3_64(s.as_bytes()) as i64
+}
+
+/// Is every track of a scanned album already a row of THIS album, exactly
+/// as scanned (see track_unchanged)? With an unchanged stamp that leaves a
+/// build nothing to write. A track that is new, changed, or sitting on
+/// another album says no.
+fn album_settled(
+    album: &ScannedAlbum,
+    album_id: i64,
+    existing_tracks: &HashMap<String, i64>,
+    snapshots: &HashMap<i64, TrackSnapshot>,
+) -> bool {
+    album.releases.iter().all(|r| {
+        r.tracks.iter().enumerate().all(|(ti, t)| {
+            existing_tracks
+                .get(&t.rel)
+                .and_then(|id| snapshots.get(id))
+                .is_some_and(|s| track_unchanged(t, s, album_id, track_sort_order(t, ti)))
+        })
+    })
+}
+
+/// Record (Some) or forget (None) what an album was last built from.
+async fn set_album_stamp(pool: &SqlitePool, album_id: i64, stamp: Option<i64>) -> Result<(), String> {
+    match stamp {
+        Some(stamp) => sqlx::query("INSERT OR REPLACE INTO album_scan_stamp (album_id, stamp) VALUES (?, ?)")
+            .bind(album_id)
+            .bind(stamp),
+        None => sqlx::query("DELETE FROM album_scan_stamp WHERE album_id = ?").bind(album_id),
+    }
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Reconcile an existing album entry against a fresh scan: update the album
 /// row (including the canonical folder — the default edition can change when
 /// siblings merge), rebuild the release rows, upsert tracks by file_path.
@@ -2158,7 +2355,7 @@ async fn reconcile_album(
         library_id,
         cache_base,
         &album.folder_rel,
-        &desired_covers(&album.folder_abs, Some(album)),
+        &album_covers(album),
     )
     .await?;
     crate::music_edit::resolve_album_fields(pool, album_entry_id, true).await?;
@@ -2313,387 +2510,13 @@ async fn reconcile_loose_tracks(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Sound collections (virtual)
-// ---------------------------------------------------------------------------
-
 /// Reserved "misc" folder check (junk-stripped, case-insensitive — `_misc`,
 /// `~Misc`, `MISC` all match, mirroring is_scannable_dir's prefix rules):
-/// files under such a component, or at a base root, stay loose instead of
-/// folder-mimicking into a collection.
+/// a sound anywhere under such a folder takes no category from where it
+/// sits (sound_folder_category).
 fn is_misc_component(name: &str) -> bool {
     name.trim_start_matches(['~', '-', '_', ' ', '.'])
         .eq_ignore_ascii_case("misc")
-}
-
-/// Find (by case-insensitive title) or create a virtual sound collection.
-/// `folder` anchors cover art to a source folder when the collection is being
-/// folder-mimicked; user-created collections pass None and stay artless.
-pub(crate) async fn ensure_sound_collection(
-    pool: &SqlitePool,
-    library_id: &str,
-    cache_base: &Path,
-    title: &str,
-    folder: Option<(&str, &Path)>,
-) -> Result<i64, String> {
-    let existing: Option<(i64,)> = sqlx::query_as(
-        "SELECT al.id FROM album al
-         JOIN media_entry me ON me.id = al.id
-         JOIN sound_collection sc ON sc.album_id = al.id
-         WHERE me.library_id = ? AND LOWER(al.title) = LOWER(?)",
-    )
-    .bind(library_id)
-    .bind(title)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    if let Some((id,)) = existing {
-        return Ok(id);
-    }
-    let album_type = entry_type_id(pool, "album").await?;
-    let res = sqlx::query(
-        "INSERT INTO media_entry (library_id, parent_id, entry_type_id) VALUES (?, NULL, ?)",
-    )
-    .bind(library_id)
-    .bind(album_type)
-    .execute(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    let id = res.last_insert_rowid();
-    sqlx::query(
-        "INSERT INTO album (id, title, sort_title, folder_path, sort_order) VALUES (?, ?, ?, ?, 0)",
-    )
-    .bind(id)
-    .bind(title)
-    .bind(generate_sort_title(title, "en"))
-    .bind(folder.map(|(rel, _)| rel).unwrap_or(""))
-    .execute(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    sqlx::query(
-        "INSERT INTO album_release (album_id, label, folder_path, is_default) VALUES (?, NULL, '', 1)",
-    )
-    .bind(id)
-    .execute(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    sqlx::query("INSERT INTO sound_album (album_id) VALUES (?)")
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    sqlx::query("INSERT INTO sound_collection (album_id) VALUES (?)")
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some((rel, abs)) = folder {
-        sync_music_covers(pool, library_id, cache_base, rel, &desired_covers(abs, None)).await?;
-    }
-    Ok(id)
-}
-
-/// Reparent a sound track onto a collection or loose container: media_entry
-/// parent plus the track_release row onto the target's default release.
-async fn reparent_sound_track(
-    pool: &SqlitePool,
-    track_id: i64,
-    album_id: i64,
-) -> Result<(), String> {
-    sqlx::query("UPDATE media_entry SET parent_id = ? WHERE id = ?")
-        .bind(album_id)
-        .bind(track_id)
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    let release: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM album_release WHERE album_id = ? AND is_default = 1")
-            .bind(album_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    if let Some((release_id,)) = release {
-        sqlx::query(
-            "INSERT INTO track_release (track_id, release_id) VALUES (?, ?)
-             ON CONFLICT(track_id) DO UPDATE SET release_id = excluded.release_id",
-        )
-        .bind(track_id)
-        .bind(release_id)
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-/// Place every sound track. All sound tracks arrive pooled in the loose
-/// container after a scan/rescan; this pass then applies, in order of
-/// authority: an existing sound_track_home row (NULL = explicitly loose,
-/// id = that collection — the USER's word, never overridden), else
-/// folder-mimicking — the track's leaf source folder becomes a collection
-/// (created on demand), while base-root and misc-folder files stay loose.
-/// Mimicked placements write a home row, so they only ever happen once per
-/// track; a pre-collections library migrates by the same rule.
-pub(crate) async fn apply_sound_homes(
-    pool: &SqlitePool,
-    library_id: &str,
-    cache_base: &Path,
-) -> Result<(), String> {
-    let tracks: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT t.id, t.file_path FROM track t
-         JOIN media_entry me ON me.id = t.id
-         JOIN loose_album la ON la.album_id = me.parent_id
-         JOIN sound_album sa ON sa.album_id = me.parent_id
-         WHERE me.library_id = ?",
-    )
-    .bind(library_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    if tracks.is_empty() {
-        return Ok(());
-    }
-    let homes: HashMap<i64, Option<i64>> = sqlx::query_as::<_, (i64, Option<i64>)>(
-        "SELECT sth.track_id, sth.album_id FROM sound_track_home sth
-         JOIN media_entry me ON me.id = sth.track_id WHERE me.library_id = ?",
-    )
-    .bind(library_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?
-    .into_iter()
-    .collect();
-    let collections: HashSet<i64> = sqlx::query_as::<_, (i64,)>(
-        "SELECT sc.album_id FROM sound_collection sc
-         JOIN media_entry me ON me.id = sc.album_id WHERE me.library_id = ?",
-    )
-    .bind(library_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?
-    .into_iter()
-    .map(|(id,)| id)
-    .collect();
-
-    // folder_rel → collection id, so a folder's files share one create.
-    let mut mimic_cache: HashMap<String, i64> = HashMap::new();
-    for (track_id, rel) in tracks {
-        match homes.get(&track_id) {
-            Some(Some(album_id)) if collections.contains(album_id) => {
-                reparent_sound_track(pool, track_id, *album_id).await?;
-            }
-            Some(Some(_)) => {
-                // Directive points at a vanished collection — demote to loose.
-                sqlx::query("UPDATE sound_track_home SET album_id = NULL WHERE track_id = ?")
-                    .bind(track_id)
-                    .execute(pool)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            Some(None) => {} // explicitly loose — already in the container
-            None => {
-                let norm = rel.replace('\\', "/");
-                let mut comps: Vec<&str> = norm.split('/').filter(|c| !c.is_empty()).collect();
-                comps.pop(); // file name
-                if comps.is_empty() || comps.iter().any(|c| is_misc_component(c)) {
-                    continue; // root or misc — stays loose, stays row-less
-                }
-                let leaf = (*comps.last().unwrap()).to_string();
-                let folder_rel = comps.join("/");
-                let album_id = match mimic_cache.get(&folder_rel) {
-                    Some(id) => *id,
-                    None => {
-                        // Source folder for cover art — best-effort (skipped
-                        // when the path doesn't resolve against any base).
-                        let abs_folder = resolve_music_path(pool, library_id, &rel)
-                            .await
-                            .ok()
-                            .and_then(|f| Path::new(&f).parent().map(|p| p.to_path_buf()));
-                        let id = ensure_sound_collection(
-                            pool,
-                            library_id,
-                            cache_base,
-                            &leaf,
-                            abs_folder.as_deref().map(|abs| (folder_rel.as_str(), abs)),
-                        )
-                        .await?;
-                        mimic_cache.insert(folder_rel.clone(), id);
-                        id
-                    }
-                };
-                sqlx::query(
-                    "INSERT OR REPLACE INTO sound_track_home (track_id, album_id) VALUES (?, ?)",
-                )
-                .bind(track_id)
-                .bind(album_id)
-                .execute(pool)
-                .await
-                .map_err(|e| e.to_string())?;
-                reparent_sound_track(pool, track_id, album_id).await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Serialize)]
-pub struct SoundCollectionRow {
-    pub id: i64,
-    pub title: String,
-}
-
-/// The library's virtual sound collections, A–Z — the move-to-collection
-/// picker's option list.
-#[tauri::command]
-pub async fn list_sound_collections(
-    state: State<'_, AppState>,
-    library_id: String,
-) -> Result<Vec<SoundCollectionRow>, String> {
-    let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT al.id, al.title FROM album al
-         JOIN media_entry me ON me.id = al.id
-         JOIN sound_collection sc ON sc.album_id = al.id
-         WHERE me.library_id = ?
-         ORDER BY al.sort_title COLLATE NOCASE",
-    )
-    .bind(&library_id)
-    .fetch_all(&state.app_db)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(rows.into_iter().map(|(id, title)| SoundCollectionRow { id, title }).collect())
-}
-
-/// Create an empty virtual collection. Names are unique per library
-/// (case-insensitive) — ensure_ finds an existing one, which the caller
-/// experiences as "already exists".
-#[tauri::command]
-pub async fn create_sound_collection(
-    state: State<'_, AppState>,
-    library_id: String,
-    title: String,
-) -> Result<i64, String> {
-    let title = title.trim();
-    if title.is_empty() {
-        return Err("Collection name can't be empty".to_string());
-    }
-    let dup: Option<(i64,)> = sqlx::query_as(
-        "SELECT al.id FROM album al
-         JOIN media_entry me ON me.id = al.id
-         JOIN sound_collection sc ON sc.album_id = al.id
-         WHERE me.library_id = ? AND LOWER(al.title) = LOWER(?)",
-    )
-    .bind(&library_id)
-    .bind(title)
-    .fetch_optional(&state.app_db)
-    .await
-    .map_err(|e| e.to_string())?;
-    if dup.is_some() {
-        return Err(format!("A collection named \"{title}\" already exists"));
-    }
-    // No folder → cache_base is never touched; empty path stands in.
-    ensure_sound_collection(&state.app_db, &library_id, Path::new(""), title, None).await
-}
-
-/// Delete a collection: members demote to loose (their home rows pin them
-/// there — the source folder can't re-mimic them back), then the entry goes.
-#[tauri::command]
-pub async fn delete_sound_collection(
-    state: State<'_, AppState>,
-    album_id: i64,
-) -> Result<(), String> {
-    let pool = &state.app_db;
-    let library_id: String = sqlx::query_as::<_, (String,)>(
-        "SELECT me.library_id FROM media_entry me
-         JOIN sound_collection sc ON sc.album_id = me.id
-         WHERE me.id = ?",
-    )
-    .bind(album_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?
-    .map(|(id,)| id)
-    .ok_or_else(|| "Not a sound collection".to_string())?;
-    let members: Vec<(i64,)> = sqlx::query_as("SELECT id FROM media_entry WHERE parent_id = ?")
-        .bind(album_id)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    if !members.is_empty() {
-        let (container_id, _) = ensure_loose_container(pool, &library_id, None, true).await?;
-        for (track_id,) in members {
-            sqlx::query(
-                "INSERT OR REPLACE INTO sound_track_home (track_id, album_id) VALUES (?, NULL)",
-            )
-            .bind(track_id)
-            .execute(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-            reparent_sound_track(pool, track_id, container_id).await?;
-        }
-    }
-    sqlx::query("DELETE FROM media_entry WHERE id = ?")
-        .bind(album_id)
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Move a sound track into a collection (or None = out to loose). Writes the
-/// home directive — the user's word — and reparents immediately.
-#[tauri::command]
-pub async fn move_sound_track(
-    state: State<'_, AppState>,
-    track_id: i64,
-    collection_id: Option<i64>,
-) -> Result<(), String> {
-    let pool = &state.app_db;
-    let library_id: String =
-        sqlx::query_as::<_, (String,)>("SELECT library_id FROM media_entry WHERE id = ?")
-            .bind(track_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .map(|(id,)| id)
-            .ok_or_else(|| "Track no longer exists".to_string())?;
-    match collection_id {
-        Some(cid) => {
-            let valid: Option<(i64,)> = sqlx::query_as(
-                "SELECT sc.album_id FROM sound_collection sc
-                 JOIN media_entry me ON me.id = sc.album_id
-                 WHERE sc.album_id = ? AND me.library_id = ?",
-            )
-            .bind(cid)
-            .bind(&library_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-            if valid.is_none() {
-                return Err("Collection no longer exists".to_string());
-            }
-            sqlx::query(
-                "INSERT OR REPLACE INTO sound_track_home (track_id, album_id) VALUES (?, ?)",
-            )
-            .bind(track_id)
-            .bind(cid)
-            .execute(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-            reparent_sound_track(pool, track_id, cid).await?;
-        }
-        None => {
-            sqlx::query(
-                "INSERT OR REPLACE INTO sound_track_home (track_id, album_id) VALUES (?, NULL)",
-            )
-            .bind(track_id)
-            .execute(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-            let (container_id, _) = ensure_loose_container(pool, &library_id, None, true).await?;
-            reparent_sound_track(pool, track_id, container_id).await?;
-        }
-    }
-    Ok(())
 }
 
 async fn write_issues(
@@ -3771,6 +3594,9 @@ pub async fn scan_music_library(
     )?;
     write_issues(pool, library_id, &issues, sound).await?;
     let mut loose = loose;
+    if crate::commands::library_is_sounds(pool, library_id).await? {
+        drop_sound_creators(&mut loose);
+    }
     // Split directives + ';' multi-value album artists re-home BEFORE grouping.
     let splits = load_artist_splits(pool, library_id).await?;
     let albums = apply_artist_splits(&splits, albums, &mut loose);
@@ -3857,12 +3683,15 @@ pub async fn scan_music_library(
             .await?;
     }
 
+    // The last album is built; what follows is the library as a whole. It
+    // gets its own stage and says what it is doing — the screen used to sit
+    // on the last album's name through all of it.
+    let finishing = |step: &str| crate::commands::emit_scan_progress_phased(app, library_id, step, "finish", 0, 0);
     // Featured names without a page of their own become artists too.
+    finishing("Adding featured artists");
     ensure_credit_artists(pool, library_id).await?;
-    // Sound tracks pooled loose above get their collections (folder-mimicked
-    // or directive-placed).
-    apply_sound_homes(pool, library_id, cache_base).await?;
     // Albums that look like one album — the Albums page's hints.
+    finishing("Looking for albums that belong together");
     crate::music_shape::refresh_hints(pool, library_id).await?;
     Ok(())
 }
@@ -4087,6 +3916,12 @@ pub async fn rescan_music_library(
         RescanReport::Callback(f) => f(folder, phase, done, total),
         RescanReport::Silent => {}
     };
+    // A server library has no folders to read: a file rescan would find
+    // nothing and its sweep would empty the library. Every edit ends in a
+    // scoped rescan, so this is also what refuses edits there.
+    if crate::remote::is_remote(pool, library_id).await {
+        return Err("This library comes from a media server — it can't be rescanned or edited here.".to_string());
+    }
     // Before anything is touched: every base must be there (see
     // unreachable_base — a missing one reads as "all its files are gone").
     unreachable_base(base_paths)?;
@@ -4176,6 +4011,49 @@ pub async fn rescan_music_library(
     // And again before the build and its sweep: a share that dropped while
     // the files were being read left this run holding only part of them.
     unreachable_base(base_paths)?;
+    if crate::commands::library_is_sounds(pool, library_id).await? {
+        drop_sound_creators(&mut all_loose);
+    }
+    reconcile_scanned(&report, pool, library_id, cache_base, cancel, scope, all_albums, all_loose, false).await
+}
+
+/// The build half of a rescan: everything after the albums are in hand.
+/// Rows are claimed (ids, plays and edits survive), rewritten where they
+/// changed, and whatever nothing claimed is swept. Where the albums came
+/// from is not its business — files read by the scanner above, or a media
+/// server's catalogue (remote.rs), which is why it stands alone.
+///
+/// `remote`: the albums came from a server. Nothing about files applies —
+/// no moved-folder rescue (there are no content hashes to follow) and no
+/// "these look like one album" hints (combining isn't offered there yet).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile_scanned(
+    report: &RescanReport<'_>,
+    pool: &SqlitePool,
+    library_id: &str,
+    cache_base: &Path,
+    cancel: &AtomicBool,
+    scope: Option<&ScanScope>,
+    all_albums: Vec<ScannedAlbum>,
+    all_loose: Vec<ScannedTrack>,
+    remote: bool,
+) -> Result<(), String> {
+    let progress = |folder: &str, phase: &str, done: usize, total: usize| match report {
+        RescanReport::Scan(app) => {
+            crate::commands::emit_scan_progress_phased(app, library_id, folder, phase, done, total)
+        }
+        RescanReport::Callback(f) => f(folder, phase, done, total),
+        RescanReport::Silent => {}
+    };
+    // After the last album: the work over the library as a whole, as its
+    // own stage that names each step (a full scan's screen only — a pass
+    // reporting through a callback has its own stages).
+    let finishing = |step: &str| {
+        if let RescanReport::Scan(app) = report {
+            crate::commands::emit_scan_progress_phased(app, library_id, step, "finish", 0, 0);
+        }
+    };
+    let in_scope = |rel: &str| scope.is_none_or(|s| s.folders.contains(&walk_folder_of(rel)));
     let mut all_loose = all_loose;
     let splits = load_artist_splits(pool, library_id).await?;
     let albums = apply_artist_splits(&splits, all_albums, &mut all_loose);
@@ -4184,7 +4062,7 @@ pub async fn rescan_music_library(
     // files, whole folders carry their pins/prefs/entity along (hash-as-hint,
     // unique-both-sides only — see migrate_moved_folders). A scoped run reads
     // nothing that moved — it skips this.
-    if scope.is_none() {
+    if scope.is_none() && !remote {
         migrate_moved_folders(pool, library_id, cache_base, &artists, &orphans).await?;
     }
 
@@ -4214,14 +4092,10 @@ pub async fn rescan_music_library(
     // is already known, so a change of default edition doesn't orphan history.
     // Loose containers are excluded: their folder_path is '' and would collide
     // with genuine root-folder albums; they're claimed via loose_album instead.
-    // Virtual sound collections are excluded like loose containers: they're
-    // never folder-claimed (a mimicked folder_path is an ART anchor, not an
-    // identity) and never swept — they live until the user deletes them.
     let db_albums: Vec<(i64, String)> = sqlx::query_as(
         "SELECT al.id, al.folder_path FROM album al
          JOIN media_entry me ON me.id = al.id WHERE me.library_id = ?
-           AND NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = al.id)
-           AND NOT EXISTS (SELECT 1 FROM sound_collection sc WHERE sc.album_id = al.id)",
+           AND NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = al.id)",
     )
     .bind(library_id)
     .fetch_all(pool)
@@ -4230,8 +4104,7 @@ pub async fn rescan_music_library(
     let db_release_folders: Vec<(i64, String)> = sqlx::query_as(
         "SELECT ar.album_id, ar.folder_path FROM album_release ar
          JOIN media_entry me ON me.id = ar.album_id WHERE me.library_id = ?
-           AND NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = ar.album_id)
-           AND NOT EXISTS (SELECT 1 FROM sound_collection sc WHERE sc.album_id = ar.album_id)",
+           AND NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = ar.album_id)",
     )
     .bind(library_id)
     .fetch_all(pool)
@@ -4318,6 +4191,81 @@ pub async fn rescan_music_library(
         }
     }
 
+    // A SERVER library's refresh hands over its whole catalogue every time,
+    // nearly all of it as it was — and building an album that didn't change
+    // still rewrote its rows (a few dozen statements each: minutes over a
+    // thousand albums). So what each album was last built from is kept as a
+    // stamp, and an album found the same again is passed over whole. Only
+    // there: an album of files also depends on what lies in its folders
+    // (cover art, cue sheets) and on the edits and matches made here, which
+    // its stamp couldn't see.
+    let build_stamps: HashMap<i64, i64> = if remote {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT s.album_id, s.stamp FROM album_scan_stamp s
+             JOIN media_entry me ON me.id = s.album_id WHERE me.library_id = ?",
+        )
+        .bind(library_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .collect()
+    } else {
+        HashMap::new()
+    };
+    // The covers already cached, as (album folder, file name): an album is
+    // only passed over while every picture it should have is on record.
+    let cached_covers: HashSet<(String, String)> = if remote {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT entry_folder_path, source_filename FROM cached_images
+             WHERE library_id = ? AND image_type = 'cover' AND origin = 'library'",
+        )
+        .bind(library_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .collect()
+    } else {
+        HashSet::new()
+    };
+    // Is this album, claimed by `album_id`, exactly what it was built from
+    // last time — the same stamp, every track already its own and
+    // unchanged, every cover cached?
+    let passed_over = |album: &ScannedAlbum, album_id: i64, stamp: i64, existing_tracks: &HashMap<String, i64>| {
+        build_stamps.get(&album_id) == Some(&stamp)
+            && album_settled(album, album_id, existing_tracks, &snapshots)
+            && album.cover_files.as_ref().is_some_and(|files| {
+                files.iter().all(|(name, _)| cached_covers.contains(&(album.folder_rel.clone(), name.clone())))
+            })
+    };
+    // The same for an artist: on a server library there is no artist folder
+    // to look in, so an artist row that already carries this name has
+    // nothing to be rewritten with.
+    let artist_rows: HashMap<i64, (String, String)> = if remote {
+        sqlx::query_as::<_, (i64, String, Option<String>)>(
+            "SELECT a.id, a.title, a.folder_path FROM artist a
+             JOIN media_entry me ON me.id = a.id WHERE me.library_id = ?",
+        )
+        .bind(library_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(id, title, folder)| (id, (title, folder.unwrap_or_default())))
+        .collect()
+    } else {
+        HashMap::new()
+    };
+    let artist_settled = |artist_id: &i64, artist: &ScannedArtist| {
+        artist_common_parent(artist).is_none()
+            && artist_rows.get(artist_id).is_some_and(|(title, folder)| {
+                // Its own name, letter for letter — or a name it only
+                // answers to, which never renames it.
+                folder.is_empty() && (*title == artist.title || !title.eq_ignore_ascii_case(&artist.title))
+            })
+    };
+
     let mut seen_album_ids: HashSet<i64> = HashSet::new();
     let mut next_order = next_artist_order(pool, library_id).await?;
 
@@ -4395,6 +4343,7 @@ pub async fn rescan_music_library(
         }
         progress(&artist.title, "build", built, build_total);
         let artist_id = match artist_by_lower.get(&artist.title.to_lowercase()) {
+            Some(id) if artist_settled(id, &artist) => *id,
             Some(id) => {
                 let parent = artist_common_parent(&artist);
                 // Casing refresh ONLY when the scanned tag name IS the
@@ -4455,15 +4404,37 @@ pub async fn rescan_music_library(
         let mut sorted = artist.albums;
         sorted.sort_by_key(album_sort_key);
         for (j, album) in sorted.iter().enumerate() {
-            progress(&format!("{} — {}", artist.title, album_title_of(album)), "build", built, build_total);
-            built += 1;
             // Only claim an entry once — if two DB albums merged into one
             // scanned album, the first wins and the other empties out
             // (its tracks reparent) and is swept below.
             let target = claim_album(album, &seen_album_ids);
+            // A server library's album: what it is being built from.
+            let stamp = remote.then(|| album_stamp(album, j as i64));
+            if let (Some(album_id), Some(stamp)) = (target, stamp) {
+                if passed_over(album, album_id, stamp, &existing_tracks) {
+                    // As it was: claimed (so nothing of it is swept), and
+                    // not a row of it rewritten.
+                    seen_album_ids.insert(album_id);
+                    for t in album.releases.iter().flat_map(|r| r.tracks.iter()) {
+                        existing_tracks.remove(&t.rel);
+                    }
+                    built += 1;
+                    if built % 50 == 0 {
+                        progress(&artist.title, "build", built, build_total);
+                    }
+                    continue;
+                }
+            }
+            progress(&format!("{} — {}", artist.title, album_title_of(album)), "build", built, build_total);
+            built += 1;
             match target {
                 Some(album_id) => {
                     seen_album_ids.insert(album_id);
+                    // The old stamp goes BEFORE the build: one that stops
+                    // half way must not leave the album reading as built.
+                    if build_stamps.contains_key(&album_id) {
+                        set_album_stamp(pool, album_id, None).await?;
+                    }
                     sqlx::query("UPDATE album SET sort_order = ? WHERE id = ?")
                         .bind(j as i64)
                         .bind(album_id)
@@ -4475,12 +4446,18 @@ pub async fn rescan_music_library(
                     // from tags (unless MusicBrainz already owns them).
                     reconcile_album(pool, library_id, cache_base, album_id, album, &mut existing_tracks, &snapshots)
                         .await?;
+                    if stamp.is_some() {
+                        set_album_stamp(pool, album_id, stamp).await?;
+                    }
                 }
                 None => {
                     // Fresh entries; any old same-path entries left in
                     // existing_tracks are stale and belong to the sweep.
                     let id = insert_album(pool, library_id, cache_base, album, j as i64).await?;
                     seen_album_ids.insert(id);
+                    if stamp.is_some() {
+                        set_album_stamp(pool, id, stamp).await?;
+                    }
                 }
             }
         }
@@ -4514,12 +4491,31 @@ pub async fn rescan_music_library(
     // Material naming no artist: albums live at the root, artist-less loose
     // tracks under the library-root container.
     for (j, album) in orphans.albums.iter().enumerate() {
+        let target = claim_album(album, &seen_album_ids);
+        // As in the artists' loop above: a server album found the same
+        // again is claimed and left as it is.
+        let stamp = remote.then(|| album_stamp(album, j as i64));
+        if let (Some(album_id), Some(stamp)) = (target, stamp) {
+            if passed_over(album, album_id, stamp, &existing_tracks) {
+                seen_album_ids.insert(album_id);
+                for t in album.releases.iter().flat_map(|r| r.tracks.iter()) {
+                    existing_tracks.remove(&t.rel);
+                }
+                built += 1;
+                if built % 50 == 0 {
+                    progress(&album_title_of(album), "build", built, build_total);
+                }
+                continue;
+            }
+        }
         progress(&album_title_of(album), "build", built, build_total);
         built += 1;
-        let target = claim_album(album, &seen_album_ids);
         match target {
             Some(album_id) => {
                 seen_album_ids.insert(album_id);
+                if build_stamps.contains_key(&album_id) {
+                    set_album_stamp(pool, album_id, None).await?;
+                }
                 sqlx::query("UPDATE album SET sort_order = ? WHERE id = ?")
                     .bind(j as i64)
                     .bind(album_id)
@@ -4528,10 +4524,16 @@ pub async fn rescan_music_library(
                     .map_err(|e| e.to_string())?;
                 reconcile_album(pool, library_id, cache_base, album_id, album, &mut existing_tracks, &snapshots)
                     .await?;
+                if stamp.is_some() {
+                    set_album_stamp(pool, album_id, stamp).await?;
+                }
             }
             None => {
                 let id = insert_album(pool, library_id, cache_base, album, j as i64).await?;
                 seen_album_ids.insert(id);
+                if stamp.is_some() {
+                    set_album_stamp(pool, id, stamp).await?;
+                }
             }
         }
     }
@@ -4567,6 +4569,7 @@ pub async fn rescan_music_library(
     //    Strictly one-to-one: duplicate rips legitimately share hashes, and
     //    history must never be spliced onto a guess, so any ambiguity falls
     //    through to today's delete + add.
+    finishing("Removing what is no longer there");
     let dead: Vec<(String, i64)> = existing_tracks.into_iter().collect();
     let mut dead_by_hash: HashMap<String, Vec<i64>> = HashMap::new();
     for (_, id) in &dead {
@@ -4690,6 +4693,7 @@ pub async fn rescan_music_library(
     // Joint-name credits preserved inside MB-matched albums (reconcile keeps
     // MB-tier credits) split in place, so a split-away artist can't survive
     // through them.
+    finishing("Sorting out artists");
     apply_splits_to_stored_credits(pool, library_id, &splits).await?;
 
     // 3. Artists left childless (tag renamed away, or everything under them
@@ -4719,13 +4723,8 @@ pub async fn rescan_music_library(
         }
     }
 
-    // Sound tracks pooled loose above get their collections back (home
-    // directives win; new/never-placed files folder-mimic once). Runs after
-    // the sweeps so vanished-collection directives demote cleanly.
-    apply_sound_homes(pool, library_id, cache_base).await?;
-
-    // Final orphan sweep: the steps after the first one (credit expansion,
-    // sound homes) can themselves strand a page, and a rescan was observed
+    // Final orphan sweep: the steps after the first one (credit expansion)
+    // can themselves strand a page, and a rescan was observed
     // leaving a zero-credit, zero-child artist behind for one extra cycle.
     // Ending on a sweep makes the end state self-consistent every time.
     sweep_orphan_artists(pool, library_id, cache_base).await?;
@@ -4737,7 +4736,10 @@ pub async fn rescan_music_library(
     // Albums that look like one album — recomputed whole (a few queries over
     // the album rows; cheap next to the scan) so a scoped run that merged or
     // split something leaves the hints right too.
-    crate::music_shape::refresh_hints(pool, library_id).await?;
+    if !remote {
+        finishing("Looking for albums that belong together");
+        crate::music_shape::refresh_hints(pool, library_id).await?;
+    }
 
     Ok(())
 }
@@ -5247,15 +5249,17 @@ pub(crate) async fn loose_tracks_for(
 
     let track_rows: Vec<(i64, String, Option<i64>, Option<i64>, Option<i64>, Option<String>, String, i64, Option<String>, Option<String>, Option<i64>, Option<String>)> =
         sqlx::query_as(
+            &format!(
             "SELECT t.id, t.title, t.track_number, t.disc_number, t.runtime, tm.artist_name, t.file_path,
-                    (SELECT COUNT(*) FROM music_play mp WHERE mp.track_id = t.id AND mp.scrobbled = 1),
+                    {PLAY_COUNT_SQL},
                     (SELECT tl.level FROM track_loved tl WHERE tl.track_id = t.id),
                     tm.codec, tm.bitrate_kbps, tm.bitrate_mode
              FROM track t
              JOIN media_entry me ON me.id = t.id
              LEFT JOIN track_meta tm ON tm.track_id = t.id
              WHERE me.parent_id = ?
-             ORDER BY t.sort_order, t.file_path COLLATE NOCASE",
+             ORDER BY t.sort_order, t.file_path COLLATE NOCASE"
+            ),
         )
         .bind(container_id)
         .fetch_all(pool)
@@ -5635,12 +5639,17 @@ pub struct AlbumDetail {
 }
 
 /// Resolve a track's library-relative file path to an absolute one by probing
-/// the library's music base folders.
+/// the library's music base folders. A server library's track has no file
+/// here: its stored path is a locator the player resolves when it plays
+/// (remote.rs), and it passes through as it is.
 pub(crate) async fn resolve_music_path(
     pool: &SqlitePool,
     library_id: &str,
     rel: &str,
 ) -> Result<String, String> {
+    if crate::remote::is_locator(rel) {
+        return Ok(rel.to_string());
+    }
     let bases: Vec<(String,)> = sqlx::query_as(
         "SELECT path FROM library_path WHERE library_id = ? AND kind = 'music' ORDER BY sort_order, id",
     )
@@ -5830,15 +5839,17 @@ pub async fn get_album_detail(
     for (rid, label, is_default, disc_count, rdate, folder_path, mb_release_id, rtitle, label_name, catalog_number) in release_rows {
         let track_rows: Vec<(i64, String, Option<i64>, Option<i64>, Option<i64>, Option<String>, String, i64, Option<String>, Option<String>, Option<i64>, Option<String>)> =
             sqlx::query_as(
+                &format!(
                 "SELECT t.id, t.title, t.track_number, t.disc_number, t.runtime, tm.artist_name, t.file_path,
-                        (SELECT COUNT(*) FROM music_play mp WHERE mp.track_id = t.id AND mp.scrobbled = 1),
+                        {PLAY_COUNT_SQL},
                         (SELECT tl.level FROM track_loved tl WHERE tl.track_id = t.id),
                         tm.codec, tm.bitrate_kbps, tm.bitrate_mode
                  FROM track t
                  JOIN track_release tr ON tr.track_id = t.id
                  LEFT JOIN track_meta tm ON tm.track_id = t.id
                  WHERE tr.release_id = ?
-                 ORDER BY t.sort_order, t.title COLLATE NOCASE",
+                 ORDER BY t.sort_order, t.title COLLATE NOCASE"
+                ),
             )
             .bind(rid)
             .fetch_all(pool)
@@ -6094,6 +6105,78 @@ pub struct LibraryTrackRow {
     pub bitrate_mode: Option<String>,
     /// Match-state dot (music_mb::track_dot_states).
     pub mb_state: Option<String>,
+    /// A SOUND's categories (asked for with `sounds`; empty otherwise): its
+    /// own genres, A–Z — or, for a sound with none, the folder it sits in
+    /// (`genres_from_folder`). Empty = nothing says what it is.
+    pub genres: Vec<String>,
+    /// `genres` is where the file sits, not a genre the file or its server
+    /// carries.
+    pub genres_from_folder: bool,
+}
+
+/// Each sound track's category from where it sits (see
+/// sound_folder_category), for the ones in `wanted`. A file of a local
+/// library sits where its path under the library folder says. A server
+/// library's sits where the server says its file is — taken only from
+/// Jellyfin (a Subsonic server's paths are often made up from the tags) —
+/// and the top folder there is the one all the library's sounds share.
+pub(crate) async fn sound_folder_categories(
+    pool: &SqlitePool,
+    library_id: &str,
+    wanted: &[(i64, String)],
+) -> Result<HashMap<i64, String>, String> {
+    let mut out: HashMap<i64, String> = HashMap::new();
+    if !crate::remote::is_remote(pool, library_id).await {
+        for (id, rel) in wanted {
+            let folders = folders_of(rel);
+            let folders: Vec<&str> = folders.iter().map(String::as_str).collect();
+            if let Some(category) = sound_folder_category(&folders) {
+                out.insert(*id, category);
+            }
+        }
+        return Ok(out);
+    }
+    let source: Option<String> = sqlx::query_scalar("SELECT source FROM library WHERE id = ?")
+        .bind(library_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    if source.as_deref() != Some(crate::remote::SOURCE_JELLYFIN) {
+        return Ok(out);
+    }
+    // Every sound of the library, not just the ones asked about: the top
+    // folder is what ALL of them share.
+    let paths: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT rt.track_id, rt.path FROM remote_track rt
+         JOIN media_entry me ON me.id = rt.track_id
+         WHERE me.library_id = ? AND rt.path IS NOT NULL AND rt.path <> ''
+           AND EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = me.parent_id)",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let folders: Vec<(i64, Vec<String>)> = paths.into_iter().map(|(id, path)| (id, folders_of(&path))).collect();
+    let shared = folders
+        .iter()
+        .map(|(_, f)| f.as_slice())
+        .reduce(|a, b| {
+            let same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+            &a[..same]
+        })
+        .map(<[String]>::len)
+        .unwrap_or(0);
+    let asked: HashSet<i64> = wanted.iter().map(|(id, _)| *id).collect();
+    for (id, f) in &folders {
+        if !asked.contains(id) {
+            continue;
+        }
+        let below: Vec<&str> = f[shared..].iter().map(String::as_str).collect();
+        if let Some(category) = sound_folder_category(&below) {
+            out.insert(*id, category);
+        }
+    }
+    Ok(out)
 }
 
 /// Every track in the library — the all-Tracks page. Loose tracks (no album,
@@ -6106,8 +6189,8 @@ pub async fn get_music_tracks(
     // Only tracks living in loose containers — the Albums page's
     // "Loose tracks" section. Omitted/false = every track (the Tracks page).
     loose_only: Option<bool>,
-    // true = the SOUNDS side of the library (sound-marked containers) instead
-    // of music. Pairs with loose_only for the Sounds page's loose section.
+    // true = the sounds (sound-marked containers) instead of music: a
+    // Sounds library's page, each row with its categories.
     sounds: Option<bool>,
 ) -> Result<Vec<LibraryTrackRow>, String> {
     let pool = &state.app_db;
@@ -6162,7 +6245,7 @@ pub async fn get_music_tracks(
                     COALESCE((SELECT ac0.artist_id FROM album_artist_credit ac0
                               WHERE ac0.album_id = alme.id ORDER BY ac0.position LIMIT 1),
                              alme.parent_id),
-                    (SELECT COUNT(*) FROM music_play mp WHERE mp.track_id = t.id AND mp.scrobbled = 1),
+                    {PLAY_COUNT_SQL},
                     (SELECT tl.level FROM track_loved tl WHERE tl.track_id = t.id),
                     al.folder_path, al.selected_cover,
                     tm.codec, tm.bitrate_kbps, tm.bitrate_mode
@@ -6180,6 +6263,32 @@ pub async fn get_music_tracks(
         .fetch_all(pool)
         .await
         .map_err(|e| e.to_string())?;
+
+    // Sounds carry their categories: their own genres, else their folder.
+    let mut genres_by_track: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut folder_category: HashMap<i64, String> = HashMap::new();
+    if sounds.unwrap_or(false) {
+        let named: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT tg.track_id, g.name FROM track_genre tg
+             JOIN genre g ON g.id = tg.genre_id
+             JOIN media_entry me ON me.id = tg.track_id
+             WHERE me.library_id = ?
+             ORDER BY g.name COLLATE NOCASE",
+        )
+        .bind(&library_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        for (track_id, genre) in named {
+            genres_by_track.entry(track_id).or_default().push(genre);
+        }
+        let bare: Vec<(i64, String)> = rows
+            .iter()
+            .filter(|r| !genres_by_track.contains_key(&r.0))
+            .map(|r| (r.0, r.2.clone()))
+            .collect();
+        folder_category = sound_folder_categories(pool, &library_id, &bare).await?;
+    }
 
     let single_base = if bases.len() == 1 { Some(bases[0].0.clone()) } else { None };
     let track_dots = crate::music_mb::track_dot_states(pool, &library_id).await?;
@@ -6207,6 +6316,13 @@ pub async fn get_music_tracks(
                 }
             })
         };
+        let (genres, genres_from_folder) = match genres_by_track.remove(&id) {
+            Some(own) => (own, false),
+            None => match folder_category.remove(&id) {
+                Some(folder) => (vec![folder], true),
+                None => (Vec::new(), false),
+            },
+        };
         out.push(LibraryTrackRow {
             id,
             title,
@@ -6229,6 +6345,8 @@ pub async fn get_music_tracks(
             bitrate_kbps,
             bitrate_mode,
             mb_state: track_dots.get(&id).map(|s| s.to_string()),
+            genres,
+            genres_from_folder,
         });
     }
     Ok(out)
@@ -6560,15 +6678,26 @@ pub async fn dismiss_recent_listen(
 
 /// Set a track's heart: 'liked' | 'loved' | None (clear). Idempotent; a level
 /// change keeps the original loved_at (the first-hearted moment).
+///
+/// A server library's track has ONE level: its heart is the account's
+/// favourite (Jellyfin) or star (Subsonic) on the server, told to the
+/// server FIRST — if the server doesn't take it, nothing changes here
+/// either. Returns the level now stored, which for such a track is
+/// 'liked' whatever was asked for.
 #[tauri::command]
 pub async fn set_track_loved(
     state: State<'_, AppState>,
     track_id: i64,
     level: Option<String>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let pool = &state.app_db;
+    if !matches!(level.as_deref(), None | Some("liked" | "loved")) {
+        return Err(format!("Invalid heart level: {}", level.unwrap_or_default()));
+    }
+    let on_server = crate::remote::set_track_heart(pool, track_id, level.is_some()).await?;
+    let level = if on_server { level.map(|_| "liked".to_string()) } else { level };
     match level.as_deref() {
-        Some(l @ ("liked" | "loved")) => {
+        Some(l) => {
             sqlx::query(
                 "INSERT INTO track_loved (track_id, level) VALUES (?, ?)
                  ON CONFLICT(track_id) DO UPDATE SET level = excluded.level",
@@ -6586,9 +6715,8 @@ pub async fn set_track_loved(
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        Some(other) => return Err(format!("Invalid heart level: {other}")),
     }
-    Ok(())
+    Ok(level)
 }
 
 /// Loved-track count per artist (track → parent album/container → parent
@@ -6884,6 +7012,37 @@ mod tests {
     }
 
     #[test]
+    fn a_sound_with_no_genre_is_filed_by_its_folder() {
+        let category = |path: &str| {
+            let folders = folders_of(path);
+            let folders: Vec<&str> = folders.iter().map(String::as_str).collect();
+            sound_folder_category(&folders)
+        };
+        assert_eq!(category("rain/heavy.mp3").as_deref(), Some("rain"));
+        assert_eq!(category("nature\\rain\\heavy.mp3").as_deref(), Some("rain"), "the folder it is in, not the top one");
+        assert_eq!(category("heavy.mp3"), None, "the library's own folder says nothing");
+        assert_eq!(category("misc/heavy.mp3"), None);
+        assert_eq!(category("_Misc/odd ones/heavy.mp3"), None, "anywhere under misc");
+    }
+
+    #[test]
+    fn a_sound_keeps_no_creator_and_a_song_keeps_its_own() {
+        let track = |sound: bool| ScannedTrack {
+            title: "Thunder".to_string(),
+            artist: Some("Somebody".to_string()),
+            credits: vec!["Somebody".to_string()],
+            sound,
+            ..Default::default()
+        };
+        let mut tracks = vec![track(true), track(false)];
+        drop_sound_creators(&mut tracks);
+        assert_eq!(tracks[0].artist, None);
+        assert!(tracks[0].credits.is_empty());
+        assert_eq!(tracks[1].artist.as_deref(), Some("Somebody"));
+        assert_eq!(tracks[1].credits, vec!["Somebody".to_string()]);
+    }
+
+    #[test]
     fn siblings_with_matching_rg_mbid_merge() {
         let out = assemble_albums(
             vec![
@@ -7062,6 +7221,7 @@ mod tests {
             }],
             default_release: 0,
             key: String::new(),
+            cover_files: None,
         };
         album.key = format!("key:{}", album_key(&album_artist_of(&album), &album_title_of(&album)));
         album
@@ -7219,6 +7379,7 @@ mod tests {
                 cue_pre_emphasis: false,
             }],
             default_release: 0,
+            cover_files: None,
             key: "key:feature test\u{1f}a1".to_string(),
         };
         let artists = vec![ScannedArtist {
@@ -7835,6 +7996,15 @@ mod tests {
     }
 }
 
+/// A track's play count as a column of a query over `track t`. A server
+/// library's track shows the number its SERVER holds for the account —
+/// every app of the account adds to it (play_sync.rs) — and none where
+/// the server counts none. A local file shows this computer's real
+/// listens.
+pub(crate) const PLAY_COUNT_SQL: &str = "CASE WHEN t.file_path LIKE 'wrsrv://%'
+         THEN COALESCE((SELECT rp.play_count FROM remote_track_play rp WHERE rp.track_id = t.id), 0)
+         ELSE (SELECT COUNT(*) FROM music_play mp WHERE mp.track_id = t.id AND mp.scrobbled = 1) END";
+
 #[derive(Debug, Serialize)]
 pub struct RecentPlay {
     pub track_id: i64,
@@ -7864,7 +8034,25 @@ pub async fn get_recent_music_plays(
     limit: Option<i64>,
     include_dismissed: Option<bool>,
 ) -> Result<Vec<RecentPlay>, String> {
-    let dismiss_filter = if include_dismissed.unwrap_or(false) {
+    recent_music_plays(&state.app_db, library_id, limit.unwrap_or(50), include_dismissed.unwrap_or(false)).await
+}
+
+/// The plays behind `get_recent_music_plays`: this computer's own log,
+/// plus — for a server library — each track's latest play made in ANOTHER
+/// app of the account, at the time the server gives for it. The server
+/// keeps only the latest play of a track, so such a track is listed once.
+/// A server date belongs to another app when it is later than the one this
+/// app read back after its own last play of the track, and doesn't fall
+/// within a play in the log here (from two minutes before its start to
+/// two minutes after its full length — the server dates a track heard to
+/// its end by that end).
+pub(crate) async fn recent_music_plays(
+    pool: &SqlitePool,
+    library_id: Option<String>,
+    limit: i64,
+    include_dismissed: bool,
+) -> Result<Vec<RecentPlay>, String> {
+    let dismiss_filter = if include_dismissed {
         ""
     } else {
         "AND NOT EXISTS (SELECT 1 FROM music_listen_dismiss d
@@ -7874,7 +8062,19 @@ pub async fn get_recent_music_plays(
         "SELECT t.id, t.title, t.file_path, tm.artist_name, me.parent_id, al.title, mp.started_at, mp.scrobbled,
                 me.library_id, al.folder_path, al.selected_cover,
                 COALESCE((SELECT 1 FROM loose_album la WHERE la.album_id = al.id), 0)
-         FROM music_play mp
+         FROM (
+            SELECT id, track_id, started_at, scrobbled FROM music_play
+            UNION ALL
+            SELECT 0, rp.track_id, rp.last_played, 1 FROM remote_track_play rp
+            WHERE rp.last_played IS NOT NULL
+              AND (rp.own_played IS NULL OR rp.last_played > rp.own_played)
+              AND NOT EXISTS (
+                SELECT 1 FROM music_play own
+                WHERE own.track_id = rp.track_id
+                  AND rp.last_played >= datetime(own.started_at, '-120 seconds')
+                  AND rp.last_played <= datetime(own.started_at,
+                        '+' || (CAST(COALESCE(own.duration_secs, 0) AS INTEGER) + 120) || ' seconds'))
+         ) mp
          JOIN track t ON t.id = mp.track_id
          JOIN media_entry me ON me.id = t.id
          LEFT JOIN track_meta tm ON tm.track_id = t.id
@@ -7888,8 +8088,8 @@ pub async fn get_recent_music_plays(
     let rows: Vec<(i64, String, String, Option<String>, Option<i64>, Option<String>, String, i64, String, Option<String>, Option<String>, i64)> =
         sqlx::query_as(&sql)
             .bind(&library_id)
-            .bind(limit.unwrap_or(50))
-            .fetch_all(&state.app_db)
+            .bind(limit)
+            .fetch_all(pool)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -7901,7 +8101,7 @@ pub async fn get_recent_music_plays(
         // (same nulling every other track surface applies).
         let loose = is_loose != 0;
         if !covers_cache.contains_key(&lib) {
-            let map = crate::commands::get_all_cached_covers(&state.app_db, &lib)
+            let map = crate::commands::get_all_cached_covers(pool, &lib)
                 .await
                 .map_err(|e| e.to_string())?;
             covers_cache.insert(lib.clone(), map);

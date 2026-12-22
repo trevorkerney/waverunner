@@ -9,7 +9,7 @@ interface LooseTracksSectionProps {
   onOpen?: () => void;
 }
 
-/** Header button above the Albums/Sounds grids: "Loose tracks (N)" → the
+/** Header button above the Albums grid: "Loose tracks (N)" → the
  *  loose-tracks page. Renders nothing when the library has none. */
 export function LooseTracksSection({ count, onOpen }: LooseTracksSectionProps) {
   if (!count) return null;

@@ -46,6 +46,10 @@ export interface MusicPlayerState {
   contextLabel: string | null;
   shuffle: boolean;
   loop: LoopMode;
+  /** What is playing is its server's smaller conversion (Opus 128), not
+   *  the original file — the Streaming quality setting, or Auto stepping
+   *  in. The backend says so each time a file loads. */
+  reduced: boolean;
 }
 
 export interface MusicPlayerActions {
@@ -127,6 +131,7 @@ const initialState: MusicPlayerState = {
   contextLabel: null,
   shuffle: false,
   loop: "off",
+  reduced: false,
 };
 
 const SESSION_KEY = "music_session";
@@ -692,6 +697,22 @@ export function useMusicPlayer(): [MusicPlayerState, MusicPlayerActions] {
     // waiting on is over (also fires on gapless native advances; harmless).
     unlisteners.push(listen("music-file-loaded", () => clearLoading()));
 
+    // Which quality the file that just loaded is (music_quality.rs): the
+    // bar marks a server's smaller conversion so Auto is never a mystery.
+    unlisteners.push(
+      listen<{ reduced: boolean }>("music-stream", (event) => {
+        const reduced = !!event.payload.reduced;
+        setState((s) => (s.reduced === reduced ? s : { ...s, reduced }));
+      })
+    );
+    // A conversion that was asked for and didn't happen (the server refused,
+    // or has none set up): the original plays, and this says why — once.
+    unlisteners.push(
+      listen<string>("music-quality-note", (event) => {
+        toast.warning(event.payload);
+      })
+    );
+
     unlisteners.push(
       listen<{ reason: number }>("music-end-file", (event) => {
         if (!activeRef.current) return;
@@ -707,6 +728,14 @@ export function useMusicPlayer(): [MusicPlayerState, MusicPlayerActions] {
           invoke("music_command", { cmd: "stop", args: [] }).catch(() => {});
           setState((s) => ({ ...s, isPlaying: false }));
           const item = explicitCurrentRef.current ?? queueRef.current[indexRef.current] ?? null;
+          if (item?.path.startsWith("wrsrv://")) {
+            // A server library's track: nothing on this computer to have
+            // moved — the server is the thing that didn't deliver.
+            toast.error(
+              `Couldn't play “${trackDisplayTitle(item.title, item.path)}”. Its server didn't answer, or no longer has this track — check the server is reachable, then try “Refresh from server” on the library.`,
+            );
+            return;
+          }
           toast.error(
             item
               ? `Couldn't open “${trackDisplayTitle(item.title, item.path)}”. The file may have been moved or renamed, or its drive isn't connected.`
@@ -763,6 +792,7 @@ export function useMusicPlayer(): [MusicPlayerState, MusicPlayerActions] {
           duration: number;
           volume: number;
           muted: boolean;
+          reduced: boolean;
         } | null>("music_get_status");
         if (!status || !status.path || !session.queue.length) {
           sessionStorage.removeItem(SESSION_KEY);
@@ -792,6 +822,7 @@ export function useMusicPlayer(): [MusicPlayerState, MusicPlayerActions] {
           contextLabel: labelRef.current,
           shuffle: shuffleRef.current,
           loop: loopRef.current,
+          reduced: !!status.reduced,
         });
         // mpv may still hold a pre-refresh prefetched entry this session
         // knows nothing about — drop pending entries and re-arm the prefetch

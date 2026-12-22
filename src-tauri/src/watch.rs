@@ -12,43 +12,85 @@ use tauri::State;
 
 use crate::AppState;
 
-/// Watched when ≥95% through or ≤60s remain (credits tolerance).
-const WATCHED_RATIO: f64 = 0.95;
-const WATCHED_TAIL_SECS: f64 = 60.0;
-/// No resume point until this far in — avoids "Resume at 0:12" noise.
-const RESUME_FLOOR_SECS: f64 = 30.0;
+// The rules are Jellyfin's own, with its default numbers (their call,
+// 2026-12-21: local libraries behave as server libraries do). On a server
+// library the server applies them itself — with whatever its admin set —
+// and its verdict replaces the one made here (watch_sync.rs).
+
+/// No resume point in the first part of a title, in percent of its length.
+const MIN_RESUME_PCT: f64 = 5.0;
+/// Past this much of a title it counts as watched.
+const MAX_RESUME_PCT: f64 = 90.0;
+/// A title shorter than this never gets a resume point: leaving it partway
+/// counts as watching it.
+const MIN_RESUME_DURATION_SECS: f64 = 300.0;
 
 /// What the player is currently playing, for progress attribution.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WatchTarget {
     Movie { entry_id: i64 },
     Episode { episode_id: i64 },
 }
 
 impl WatchTarget {
-    fn table_and_id(&self) -> (&'static str, &'static str, i64) {
+    pub(crate) fn table_and_id(&self) -> (&'static str, &'static str, i64) {
         match self {
             WatchTarget::Movie { entry_id } => ("movie_watch", "entry_id", *entry_id),
             WatchTarget::Episode { episode_id } => ("episode_watch", "episode_id", *episode_id),
         }
     }
+
+    /// "movie" | "episode", with the row's id.
+    pub(crate) fn kind_and_id(&self) -> (&'static str, i64) {
+        match self {
+            WatchTarget::Movie { entry_id } => ("movie", *entry_id),
+            WatchTarget::Episode { episode_id } => ("episode", *episode_id),
+        }
+    }
 }
 
-/// Upsert one progress sample. Crossing the watched threshold marks the row
-/// watched and clears the resume point; below the floor nothing is created,
-/// so brushing past a title leaves no trace. Playing a WATCHED title past
-/// the floor makes it unwatched again (their call, 2026-12-12): it's
-/// in progress — on the Continue Watching rail — until it's finished or
-/// marked watched by hand. `watched_at` keeps the first finish.
+/// Where one moment of playback leaves a title.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Verdict {
+    /// Too near the start to count: no resume point.
+    Beginning,
+    /// Somewhere worth coming back to.
+    Resume(f64),
+    /// Near enough the end (or too short to resume): watched.
+    Finished,
+}
+
+pub(crate) fn verdict(position_secs: f64, duration_secs: f64) -> Verdict {
+    let pct = position_secs / duration_secs * 100.0;
+    if pct < MIN_RESUME_PCT {
+        Verdict::Beginning
+    } else if pct > MAX_RESUME_PCT || position_secs >= duration_secs - 1.0 {
+        Verdict::Finished
+    } else if duration_secs < MIN_RESUME_DURATION_SECS {
+        Verdict::Finished
+    } else {
+        Verdict::Resume(position_secs)
+    }
+}
+
+/// Upsert one progress sample.
+///
+///   - Near the start: no resume point (one already there is dropped — the
+///     title was started over), and no row is made, so brushing past a
+///     title leaves no trace.
+///   - In the middle: a resume point. A WATCHED title stays watched while
+///     it is watched again (it shows on Continue Watching by its resume
+///     point); this replaced the 2026-12-12 rule that made it unwatched.
+///   - Near the end: watched, and the resume point goes. `watched_at` keeps
+///     the first finish.
 pub async fn record_progress(pool: &SqlitePool, target: WatchTarget, position_secs: f64, duration_secs: f64) {
     if duration_secs <= 0.0 || position_secs < 0.0 {
         return;
     }
     let (table, key, id) = target.table_and_id();
-    let watched =
-        position_secs / duration_secs >= WATCHED_RATIO || duration_secs - position_secs <= WATCHED_TAIL_SECS;
-    let query = if watched {
-        format!(
+    let verdict = verdict(position_secs, duration_secs);
+    let query = match verdict {
+        Verdict::Finished => format!(
             "INSERT INTO {table} ({key}, position_secs, duration_secs, watched, watched_at, last_played_at)
              VALUES (?, NULL, ?, 1, datetime('now'), datetime('now'))
              ON CONFLICT({key}) DO UPDATE SET
@@ -57,26 +99,29 @@ pub async fn record_progress(pool: &SqlitePool, target: WatchTarget, position_se
                 watched = 1,
                 watched_at = COALESCE({table}.watched_at, excluded.watched_at),
                 last_played_at = excluded.last_played_at"
-        )
-    } else if position_secs >= RESUME_FLOOR_SECS {
-        format!(
+        ),
+        Verdict::Resume(_) => format!(
             "INSERT INTO {table} ({key}, position_secs, duration_secs, watched, last_played_at)
              VALUES (?1, ?2, ?3, 0, datetime('now'))
              ON CONFLICT({key}) DO UPDATE SET
                 position_secs = excluded.position_secs,
                 duration_secs = excluded.duration_secs,
-                watched = 0,
                 last_played_at = excluded.last_played_at"
-        )
-    } else {
-        // Below the floor: refresh recency on an existing row, never create one.
-        format!("UPDATE {table} SET last_played_at = datetime('now') WHERE {key} = ?")
+        ),
+        // A watched title barely started again keeps its date: it only
+        // counts as played again once it is past the start.
+        Verdict::Beginning => format!(
+            "UPDATE {table} SET
+                position_secs = NULL,
+                last_played_at = CASE WHEN watched = 1 THEN last_played_at ELSE datetime('now') END
+             WHERE {key} = ?"
+        ),
     };
     let mut q = sqlx::query(&query).bind(id);
-    if watched {
-        q = q.bind(duration_secs);
-    } else if position_secs >= RESUME_FLOOR_SECS {
-        q = q.bind(position_secs).bind(duration_secs);
+    match verdict {
+        Verdict::Finished => q = q.bind(duration_secs),
+        Verdict::Resume(position) => q = q.bind(position).bind(duration_secs),
+        Verdict::Beginning => {}
     }
     if let Err(e) = q.execute(pool).await {
         eprintln!("watch: progress write failed: {e}");
@@ -91,6 +136,7 @@ pub async fn record_progress(pool: &SqlitePool, target: WatchTarget, position_se
 /// extras). Called by the frontend just before each loadfile.
 #[tauri::command]
 pub async fn set_watch_target(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     kind: Option<String>,
     id: Option<i64>,
@@ -102,7 +148,11 @@ pub async fn set_watch_target(
     };
     let guard = state.player.lock().map_err(|e| e.to_string())?;
     if let Some(inner) = guard.as_ref() {
+        // This is the line between two plays: what was playing ends here,
+        // at the place it had reached, before the next thing takes its name.
+        let ending = crate::player::ending_play(inner);
         *inner.watch.lock().map_err(|e| e.to_string())? = target;
+        crate::watch_sync::finish(&app, state.app_db.clone(), ending);
     }
     drop(guard);
     // Rich presence follows the same declaration. Untracked files (extras,
@@ -131,7 +181,14 @@ pub struct WatchState {
 
 /// Watch state for a movie detail page (also covers interactive titles).
 #[tauri::command]
-pub async fn get_watch_state(state: State<'_, AppState>, entry_id: i64) -> Result<WatchState, String> {
+pub async fn get_watch_state(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    entry_id: i64,
+) -> Result<WatchState, String> {
+    // A server library's title: what is kept here answers at once, and the
+    // server is asked in the background (the page hears if it differs).
+    crate::watch_sync::refresh_title(&app, state.app_db.clone(), entry_id);
     let row: Option<(Option<f64>, Option<f64>, i64)> = sqlx::query_as(
         "SELECT position_secs, duration_secs, watched FROM movie_watch WHERE entry_id = ?",
     )
@@ -160,7 +217,12 @@ pub struct EpisodeWatch {
 
 /// All watch rows for a show's episodes (indicators on the episode list).
 #[tauri::command]
-pub async fn get_show_watch(state: State<'_, AppState>, show_id: i64) -> Result<Vec<EpisodeWatch>, String> {
+pub async fn get_show_watch(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    show_id: i64,
+) -> Result<Vec<EpisodeWatch>, String> {
+    crate::watch_sync::refresh_title(&app, state.app_db.clone(), show_id);
     let rows: Vec<(i64, Option<f64>, Option<f64>, i64)> = sqlx::query_as(
         "SELECT ew.episode_id, ew.position_secs, ew.duration_secs, ew.watched
          FROM episode_watch ew
@@ -208,9 +270,8 @@ pub(crate) async fn continue_for_show(
     pool: &SqlitePool,
     show_id: i64,
 ) -> Result<Option<ContinueTarget>, String> {
-    // A resume point is in-progress whatever the watched flag says (a
-    // rewatch clears the flag as it records, but rows written before that
-    // rule can still hold both).
+    // A resume point is in-progress whatever the watched flag says (an
+    // episode being watched again holds both).
     let in_progress: Option<(i64, Option<i64>, Option<i64>, Option<f64>)> = sqlx::query_as(
         "SELECT e.id, s.season_number, e.episode_number, ew.position_secs
          FROM episode_watch ew
@@ -229,13 +290,20 @@ pub(crate) async fn continue_for_show(
     }
 
     // First unwatched, in the same order the episode list plays: season order,
-    // then episode order within it.
+    // then episode order within it. A season can hold two files for one
+    // episode number; watching either one covers the number, so its twin
+    // isn't offered as the next thing to watch.
     let first_unwatched: Option<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT e.id, s.season_number, e.episode_number
          FROM episode e
          JOIN season s ON s.id = e.season_id
          WHERE s.show_id = ?
-           AND NOT EXISTS (SELECT 1 FROM episode_watch ew WHERE ew.episode_id = e.id AND ew.watched = 1)
+           AND NOT EXISTS (
+               SELECT 1 FROM episode_watch ew
+               JOIN episode e2 ON e2.id = ew.episode_id
+               WHERE ew.watched = 1
+                 AND (e2.id = e.id
+                      OR (e2.season_id = e.season_id AND e2.episode_number = e.episode_number)))
          ORDER BY s.sort_order, s.season_number, e.sort_order, e.episode_number
          LIMIT 1",
     )
@@ -325,6 +393,35 @@ pub async fn dismiss_recently_watched(
     kind: String,
     id: i64,
 ) -> Result<(), String> {
+    // On a server library the date is the server's and comes back with the
+    // next read of it, so what was dismissed is remembered: the title
+    // returns to the rail only when it is played again (watch_sync.rs).
+    let noted = match kind.as_str() {
+        "movie" => {
+            sqlx::query(
+                "INSERT OR REPLACE INTO watch_dismissed (kind, id, played_at)
+                 SELECT 'movie', entry_id, last_played_at FROM movie_watch
+                 WHERE entry_id = ? AND last_played_at IS NOT NULL",
+            )
+            .bind(id)
+            .execute(&state.app_db)
+            .await
+        }
+        "show" => {
+            sqlx::query(
+                "INSERT OR REPLACE INTO watch_dismissed (kind, id, played_at)
+                 SELECT 'episode', ew.episode_id, ew.last_played_at FROM episode_watch ew
+                 JOIN episode e ON e.id = ew.episode_id
+                 JOIN season s ON s.id = e.season_id
+                 WHERE s.show_id = ? AND ew.last_played_at IS NOT NULL",
+            )
+            .bind(id)
+            .execute(&state.app_db)
+            .await
+        }
+        _ => Ok(Default::default()),
+    };
+    noted.map_err(|e| e.to_string())?;
     match kind.as_str() {
         "movie" => {
             sqlx::query("UPDATE movie_watch SET last_played_at = NULL WHERE entry_id = ?")
@@ -370,11 +467,9 @@ async fn video_rail(
     let mut covers_cache: std::collections::HashMap<String, std::collections::HashMap<String, Vec<String>>> =
         std::collections::HashMap::new();
 
-    let movie_filter = if history {
-        ""
-    } else {
-        "AND mw.watched = 0 AND mw.position_secs IS NOT NULL"
-    };
+    // In progress = has a resume point, watched before or not (a title
+    // being watched again is in progress too).
+    let movie_filter = if history { "" } else { "AND mw.position_secs IS NOT NULL" };
     let movie_sql = format!(
         "SELECT me.id, me.library_id, m.title, m.folder_path, m.selected_cover,
                 mw.position_secs, mw.duration_secs, mw.last_played_at
@@ -427,16 +522,12 @@ async fn video_rail(
         });
     }
 
-    // Shows: strictly IN-PROGRESS episodes (position set, unwatched), newest
+    // Shows: strictly IN-PROGRESS episodes (a resume point), newest
     // activity first, one card per show. Deliberately NOT the show page's
     // continue logic — its first-unwatched fallback surfaces S1E1 for a show
     // started mid-run, and it makes "mark as watched" unable to clear a card.
     // The rail is "where you left off", and only a mid-episode is that.
-    let ep_filter = if history {
-        ""
-    } else {
-        "AND ew.position_secs IS NOT NULL AND ew.watched = 0"
-    };
+    let ep_filter = if history { "" } else { "AND ew.position_secs IS NOT NULL" };
     let ep_sql = format!(
         "SELECT sh.id, me.library_id, sh.title, sh.folder_path, sh.selected_cover,
                 e.id, se.season_number, e.episode_number, e.title,
@@ -520,6 +611,11 @@ pub async fn mark_watched(
         "episode" => WatchTarget::Episode { episode_id: id },
         _ => return Err(format!("unknown watch kind '{kind}'")),
     };
+    // A server library's title is marked ON the server — every app of the
+    // account sees it — and what is kept here follows the server's answer.
+    if let Some((library_id, item_id)) = crate::watch_sync::server_item(&state.app_db, target).await {
+        return crate::watch_sync::mark(&state.app_db, &library_id, &item_id, target, watched).await;
+    }
     let (table, key, id) = target.table_and_id();
     let query = if watched {
         format!(
@@ -644,6 +740,10 @@ pub async fn mark_show_watched(
     show_id: i64,
     watched: bool,
 ) -> Result<(), String> {
+    // A server library's show: the server marks every episode under it.
+    if crate::watch_sync::mark_show(&state.app_db, show_id, watched).await? {
+        return Ok(());
+    }
     let query = if watched {
         "INSERT INTO episode_watch (episode_id, position_secs, watched, watched_at, last_played_at)
          SELECT e.id, NULL, 1, datetime('now'), datetime('now')
@@ -666,3 +766,70 @@ pub async fn mark_show_watched(
     Ok(())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moment_of_playback_is_judged_by_jellyfins_rules() {
+        let film = 3.0 * 3600.0;
+        // The first 5% leaves no resume point (9 minutes of a 3-hour film).
+        assert_eq!(verdict(8.0 * 60.0, film), Verdict::Beginning);
+        assert_eq!(verdict(10.0 * 60.0, film), Verdict::Resume(600.0));
+        // Up to 90% is a place to come back to; past it the film is watched.
+        assert_eq!(verdict(0.9 * film, film), Verdict::Resume(0.9 * film));
+        assert_eq!(verdict(0.9 * film + 1.0, film), Verdict::Finished);
+        // The very end counts whatever the percentages say.
+        assert_eq!(verdict(film - 0.5, film), Verdict::Finished);
+        // Under five minutes there is no resume point: leaving partway is
+        // watching it — but brushing its start still isn't.
+        assert_eq!(verdict(120.0, 240.0), Verdict::Finished);
+        assert_eq!(verdict(5.0, 240.0), Verdict::Beginning);
+    }
+
+    /// A watched title watched again stays watched and gains a resume
+    /// point; starting it over drops the resume point; finishing clears it.
+    #[tokio::test]
+    async fn watching_again_keeps_a_title_watched() {
+        let dir = std::env::temp_dir().join(format!("wr-watch-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::db::create_app_pool(&dir.join("t.db")).await.unwrap();
+        sqlx::query("INSERT INTO library (id, name, format) VALUES ('L', 'Films', 'video')").execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO media_entry (id, library_id, parent_id, entry_type_id)
+             VALUES (7, 'L', NULL, (SELECT id FROM media_entry_type WHERE name = 'movie'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let movie = WatchTarget::Movie { entry_id: 7 };
+        let row = || async {
+            sqlx::query_as::<_, (Option<f64>, i64)>("SELECT position_secs, watched FROM movie_watch WHERE entry_id = 7")
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+        };
+        let film = 7200.0;
+
+        // Brushing past it leaves no trace.
+        record_progress(&pool, movie, 60.0, film).await;
+        assert_eq!(row().await, None);
+        // Partway: a resume point.
+        record_progress(&pool, movie, 3000.0, film).await;
+        assert_eq!(row().await, Some((Some(3000.0), 0)));
+        // To the end: watched, the resume point gone.
+        record_progress(&pool, movie, 7000.0, film).await;
+        assert_eq!(row().await, Some((None, 1)));
+        // Watched again partway: still watched, with a resume point.
+        record_progress(&pool, movie, 1800.0, film).await;
+        assert_eq!(row().await, Some((Some(1800.0), 1)));
+        // Started over: the resume point goes, the mark stays.
+        record_progress(&pool, movie, 30.0, film).await;
+        assert_eq!(row().await, Some((None, 1)));
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,5 +1,6 @@
 import { useEffect, useCallback, useRef, useState } from "react";
 import { actionForKey } from "../lib/playerKeybinds";
+import { nextIndex, previousIndex } from "../lib/episodeNav";
 import { PlayerState, PlayerActions } from "../hooks/usePlayer";
 import { ControlsOverlay } from "./player/ControlsOverlay";
 import { CenterTransport } from "./player/CenterTransport";
@@ -14,6 +15,14 @@ interface PlayerViewProps {
 }
 
 const IDLE_MS = 1000;
+// With the cursor resting on a control (the bars, the centre buttons, an
+// open menu) the controls wait this long instead — still going away, just
+// not out from under a hand that is about to click.
+const HOVER_IDLE_MS = 4000;
+// What counts as "on a control": the regions marked in ControlsOverlay and
+// CenterTransport, and any menu opened from them (menus render outside the
+// player's box, so they are matched by their own marker).
+const CONTROL_SELECTOR = '[data-player-controls], [data-slot="dropdown-menu-content"]';
 
 export function PlayerView({ state, actions }: PlayerViewProps) {
   const [showControls, setShowControls] = useState(true);
@@ -21,12 +30,40 @@ export function PlayerView({ state, actions }: PlayerViewProps) {
   const [timelineOpen, setTimelineOpen] = useState(false);
   const hideTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Auto-hide after IDLE_MS of no mouse movement, regardless of playing/paused.
+  // Whether the cursor was on a control at its last movement.
+  const overControlsRef = useRef(false);
+
+  // Auto-hide after IDLE_MS of no mouse movement, regardless of playing/paused
+  // — HOVER_IDLE_MS when the cursor is resting on a control.
   const resetHideTimer = useCallback(() => {
     setShowControls(true);
     if (hideTimeoutRef.current) clearTimeout(hideTimeoutRef.current);
+    hideTimeoutRef.current = setTimeout(
+      () => setShowControls(false),
+      overControlsRef.current ? HOVER_IDLE_MS : IDLE_MS,
+    );
+  }, []);
+
+  // The cursor left the player — off the window, or onto another screen. It
+  // is on no control now, whatever it crossed on the way out (leaving
+  // through the bottom bar is the usual way off a screen that sits above the
+  // others), so a countdown still running drops to the short one. Controls
+  // already hidden stay hidden.
+  const cursorLeft = useCallback(() => {
+    if (!overControlsRef.current) return;
+    overControlsRef.current = false;
+    if (!hideTimeoutRef.current) return;
+    clearTimeout(hideTimeoutRef.current);
     hideTimeoutRef.current = setTimeout(() => setShowControls(false), IDLE_MS);
   }, []);
+
+  // Leaving the page itself, for the case the player's own box doesn't hear
+  // of it (a menu open outside the box).
+  useEffect(() => {
+    const root = document.documentElement;
+    root.addEventListener("mouseleave", cursorLeft);
+    return () => root.removeEventListener("mouseleave", cursorLeft);
+  }, [cursorLeft]);
 
   useEffect(() => {
     resetHideTimer();
@@ -52,8 +89,8 @@ export function PlayerView({ state, actions }: PlayerViewProps) {
   }, [resetHideTimer]);
 
   const ctx = state.context;
-  const hasPrev = ctx.kind === "episode" && ctx.index > 0;
-  const hasNext = ctx.kind === "episode" && ctx.index < ctx.episodes.length - 1;
+  const hasPrev = previousIndex(ctx) >= 0;
+  const hasNext = nextIndex(ctx) >= 0;
 
   return (
     <div
@@ -65,7 +102,11 @@ export function PlayerView({ state, actions }: PlayerViewProps) {
       // Black until mpv has presented a frame — transparent any earlier and
       // the desktop shows through the window for a beat.
       style={{ background: state.loading || !state.presenting ? "black" : "transparent" }}
-      onMouseMove={resetHideTimer}
+      onMouseMove={(e) => {
+        overControlsRef.current = e.target instanceof Element && e.target.closest(CONTROL_SELECTOR) != null;
+        resetHideTimer();
+      }}
+      onMouseLeave={cursorLeft}
       // Clicking the bare video never toggles pause — that belongs to the
       // play/pause button and the bound key only. A click just wakes the UI
       // (matters when the cursor sat still long enough to hide it).

@@ -2,7 +2,9 @@ import { useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { PlayerTrack, PlayerContext, EpisodeRef, ShowEpisodeFlat, InteractiveStatus } from "../types";
+import { PlayerTrack, PlayerContext, EpisodeRef, PlaylistPlayItem, ShowEpisodeFlat, InteractiveStatus, DecoderSwitched } from "../types";
+import { toast } from "@/lib/toast";
+import { nextIndex, previousIndex } from "../lib/episodeNav";
 import { TITLEBAR_HEIGHT } from "../components/Titlebar";
 import { applySubtitleStyleToPlayer } from "../lib/subtitleStyle";
 
@@ -39,6 +41,15 @@ export interface PlayEpisodeArgs {
   startSecs?: number;
 }
 
+export interface PlayPlaylistArgs {
+  libraryId: string;
+  playlistName: string;
+  /** The playlist's movies and episodes, in the order on show. */
+  items: PlaylistPlayItem[];
+  /** Which of them to start on. */
+  startIndex: number;
+}
+
 export interface PlayInteractiveArgs {
   libraryId: string;
   entryId: number;
@@ -63,6 +74,10 @@ export interface PlayerActions {
   play: (path: string, title: string, opts?: PlayOptions) => Promise<void>;
   playInteractive: (args: PlayInteractiveArgs) => Promise<void>;
   playEpisode: (args: PlayEpisodeArgs) => Promise<void>;
+  /** Play a playlist's movies and episodes through, from one of them. */
+  playPlaylist: (args: PlayPlaylistArgs) => Promise<void>;
+  /** Next / previous in whatever is being played through — a show's
+   *  episodes, or a playlist's items. */
   playNextEpisode: () => Promise<void>;
   playPreviousEpisode: () => Promise<void>;
   togglePause: () => Promise<void>;
@@ -94,6 +109,17 @@ export interface PlayerActions {
   toggleAutoPlayNext: () => Promise<void>;
   close: () => Promise<void>;
   setDragging: (field: "seek" | "volume" | null) => void;
+}
+
+/** Load a file in the player, starting at the resume point when one is
+ *  waiting. The start is part of the load itself, so a stream from a server
+ *  is asked for from the place it will play from — not from its beginning
+ *  and then again from the resume point (a converted stream would be made
+ *  twice). The waiting point is taken, so nothing seeks to it afterwards. */
+function loadFile(path: string, pendingStart: { current: number | null }) {
+  const start = pendingStart.current;
+  pendingStart.current = null;
+  return invoke("play_file", { path, start });
 }
 
 const initialState: PlayerState = {
@@ -163,6 +189,11 @@ export function usePlayer(): [PlayerState, PlayerActions] {
   // Resume point (already cushioned) applied once the pending file loads —
   // seeking before FILE_LOADED lands in the void, so it waits for the event.
   const pendingStartRef = useRef<number | null>(null);
+  // The file playing is being loaded again where it was (a change of video
+  // quality, or of a track on a converted stream): the window shows it is
+  // working until the new stream's first frame, and the clock holds still.
+  const reloadingRef = useRef(false);
+  const reloadTimerRef = useRef<number | null>(null);
   const draggingRef = useRef<"seek" | "volume" | null>(null);
   const lastUserSeek = useRef(0);
   const lastUserVolume = useRef(0);
@@ -304,28 +335,52 @@ export function usePlayer(): [PlayerState, PlayerActions] {
   // (which can both signal the same EOF) never double-trigger.
   const advancingRef = useRef(false);
 
+  /** The file behind one stop of a playlist. */
+  const playlistItemPath = (libraryId: string, item: PlaylistPlayItem) =>
+    item.kind === "movie"
+      ? invoke<string>("get_movie_file_path", { libraryId, entryId: item.id })
+      : invoke<string>("get_episode_file_path", { libraryId, episodeId: item.id });
+
+  // Move to another stop of what is being played through (a show's episodes
+  // or a playlist's items) inside the open player.
   const playEpisodeAtIndex = useCallback(async (newIndex: number) => {
     const ctx = stateRef.current.context;
-    if (ctx.kind !== "episode") return;
-    if (newIndex < 0 || newIndex >= ctx.episodes.length) return;
-    const ep = ctx.episodes[newIndex];
+    let path: string;
+    let title: string;
+    let watch: { kind: "movie" | "episode"; id: number };
     try {
-      const path = await invoke<string>("get_episode_file_path", {
-        libraryId: ctx.libraryId,
-        episodeId: ep.episodeId,
-      });
+      if (ctx.kind === "episode") {
+        if (newIndex < 0 || newIndex >= ctx.episodes.length) return;
+        const ep = ctx.episodes[newIndex];
+        path = await invoke<string>("get_episode_file_path", {
+          libraryId: ctx.libraryId,
+          episodeId: ep.episodeId,
+        });
+        title = episodeTitle(ctx.showTitle, ep);
+        watch = { kind: "episode", id: ep.episodeId };
+      } else if (ctx.kind === "playlist") {
+        if (newIndex < 0 || newIndex >= ctx.items.length) return;
+        const item = ctx.items[newIndex];
+        path = await playlistItemPath(ctx.libraryId, item);
+        title = item.title;
+        watch = { kind: item.kind, id: item.id };
+      } else {
+        return;
+      }
       currentPathRef.current = path;
+      // A resume point waiting for a file that is no longer the next one.
+      pendingStartRef.current = null;
       setPosition(0);
       setState((prev) => ({
         ...prev,
         loading: true,
         presenting: false,
         isPlaying: true,
-        title: episodeTitle(ctx.showTitle, ep),
+        title,
         context: { ...ctx, index: newIndex },
       }));
-      await invoke("set_watch_target", { kind: "episode", id: ep.episodeId }).catch(() => {});
-      await invoke("play_file", { path });
+      await invoke("set_watch_target", watch).catch(() => {});
+      await loadFile(path, pendingStartRef);
     } catch (e) {
       setState((prev) => ({ ...prev, loading: false }));
       throw e;
@@ -337,13 +392,10 @@ export function usePlayer(): [PlayerState, PlayerActions] {
   const handleNaturalEnd = useCallback(() => {
     if (advancingRef.current) return;
     const cur = stateRef.current;
-    if (
-      cur.autoPlayNext &&
-      cur.context.kind === "episode" &&
-      cur.context.index < cur.context.episodes.length - 1
-    ) {
+    const next = cur.autoPlayNext ? nextIndex(cur.context) : -1;
+    if (next >= 0) {
       advancingRef.current = true;
-      playEpisodeAtIndex(cur.context.index + 1)
+      playEpisodeAtIndex(next)
         .catch(() => {
           setState((p) => ({ ...p, isPlaying: false }));
         })
@@ -372,12 +424,14 @@ export function usePlayer(): [PlayerState, PlayerActions] {
             // Goes to the isolated store, NOT React state, so this high-frequency
             // update doesn't re-render the app.
             if (draggingRef.current === "seek" || Date.now() - lastUserSeek.current < SUPPRESS_MS) return;
+            if (reloadingRef.current && value == null) return;
             setPosition((value as number) ?? 0);
             return;
           }
           setState((prev) => {
             switch (name) {
               case "duration":
+                if (reloadingRef.current && value == null) return prev;
                 return { ...prev, duration: (value as number) ?? 0 };
               case "pause":
                 return { ...prev, isPlaying: !(value as boolean) };
@@ -399,12 +453,31 @@ export function usePlayer(): [PlayerState, PlayerActions] {
         }
       );
 
+      const endReload = () => {
+        if (!reloadingRef.current) return;
+        reloadingRef.current = false;
+        if (reloadTimerRef.current != null) window.clearTimeout(reloadTimerRef.current);
+        reloadTimerRef.current = null;
+        setState((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+      };
+
       const unlistenRestart = await listen("mpv-playback-restart", () => {
+        endReload();
         setState((prev) => (prev.presenting ? prev : { ...prev, presenting: true }));
       });
 
+      // The same file loading again where it was (see reloadingRef). If the
+      // new stream never shows a frame, the controls come back on their own.
+      const unlistenReloading = await listen("player-reloading", () => {
+        reloadingRef.current = true;
+        if (reloadTimerRef.current != null) window.clearTimeout(reloadTimerRef.current);
+        reloadTimerRef.current = window.setTimeout(endReload, 30000);
+        setState((prev) => ({ ...prev, loading: true }));
+      });
+
       const unlisten2 = await listen("mpv-file-loaded", () => {
-        setState((prev) => ({ ...prev, loading: false }));
+        // A reload keeps its spinner until the first frame (playback-restart).
+        if (!reloadingRef.current) setState((prev) => ({ ...prev, loading: false }));
         // Resume: jump to the stored position now that a timeline exists.
         if (pendingStartRef.current != null) {
           const t = pendingStartRef.current;
@@ -424,7 +497,35 @@ export function usePlayer(): [PlayerState, PlayerActions] {
         handleNaturalEnd();
       });
 
-      unlistenRefs.current = [unlisten1, unlisten2, unlisten3, unlistenRestart];
+      // The player changed decoder on its own mid-file (Hardware decoding on
+      // Automatic, or the graphics card giving up on a file). A short toast —
+      // it should be rare, and the picture hiccups for a moment when it does.
+      const unlistenDecoder = await listen<DecoderSwitched>("player-decoder-switched", (event) => {
+        const lines: Record<DecoderSwitched["why"], string> = {
+          battery: "Running on battery. Decoding moved to the graphics card.",
+          plugged: "Plugged in. Decoding moved back to the processor.",
+          stutter: "Playback was falling behind. Decoding moved to the graphics card.",
+          failed: "The graphics card couldn't decode this file. Decoding moved to the processor.",
+        };
+        const line = lines[event.payload.why];
+        if (line) toast(line);
+      });
+
+      // A quality limit the server wouldn't honour for this file — it is
+      // playing the original instead, and the note says why. It stays.
+      const unlistenQuality = await listen<string>("player-quality-note", (event) => {
+        if (event.payload) toast.warning(event.payload);
+      });
+
+      unlistenRefs.current = [
+        unlisten1,
+        unlisten2,
+        unlisten3,
+        unlistenRestart,
+        unlistenReloading,
+        unlistenDecoder,
+        unlistenQuality,
+      ];
     };
 
     setupListeners();
@@ -432,6 +533,9 @@ export function usePlayer(): [PlayerState, PlayerActions] {
     return () => {
       unlistenRefs.current.forEach((fn) => fn());
       unlistenRefs.current = [];
+      reloadingRef.current = false;
+      if (reloadTimerRef.current != null) window.clearTimeout(reloadTimerRef.current);
+      reloadTimerRef.current = null;
     };
   }, [state.isActive, refreshTracksInternal, handleNaturalEnd, setPosition]);
 
@@ -479,7 +583,7 @@ export function usePlayer(): [PlayerState, PlayerActions] {
         kind: opts?.watch?.kind ?? null,
         id: opts?.watch?.id ?? null,
       }).catch(() => {});
-      await invoke("play_file", { path });
+      await loadFile(path, pendingStartRef);
       await applyStartupSettings();
     } catch (e) {
       pendingStartRef.current = null;
@@ -579,7 +683,7 @@ export function usePlayer(): [PlayerState, PlayerActions] {
         await invoke("init_player", { titlebarHeight: TITLEBAR_HEIGHT });
       }
       await invoke("set_watch_target", { kind: "episode", id: ep.episodeId }).catch(() => {});
-      await invoke("play_file", { path });
+      await loadFile(path, pendingStartRef);
       await applyStartupSettings();
     } catch (e) {
       pendingStartRef.current = null;
@@ -588,18 +692,53 @@ export function usePlayer(): [PlayerState, PlayerActions] {
     }
   }, [applyStartupSettings, setPosition]);
 
+  // A playlist played through: its movies and episodes in the order given,
+  // starting from one of them. Every stop starts from its beginning — the
+  // playlist is the thing being watched, not a resume of each title — and
+  // an interactive title plays as its plain file.
+  const playPlaylist = useCallback(async (args: PlayPlaylistArgs) => {
+    const { libraryId, playlistName, items, startIndex } = args;
+    const item = items[startIndex];
+    if (!item) throw new Error("Nothing to play in this playlist");
+    const path = await playlistItemPath(libraryId, item);
+    currentPathRef.current = path;
+
+    const wasActive = stateRef.current.isActive;
+    pendingStartRef.current = null;
+    setPosition(0);
+    setState((prev) => ({
+      ...prev,
+      loading: true,
+      presenting: false,
+      title: item.title,
+      isActive: true,
+      isPlaying: true,
+      context: { kind: "playlist", libraryId, playlistName, items, index: startIndex },
+    }));
+
+    try {
+      if (!wasActive) {
+        await invoke("init_player", { titlebarHeight: TITLEBAR_HEIGHT });
+      }
+      await invoke("set_watch_target", { kind: item.kind, id: item.id }).catch(() => {});
+      await loadFile(path, pendingStartRef);
+      await applyStartupSettings();
+    } catch (e) {
+      setState((prev) => ({ ...prev, loading: false, isActive: wasActive }));
+      throw e;
+    }
+  }, [applyStartupSettings, setPosition]);
+
   const playNextEpisode = useCallback(async () => {
-    const ctx = stateRef.current.context;
-    if (ctx.kind !== "episode") return;
-    if (ctx.index >= ctx.episodes.length - 1) return;
-    await playEpisodeAtIndex(ctx.index + 1);
+    const next = nextIndex(stateRef.current.context);
+    if (next < 0) return;
+    await playEpisodeAtIndex(next);
   }, [playEpisodeAtIndex]);
 
   const playPreviousEpisode = useCallback(async () => {
-    const ctx = stateRef.current.context;
-    if (ctx.kind !== "episode") return;
-    if (ctx.index <= 0) return;
-    await playEpisodeAtIndex(ctx.index - 1);
+    const previous = previousIndex(stateRef.current.context);
+    if (previous < 0) return;
+    await playEpisodeAtIndex(previous);
   }, [playEpisodeAtIndex]);
 
   const togglePause = useCallback(async () => {
@@ -674,13 +813,28 @@ export function usePlayer(): [PlayerState, PlayerActions] {
     }
   }, []);
 
+  // Audio and subtitle tracks go through the backend, which knows whose they
+  // are: the player's own for a file or an original stream, the server's
+  // while it converts a video to a lower quality (another audio track is a
+  // reload there). Id 0 = subtitles off. The list is read again afterwards
+  // so the menu's mark follows the choice.
   const setAudioTrack = useCallback(async (id: number) => {
-    await invoke("set_player_property", { name: "aid", value: id.toString() });
-  }, []);
+    try {
+      await invoke("player_select_track", { kind: "audio", id });
+    } catch (e) {
+      toast.warning(String(e));
+    }
+    refreshTracksInternal();
+  }, [refreshTracksInternal]);
 
   const setSubtitleTrack = useCallback(async (id: number) => {
-    await invoke("set_player_property", { name: "sid", value: id.toString() });
-  }, []);
+    try {
+      await invoke("player_select_track", { kind: "sub", id });
+    } catch (e) {
+      toast.warning(String(e));
+    }
+    refreshTracksInternal();
+  }, [refreshTracksInternal]);
 
   const setVideoTrack = useCallback(async (id: number) => {
     await invoke("set_player_property", { name: "vid", value: id.toString() });
@@ -825,6 +979,7 @@ export function usePlayer(): [PlayerState, PlayerActions] {
     play,
     playInteractive,
     playEpisode,
+    playPlaylist,
     playNextEpisode,
     playPreviousEpisode,
     togglePause,

@@ -3,6 +3,7 @@ import { Music2 } from "lucide-react";
 import { MediaEntry } from "../../types";
 import { MbDot } from "./MbDot";
 import { WindowedGrid } from "@/components/WindowedGrid";
+import { useServerLibrary } from "@/lib/serverLibrary";
 
 interface ArtistsGridProps {
   entries: MediaEntry[];
@@ -109,12 +110,14 @@ export function ArtistsGrid({ entries, getCoverUrl, onNavigate, gridRef, sortMod
   // combined number ("N loved/liked") — folded here from the loved-mode
   // string ("N loved · M liked") the backend already ships, so the sort
   // switch stays a local, refetch-free flip.
+  const oneHeartTier = useServerLibrary();
   const renderArtist = useCallback(
     (artist: MediaEntry) => {
       const hearts = () => {
         const m = /(\d+) loved(?: · (\d+) liked)?/.exec(artist.season_display ?? "");
         if (!m) return artist.season_display;
-        return `${Number(m[1]) + Number(m[2] ?? 0)} loved/liked`;
+        // One heart tier on a server library: every heart is a like.
+        return `${Number(m[1]) + Number(m[2] ?? 0)} ${oneHeartTier ? "liked" : "loved/liked"}`;
       };
       const subtitle =
         sortMode === "credits" ? artist.collection_display
@@ -132,7 +135,7 @@ export function ArtistsGrid({ entries, getCoverUrl, onNavigate, gridRef, sortMod
         />
       );
     },
-    [sortMode, showMbDots, getCoverUrl, onNavigate],
+    [sortMode, showMbDots, getCoverUrl, onNavigate, oneHeartTier],
   );
 
   if (entries.length === 0) {

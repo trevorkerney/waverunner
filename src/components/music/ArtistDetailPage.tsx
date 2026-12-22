@@ -84,6 +84,7 @@ import { RevealMenuItem } from "./RevealMenuItem";
 import { useMbHidden } from "@/lib/mbVisibility";
 import { MbDot } from "./MbDot";
 import { useTagWriting } from "@/lib/tagWriting";
+import { useServerLibrary } from "@/lib/serverLibrary";
 import { TagWriteDialog, TagWriteScope } from "./TagWriteDialog";
 import type { LoveLevel } from "../../types";
 import { CodecBadge } from "./CodecBadge";
@@ -168,6 +169,8 @@ export function ArtistDetailPage({
   const [detail, setDetail] = useState<MusicArtistDetail | null>(null);
   // Per-library "hide MusicBrainz outside the center" (center map toggle).
   const mbHidden = useMbHidden(libraryId);
+  // A server library is browse-and-play: no edit, split, persona or cover tools.
+  const server = useServerLibrary();
   // Per-library tag-writing opt-in: the Write-to-files actions exist only when on.
   const tagWriting = useTagWriting(libraryId);
   const [writeScope, setWriteScope] = useState<TagWriteScope | null>(null);
@@ -406,9 +409,13 @@ export function ArtistDetailPage({
   // Heart filter — detail view only (the grid has no track rows to filter).
   // Blocks whose rows all fall out are hidden entirely rather than left as
   // empty headers; the section headers follow the LISTED blocks below.
-  const heartOn = viewMode === "list" && heartFilter !== "all";
+  // (A server library has one heart tier, and the filter is remembered
+  // across pages — "Loved" left on elsewhere means "Liked" here, or it
+  // would empty this page.)
+  const heartShown: HeartFilter = server && heartFilter === "loved" ? "hearts" : heartFilter;
+  const heartOn = viewMode === "list" && heartShown !== "all";
   const passesHeart = (t: { loved: LoveLevel }) =>
-    !heartOn || (heartFilter === "loved" ? t.loved === "loved" : t.loved != null);
+    !heartOn || (heartShown === "loved" ? t.loved === "loved" : t.loved != null);
   // Rows a release block shows: appears-on blocks list only the tracks this
   // artist is credited on, own releases list everything — then the hearts.
   const shownRelease = (d: MusicAlbumDetail) => {
@@ -499,17 +506,20 @@ export function ArtistDetailPage({
                         <Play size={16} className="translate-x-px" />
                       </button>
                       </ContextMenuTrigger>
-                      <ContextMenuContent>
-                        <CoversMenuItem
-                          onOpen={() =>
-                            setCoversFor({
-                              id: album.id,
-                              title: d && release ? releaseTitle(d, release) : album.title,
-                              releaseId: release?.id ?? null,
-                            })
-                          }
-                        />
-                      </ContextMenuContent>
+                      {/* Covers is this menu's only item — no item, no menu. */}
+                      {!server && (
+                        <ContextMenuContent>
+                          <CoversMenuItem
+                            onOpen={() =>
+                              setCoversFor({
+                                id: album.id,
+                                title: d && release ? releaseTitle(d, release) : album.title,
+                                releaseId: release?.id ?? null,
+                              })
+                            }
+                          />
+                        </ContextMenuContent>
+                      )}
                     </ContextMenu>
                     <div className="min-w-0">
                       <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
@@ -750,27 +760,31 @@ export function ArtistDetailPage({
           <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Artist</p>
           <h1 className="group/title flex min-w-0 items-center gap-2 font-heading text-3xl font-bold">
             <span className="truncate">{detail.title}</span>
-            <button
-              onClick={() => setEditArtistOpen(true)}
-              className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/title:opacity-100"
-              title="Edit artist metadata"
-            >
-              <Pencil size={16} />
-            </button>
-            <button
-              onClick={() => setSplitArtistOpen(true)}
-              className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/title:opacity-100"
-              title="Split into multiple artists"
-            >
-              <Scissors size={16} />
-            </button>
-            <button
-              onClick={() => setPersonaOpen(true)}
-              className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/title:opacity-100"
-              title="Link as a persona of another artist"
-            >
-              <VenetianMask size={16} />
-            </button>
+            {!server && (
+              <>
+                <button
+                  onClick={() => setEditArtistOpen(true)}
+                  className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/title:opacity-100"
+                  title="Edit artist metadata"
+                >
+                  <Pencil size={16} />
+                </button>
+                <button
+                  onClick={() => setSplitArtistOpen(true)}
+                  className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/title:opacity-100"
+                  title="Split into multiple artists"
+                >
+                  <Scissors size={16} />
+                </button>
+                <button
+                  onClick={() => setPersonaOpen(true)}
+                  className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/title:opacity-100"
+                  title="Link as a persona of another artist"
+                >
+                  <VenetianMask size={16} />
+                </button>
+              </>
+            )}
             {tagWriting && (
               <button
                 onClick={() => setWriteScope({ kind: "artist", id: detail.id })}
@@ -906,15 +920,18 @@ export function ArtistDetailPage({
                 {(
                   [
                     ["all", "All", "Every track"],
-                    ["hearts", "Liked", "Liked tracks (loved ones count too)"],
+                    ["hearts", "Liked", server ? "Only liked tracks" : "Liked tracks (loved ones count too)"],
                     ["loved", "Loved", "Only loved tracks"],
                   ] as const
-                ).map(([id, label, title]) => (
+                )
+                  // One heart tier on a server library: no Loved to filter by.
+                  .filter(([id]) => !(server && id === "loved"))
+                  .map(([id, label, title]) => (
                   <button
                     key={id}
                     onClick={() => setHeartFilter(id)}
                     className={`rounded px-2 py-1 transition-colors ${
-                      heartFilter === id
+                      heartShown === id
                         ? "bg-accent text-foreground"
                         : "text-muted-foreground hover:text-foreground"
                     }`}
@@ -964,7 +981,11 @@ export function ArtistDetailPage({
 
       {heartEmpty && (
         <p className="py-10 text-center text-sm text-muted-foreground">
-          {heartFilter === "loved" ? "No loved tracks yet." : "No liked or loved tracks yet."}
+          {heartShown === "loved"
+            ? "No loved tracks yet."
+            : server
+              ? "No liked tracks yet."
+              : "No liked or loved tracks yet."}
         </p>
       )}
 
@@ -1030,10 +1051,13 @@ export function ArtistDetailPage({
                   <Play size={16} className="translate-x-px" />
                 </button>
                 </ContextMenuTrigger>
-                <ContextMenuContent>
-                  {/* Grid cards manage the DEFAULT release's covers. */}
-                  <CoversMenuItem onOpen={() => setCoversFor({ id: album.id, title: album.title })} />
-                </ContextMenuContent>
+                {/* Covers is this menu's only item — no item, no menu. */}
+                {!server && (
+                  <ContextMenuContent>
+                    {/* Grid cards manage the DEFAULT release's covers. */}
+                    <CoversMenuItem onOpen={() => setCoversFor({ id: album.id, title: album.title })} />
+                  </ContextMenuContent>
+                )}
               </ContextMenu>
               {/* One element for the title track (the subgrid has two rows). */}
               <div className="min-w-0 pb-2.5">
@@ -1109,10 +1133,12 @@ export function ArtistDetailPage({
                 </ContextMenuItem>
               </>
             )}
-            <ContextMenuItem onClick={() => setEditTrackId(menuTrackRef.current?.id ?? null)}>
-              <Pencil size={14} />
-              Edit metadata
-            </ContextMenuItem>
+            {!server && (
+              <ContextMenuItem onClick={() => setEditTrackId(menuTrackRef.current?.id ?? null)}>
+                <Pencil size={14} />
+                Edit metadata
+              </ContextMenuItem>
+            )}
             {tagWriting && (
               <ContextMenuItem
                 onClick={() => {
@@ -1236,10 +1262,12 @@ export function ArtistDetailPage({
                         </ContextMenuItem>
                       </>
                     )}
-                    <ContextMenuItem onClick={() => setEditTrackId(t.id)}>
-                      <Pencil size={14} />
-                      Edit metadata
-                    </ContextMenuItem>
+                    {!server && (
+                      <ContextMenuItem onClick={() => setEditTrackId(t.id)}>
+                        <Pencil size={14} />
+                        Edit metadata
+                      </ContextMenuItem>
+                    )}
                     {tagWriting && (
                       <ContextMenuItem onClick={() => setWriteScope({ kind: "track", id: t.id })}>
                         <HardDriveDownload size={14} />
@@ -1379,10 +1407,12 @@ export function ArtistDetailPage({
                     </ContextMenuItem>
                   </>
                 )}
-                <ContextMenuItem onClick={() => setEditTrackId(menuTrackRef.current?.id ?? null)}>
-                  <Pencil size={14} />
-                  Edit metadata
-                </ContextMenuItem>
+                {!server && (
+                  <ContextMenuItem onClick={() => setEditTrackId(menuTrackRef.current?.id ?? null)}>
+                    <Pencil size={14} />
+                    Edit metadata
+                  </ContextMenuItem>
+                )}
                 {tagWriting && (
                   <ContextMenuItem
                     onClick={() => {

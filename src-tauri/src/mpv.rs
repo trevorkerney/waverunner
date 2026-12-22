@@ -69,6 +69,13 @@ pub struct MpvEventEndFile {
     // (other fields omitted — we never read them)
 }
 
+/// Mirrors `struct mpv_event_hook` — the data of an MPV_EVENT_HOOK (25).
+#[repr(C)]
+pub struct MpvEventHook {
+    pub name: *const c_char,
+    pub id: u64,
+}
+
 #[allow(dead_code)]
 pub mod end_file_reason {
     pub const EOF: i32 = 0;
@@ -105,6 +112,13 @@ type FnMpvObserveProperty = unsafe extern "C" fn(
 type FnMpvWaitEvent =
     unsafe extern "C" fn(ctx: *mut c_void, timeout: c_double) -> *const MpvEvent;
 type FnMpvFree = unsafe extern "C" fn(data: *mut c_void);
+type FnMpvHookAdd = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    reply_userdata: u64,
+    name: *const c_char,
+    priority: c_int,
+) -> c_int;
+type FnMpvHookContinue = unsafe extern "C" fn(ctx: *mut c_void, id: u64) -> c_int;
 
 // ---------------------------------------------------------------------------
 // MpvHandle
@@ -130,6 +144,8 @@ pub struct MpvHandle {
     fn_observe_property: FnMpvObserveProperty,
     fn_wait_event: FnMpvWaitEvent,
     fn_free: FnMpvFree,
+    fn_hook_add: FnMpvHookAdd,
+    fn_hook_continue: FnMpvHookContinue,
 }
 
 // The mpv C API is thread-safe for property/command calls as long as we
@@ -179,6 +195,12 @@ impl MpvHandle {
             let fn_free: FnMpvFree =
                 *lib.get::<FnMpvFree>(b"mpv_free\0")
                     .map_err(|e| format!("mpv_free: {e}"))?;
+            let fn_hook_add: FnMpvHookAdd =
+                *lib.get::<FnMpvHookAdd>(b"mpv_hook_add\0")
+                    .map_err(|e| format!("mpv_hook_add: {e}"))?;
+            let fn_hook_continue: FnMpvHookContinue =
+                *lib.get::<FnMpvHookContinue>(b"mpv_hook_continue\0")
+                    .map_err(|e| format!("mpv_hook_continue: {e}"))?;
 
             // Create + initialise the handle
             let ctx = fn_create();
@@ -200,6 +222,8 @@ impl MpvHandle {
                 fn_observe_property,
                 fn_wait_event,
                 fn_free,
+                fn_hook_add,
+                fn_hook_continue,
             };
 
             // Don't initialise yet — caller sets options (like `wid`) first,
@@ -359,6 +383,29 @@ impl MpvHandle {
             Err(format!("mpv_observe_property({name}) = {rc}"))
         } else {
             Ok(())
+        }
+    }
+
+    // -- Hooks --------------------------------------------------------------
+
+    /// Ask mpv to stop at a named point of loading a file ("on_preloaded" =
+    /// the file is open and its tracks are known, but no decoder exists yet)
+    /// and send an MPV_EVENT_HOOK. Loading stays stopped until
+    /// `hook_continue` is called with that event's id — every hook event
+    /// MUST be continued, or the file never starts.
+    pub fn hook_add(&self, reply_userdata: u64, name: &str, priority: i32) -> Result<(), String> {
+        let c_name = CString::new(name).map_err(|e| e.to_string())?;
+        let rc = unsafe { (self.fn_hook_add)(self.ctx, reply_userdata, c_name.as_ptr(), priority as c_int) };
+        if rc < 0 {
+            Err(format!("mpv_hook_add({name}) = {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn hook_continue(&self, id: u64) {
+        unsafe {
+            (self.fn_hook_continue)(self.ctx, id);
         }
     }
 

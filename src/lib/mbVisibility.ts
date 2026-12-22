@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useServerLibrary } from "@/lib/serverLibrary";
 
 /** Per-library "hide MusicBrainz outside the metadata center" flag
  *  (library_setting key `hide_mb_outside_center` = "on", toggled from the
@@ -65,5 +66,8 @@ export function useMbHidden(libraryId: string | null | undefined): boolean {
   useEffect(() => {
     if (libraryId && !cache.has(libraryId)) void refreshMbHidden(libraryId);
   }, [libraryId]);
-  return value;
+  // A server library has no matching at all yet, so every surface that
+  // asks this hides its MusicBrainz chips, dots and menu items there.
+  const server = useServerLibrary();
+  return value || server;
 }

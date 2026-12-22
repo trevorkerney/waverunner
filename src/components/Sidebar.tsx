@@ -4,7 +4,7 @@ import { toast } from "@/lib/toast";
 import { useLibraryRuns } from "@/hooks/libraryRuns";
 import { MATCH_STAGES } from "@/components/LibraryRunUi";
 import { LibraryAttentionBadge } from "@/components/music/PendingWork";
-import { Trash2, RefreshCw, FolderPlus, FolderCog, ChevronRight, Sparkles, Pencil, Home, CircleAlert, Music2, Settings2, Plus } from "lucide-react";
+import { Trash2, RefreshCw, FolderPlus, FolderCog, ChevronRight, Sparkles, Pencil, Home, CircleAlert, Music2, Settings2, Plus, Server, ListChecks } from "lucide-react";
 import { open as openFolderPicker } from "@tauri-apps/plugin-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -27,6 +27,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { CreateLibraryDialog } from "@/components/CreateLibraryDialog";
+import { ServersDialog } from "@/components/ServersDialog";
+import { ManageServerLibrariesDialog } from "@/components/ServerViews";
 import { CreatePlaylistDialog } from "@/components/CreatePlaylistDialog";
 import { RenameDialog } from "@/components/RenameDialog";
 import { LibrarySettingsDialog } from "@/components/LibrarySettingsDialog";
@@ -35,7 +37,7 @@ import { PlayerState, PlayerActions } from "@/hooks/usePlayer";
 import { SidebarTree } from "@/components/SidebarTree";
 import { getComplicationsForLibrary } from "@/lib/complications";
 import type { ComplicationNode, GenreSummary, LibraryCounts, PlaylistSummary } from "@/types";
-import { Library, ViewSpec } from "@/types";
+import { hasServerPlaylists, isServerLibrary, Library, ViewSpec } from "@/types";
 import type { BackgroundJob } from "@/lib/backgroundJobs";
 import { useApplyQueue } from "@/lib/applyQueue";
 
@@ -63,6 +65,9 @@ interface SidebarProps {
   onLibraryRenamed: (libraryId: string, oldName: string, newName: string) => void;
   /** Called after a playlist is created via the sidebar so App.tsx can invalidate caches. */
   onPlaylistChanged: (libraryId: string) => void;
+  /** Read a server library's playlists from its server again (just the
+   *  playlists — changes made in another app of the server). */
+  onRefreshPlaylists: (libraryId: string) => void;
   /** Per-library playlists to show as children of the "Playlists" sidebar node. */
   sidebarPlaylists: Record<string, PlaylistSummary[]>;
   /** Per-library counts shown dimmed on sidebar nodes. */
@@ -96,6 +101,7 @@ export function Sidebar({
   onLibraryDeleted,
   onLibraryRenamed,
   onPlaylistChanged,
+  onRefreshPlaylists,
   sidebarPlaylists,
   sidebarCounts,
   sidebarGenres,
@@ -135,10 +141,20 @@ export function Sidebar({
   const [renameTarget, setRenameTarget] = useState<Library | null>(null);
   // Library whose source folders are being managed (add/remove/repoint).
   const [manageFoldersTarget, setManageFoldersTarget] = useState<Library | null>(null);
+  // The same for a server library: which of its server's libraries feed it.
+  const [manageViewsTarget, setManageViewsTarget] = useState<Library | null>(null);
+  // The saved media servers (add, sign in again, remove, set up libraries).
+  const [serversOpen, setServersOpen] = useState(false);
   // Library whose per-library settings dialog is open.
   const [settingsTarget, setSettingsTarget] = useState<Library | null>(null);
   // Which library to create a playlist inside, or null when the dialog is closed.
   const [createPlaylistFor, setCreatePlaylistFor] = useState<string | null>(null);
+  // Whether that library is a server's (its playlists take no cover). Held
+  // past the close so the dialog doesn't change shape on its way out.
+  const createPlaylistServer = useRef(false);
+  if (createPlaylistFor !== null) {
+    createPlaylistServer.current = isServerLibrary(libraries.find((l) => l.id === createPlaylistFor));
+  }
   // Track libraries the user has explicitly collapsed; default is expanded.
   const [collapsedLibs, setCollapsedLibs] = useState<Set<string>>(new Set());
   const isResizing = useRef(false);
@@ -147,14 +163,23 @@ export function Sidebar({
     if (node.id === "playlists" && node.view?.kind === "playlists") {
       const libId = node.view.libraryId;
       return (
-        <ContextMenuItem onClick={() => setCreatePlaylistFor(libId)}>
-          <FolderPlus size={14} />
-          Create playlist
-        </ContextMenuItem>
+        <>
+          <ContextMenuItem onClick={() => setCreatePlaylistFor(libId)}>
+            <FolderPlus size={14} />
+            Create playlist
+          </ContextMenuItem>
+          {/* A server's playlists change in its other apps too. */}
+          {hasServerPlaylists(libraries.find((l) => l.id === libId)) && (
+            <ContextMenuItem onClick={() => onRefreshPlaylists(libId)}>
+              <RefreshCw size={14} />
+              Refresh playlists
+            </ContextMenuItem>
+          )}
+        </>
       );
     }
     return null;
-  }, []);
+  }, [libraries, onRefreshPlaylists]);
 
   /** The live status line under a library row, from its run: scan folder /
    *  stage counts while scanning, the pass's item while matching. */
@@ -171,6 +196,16 @@ export function Sidebar({
       if (run.phase === "build" && run.total) {
         return `building ${Math.min((run.done ?? 0) + 1, run.total)}/${run.total}`;
       }
+      // A server library's sync (see LibraryRunUi's SERVER_SCAN_STAGES).
+      if (run.phase === "fetch") {
+        // Albums for music, movies and shows for video — just the count.
+        return run.total ? `reading the server ${Math.min((run.done ?? 0) + 1, run.total)}/${run.total}` : "contacting server";
+      }
+      if (run.phase === "covers" && run.total) {
+        return `fetching covers ${Math.min((run.done ?? 0) + 1, run.total)}/${run.total}`;
+      }
+      // After the last item: the work over the library as a whole.
+      if (run.phase === "finish") return "finishing up";
       return "scanning";
     }
     if (run.kind === "match") {
@@ -233,7 +268,7 @@ export function Sidebar({
             top (user's call, 2026-09-20). */}
         <ContextMenu>
           <ContextMenuTrigger
-            render={<nav className="flex-1 overflow-y-auto pb-1" />}
+            render={<nav className="flex-1 overflow-y-auto" />}
           >
           {/* Home — the app's front door, pinned above the real libraries.
               The empty spacer keeps its label flush with the library names. */}
@@ -265,6 +300,7 @@ export function Sidebar({
               const expanded = !collapsedLibs.has(lib.id);
               const isSelected = selectedLibrary?.id === lib.id;
               const run = runs[lib.id];
+              const server = isServerLibrary(lib);
               // Scan in flight: the row locks (mid-scan the library's data is
               // inconsistent) and shows live progress. Clicking opens the
               // library's page, where the scan view stands in for it.
@@ -312,7 +348,9 @@ export function Sidebar({
                           <span className="min-w-0 flex-1 break-words">{lib.name}</span>
                         </span>
                         <span className="break-words pb-1 pl-6 pr-2 text-xs italic text-muted-foreground">
-                          Setup paused — click to finish scanning
+                          {server
+                            ? "Setup paused — click to finish reading the server"
+                            : "Setup paused — click to finish scanning"}
                         </span>
                       </ContextMenuTrigger>
                       <ContextMenuContent>
@@ -375,16 +413,30 @@ export function Sidebar({
                         onClick={() => void rescan(lib)}
                       >
                         <RefreshCw size={14} />
-                        Rescan
+                        {server ? "Refresh from server" : "Rescan"}
                       </ContextMenuItem>
-                      <ContextMenuItem onClick={() => setManageFoldersTarget(lib)}>
-                        <FolderCog size={14} />
-                        Manage folders…
-                      </ContextMenuItem>
-                      <ContextMenuItem onClick={() => setSettingsTarget(lib)}>
-                        <Settings2 size={14} />
-                        Library settings…
-                      </ContextMenuItem>
+                      {/* A server library has no folders — its server's own
+                          libraries stand in for them — and none of a local
+                          library's settings (online metadata, tag writing,
+                          waveform preload) apply to it. */}
+                      {server && (
+                        <ContextMenuItem onClick={() => setManageViewsTarget(lib)}>
+                          <ListChecks size={14} />
+                          Manage server libraries…
+                        </ContextMenuItem>
+                      )}
+                      {!server && (
+                        <>
+                          <ContextMenuItem onClick={() => setManageFoldersTarget(lib)}>
+                            <FolderCog size={14} />
+                            Manage folders…
+                          </ContextMenuItem>
+                          <ContextMenuItem onClick={() => setSettingsTarget(lib)}>
+                            <Settings2 size={14} />
+                            Library settings…
+                          </ContextMenuItem>
+                        </>
+                      )}
                       <ContextMenuItem
                         onClick={() => {
                           const makingDefault = defaultLibraryId !== lib.id;
@@ -399,12 +451,14 @@ export function Sidebar({
                         <Home size={14} />
                         {defaultLibraryId === lib.id ? "Unset as default" : "Set as default"}
                       </ContextMenuItem>
-                      <ContextMenuItem
-                        onClick={() => onSelectView({ kind: "metadata", libraryId: lib.id })}
-                      >
-                        <Sparkles size={14} />
-                        Metadata
-                      </ContextMenuItem>
+                      {!server && (
+                        <ContextMenuItem
+                          onClick={() => onSelectView({ kind: "metadata", libraryId: lib.id })}
+                        >
+                          <Sparkles size={14} />
+                          Metadata
+                        </ContextMenuItem>
+                      )}
                       <ContextMenuItem
                         onClick={() => setDeleteTarget(lib)}
                         className="text-destructive focus:text-destructive"
@@ -517,11 +571,19 @@ export function Sidebar({
                 </span>
               </button>
             ))}
+          {/* Breathing room under the last row, one title row tall (Home's
+              height: 20px line + py-1.5). Part of the nav, so a right-click
+              here is a background click (Create library / Servers…). */}
+          <div aria-hidden className="h-8 shrink-0" />
           </ContextMenuTrigger>
           <ContextMenuContent>
             <ContextMenuItem onClick={() => setCreateOpen(true)}>
               <FolderPlus size={14} />
               Create library
+            </ContextMenuItem>
+            <ContextMenuItem onClick={() => setServersOpen(true)}>
+              <Server size={14} />
+              Servers…
             </ContextMenuItem>
           </ContextMenuContent>
         </ContextMenu>
@@ -569,7 +631,26 @@ export function Sidebar({
         onMouseDown={startResize}
         className="absolute top-0 bottom-0 right-0 z-10 w-2 translate-x-1/2 cursor-col-resize"
       />
-      <CreateLibraryDialog open={createOpen} onOpenChange={setCreateOpen} />
+      <CreateLibraryDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        libraries={libraries}
+        onLibrariesRemoved={(ids) => ids.forEach((id) => onLibraryDeleted(id))}
+      />
+      <ServersDialog
+        open={serversOpen}
+        onOpenChange={setServersOpen}
+        // A removed server takes its libraries with it.
+        onLibrariesRemoved={(ids) => ids.forEach((id) => onLibraryDeleted(id))}
+      />
+      <ManageServerLibrariesDialog
+        library={manageViewsTarget}
+        onOpenChange={(o) => {
+          if (!o) setManageViewsTarget(null);
+        }}
+        // The new choice lands on the next refresh — run it now.
+        onSaved={(lib) => void rescan(lib)}
+      />
       <LibrarySettingsDialog
         library={settingsTarget}
         onOpenChange={(o) => {
@@ -604,6 +685,7 @@ export function Sidebar({
       />
       <CreatePlaylistDialog
         libraryId={createPlaylistFor}
+        server={createPlaylistServer.current}
         open={createPlaylistFor !== null}
         onOpenChange={(o) => { if (!o) setCreatePlaylistFor(null); }}
         onCreated={() => {
@@ -644,7 +726,8 @@ export function Sidebar({
           />
           {/* On by default (their call): unticking keeps the prints for a
               reimport; they're reclaimable later from Settings → Storage. */}
-          {deleteTarget?.format === "music" && (
+          {/* A Sounds library is never fingerprinted: nothing to forget. */}
+          {deleteTarget?.format === "music" && !deleteTarget.sounds && (
             <label className="-mt-2 flex cursor-pointer items-start gap-2 text-xs text-muted-foreground">
               <Checkbox
                 className="mt-0.5"
@@ -753,7 +836,11 @@ function ManageFoldersDialog({
   const kindLabel = (k: string) =>
     k === "music" ? "Music" : k === "sounds" ? "Sounds" : k === "movie" ? "Movies" : k === "show" ? "TV" : k;
 
-  const addKinds: string[] = library?.format === "music" ? ["music", "sounds"] : ["movie", "show"];
+  // One kind of folder per audio library: sounds for a Sounds library, music
+  // for a music one (the backend refuses the other).
+  const addKinds: string[] = library?.sounds
+    ? ["sounds"]
+    : library?.format === "music" ? ["music"] : ["movie", "show"];
 
   const addFolder = async (kind: string) => {
     if (!library) return;

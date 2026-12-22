@@ -18,7 +18,6 @@ import { TrackEditDialog, AlbumEditDialog } from "./EditDialogs";
 import { BulkEditDialog } from "./BulkEditDialog";
 import { MatchDialog, MbStatusChip } from "./MatchDialog";
 import { NoteBlock } from "../NoteBlock";
-import { MoveToCollectionDialog } from "./MoveToCollectionDialog";
 import { PlayingIndicator } from "./PlayingIndicator";
 import { LoveButton, LoveMenuItem } from "./LoveButton";
 import { RevealMenuItem } from "./RevealMenuItem";
@@ -30,6 +29,7 @@ import { useMbHidden } from "@/lib/mbVisibility";
 import { useTagWriting } from "@/lib/tagWriting";
 import { TagWriteDialog, TagWriteScope } from "./TagWriteDialog";
 import { MATCH_LOCK_TITLE, useMatchLock } from "@/hooks/libraryRuns";
+import { useServerLibrary } from "@/lib/serverLibrary";
 
 /** The header cover: a fixed-width box that holds its final size BEFORE
  *  the image paints, so the title beside it and the tracks below never
@@ -116,6 +116,9 @@ export function AlbumDetailPage({
   const isHeld = useHeldAlbums().has(entryId);
   // Per-library "hide MusicBrainz outside the center" (center map toggle).
   const mbHidden = useMbHidden(detail?.library_id);
+  // A server library is browse-and-play: no edit or cover tools. ("Add to
+  // playlist" comes as a prop only where the library has playlists.)
+  const server = useServerLibrary();
   // A pass on this library holds the page's own writes (re-check, disc
   // names); the dialogs it opens lock themselves.
   const locked = useMatchLock(detail?.library_id);
@@ -141,8 +144,6 @@ export function AlbumDetailPage({
   const [editTrackId, setEditTrackId] = useState<number | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [editAlbumOpen, setEditAlbumOpen] = useState(false);
-  // Sound collections: track being moved to another collection (or to loose).
-  const [moveFor, setMoveFor] = useState<{ id: number; title: string } | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   // A MusicBrainz track-list check is in flight (one network round trip).
   const [checking, setChecking] = useState(false);
@@ -363,9 +364,12 @@ export function AlbumDetailPage({
               </div>
             )}
           </ContextMenuTrigger>
-          <ContextMenuContent>
-            <CoversMenuItem onOpen={() => setCoversOpen(true)} />
-          </ContextMenuContent>
+          {/* Covers is this menu's only item — no item, no menu. */}
+          {!server && (
+            <ContextMenuContent>
+              <CoversMenuItem onOpen={() => setCoversOpen(true)} />
+            </ContextMenuContent>
+          )}
         </ContextMenu>
         {/* flex-1: the column runs to the page's right edge, so the note
             below can too (the title's hover buttons still trail the title —
@@ -379,13 +383,15 @@ export function AlbumDetailPage({
               that centers a 24px button on the 40px line box). */}
           <h1 className="group/title flex min-w-0 items-start gap-2 font-heading text-4xl font-bold">
             <span className="line-clamp-3 break-words">{releaseTitle(detail, release)}</span>
-            <button
-              onClick={() => setEditAlbumOpen(true)}
-              className="mt-2 shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/title:opacity-100"
-              title="Edit album metadata"
-            >
-              <Pencil size={16} />
-            </button>
+            {!server && (
+              <button
+                onClick={() => setEditAlbumOpen(true)}
+                className="mt-2 shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/title:opacity-100"
+                title="Edit album metadata"
+              >
+                <Pencil size={16} />
+              </button>
+            )}
             {/* Re-compare this album's tracks against the release it matched.
                 A track whose title disagrees with MusicBrainz never received
                 MB's credits — this is how that surfaces (and how it clears
@@ -537,8 +543,9 @@ export function AlbumDetailPage({
       </div>
 
       {/* The selection strip: shows once two or more rows are picked, and
-          carries the bulk editor. Select all / clear beside it. */}
-      {selectedIds.size >= 2 && (
+          carries the bulk editor. Select all / clear beside it. (Not on a
+          server library: the strip exists for the editor.) */}
+      {selectedIds.size >= 2 && !server && (
         <div className="mb-2 flex items-center gap-3 rounded-md border border-primary/25 bg-primary/5 px-3 py-1.5 text-xs">
           <SquareCheckBig size={13} className="shrink-0 text-primary" />
           {/* translate-y-px on the text pieces: the glyphs ride a pixel high
@@ -597,15 +604,17 @@ export function AlbumDetailPage({
                   <span>{release!.disc_titles.find((d) => d.disc === discNo)!.title}</span>
                 </>
               )}
-              <button
-                type="button"
-                disabled={locked}
-                title={locked ? MATCH_LOCK_TITLE : "Name this disc"}
-                onClick={() => setRenameDisc(discNo)}
-                className="opacity-0 transition-opacity hover:text-foreground group-hover/disc:opacity-100 disabled:opacity-40"
-              >
-                <Pencil size={11} />
-              </button>
+              {!server && (
+                <button
+                  type="button"
+                  disabled={locked}
+                  title={locked ? MATCH_LOCK_TITLE : "Name this disc"}
+                  onClick={() => setRenameDisc(discNo)}
+                  className="opacity-0 transition-opacity hover:text-foreground group-hover/disc:opacity-100 disabled:opacity-40"
+                >
+                  <Pencil size={11} />
+                </button>
+              )}
             </p>
           )}
           <div>
@@ -712,17 +721,7 @@ export function AlbumDetailPage({
                         </ContextMenuItem>
                       </>
                     )}
-                    {detail.is_sound && (
-                      <ContextMenuItem
-                        onClick={() =>
-                          setMoveFor({ id: t.id, title: trackDisplayTitle(t.title, t.file_path) })
-                        }
-                      >
-                        <ListPlus size={14} />
-                        Move to collection…
-                      </ContextMenuItem>
-                    )}
-                    {inBulk ? (
+                    {server ? null : inBulk ? (
                       <ContextMenuItem onClick={openBulk}>
                         <Pencil size={14} />
                         Edit {selectedIds.size} tracks…
@@ -816,18 +815,6 @@ export function AlbumDetailPage({
         }}
         onDone={handleSaved}
       />
-      {detail?.is_sound && (
-        <MoveToCollectionDialog
-          libraryId={detail.library_id}
-          track={moveFor}
-          open={moveFor != null}
-          onOpenChange={(o) => {
-            if (!o) setMoveFor(null);
-          }}
-          allowLoose
-          onMoved={handleSaved}
-        />
-      )}
       {/* Both stay MOUNTED while closed (open=false) so the shell can play
           their exit; the target is read at submit time. */}
       <RenameDialog

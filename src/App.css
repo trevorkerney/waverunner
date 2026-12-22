@@ -184,6 +184,16 @@ html.player-active #root {
 .scrollbar-none {
   scrollbar-width: none;
 }
+
+/* A scroll box whose bar never moves its content: the bar's lane stays
+   reserved whether or not the bar shows, and comes out of the box's 16px
+   right padding — so the content still ends where the header and footer
+   around it do. --scrollbar-lane is measured at startup
+   (src/lib/scrollbarLane.ts); 10px is what the engine's thin bar takes. */
+.scrollbar-lane-4 {
+  scrollbar-gutter: stable;
+  padding-right: max(0px, calc(1rem - var(--scrollbar-lane, 10px)));
+}
 .scrollbar-none::-webkit-scrollbar {
   display: none;
 }

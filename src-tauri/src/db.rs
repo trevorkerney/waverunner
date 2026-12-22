@@ -11,7 +11,17 @@ use std::path::Path;
 /// (field_override over the registry in tag_fields.rs), album identity by
 /// grouping key, no staged directives (combines, splits and merges apply on
 /// the spot through a scoped rescan).
-pub const SCHEMA_EPOCH: i64 = 1;
+///
+/// Epoch 2 (their OK, 2026-12-19) = a season may hold two episodes with one
+/// number: `episode` lost its UNIQUE(season_id, episode_number). A second
+/// file for an episode — a media server lists both, and so does a folder —
+/// is shown beside the first instead of being skipped.
+///
+/// Epoch 3 (their go, 2026-12-19) = a playlist item is a movie, a track or
+/// an EPISODE: `media_link` points at exactly one of a media entry
+/// (`target_entry_id`) or an episode (`target_episode_id`). A whole show is
+/// no longer something a playlist holds — adding one adds its episodes.
+pub const SCHEMA_EPOCH: i64 = 3;
 
 async fn open_pool(db_url: &str) -> Result<SqlitePool, sqlx::Error> {
     SqlitePoolOptions::new()
@@ -541,8 +551,9 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
             title TEXT NOT NULL DEFAULT 'Episode',
             episode_number INTEGER,
             -- For multi-episode files (e.g. \"S01E01-E02\"): the LAST episode number covered.
-            -- NULL for ordinary single episodes. episode_number stays the FIRST number, so the
-            -- UNIQUE(season_id, episode_number) constraint and number-based sorting still work.
+            -- NULL for ordinary single episodes. episode_number stays the FIRST number, so
+            -- number-based sorting still works. A number is NOT unique in its season: two
+            -- files for one episode are two rows (sort_order tells them apart).
             episode_number_end INTEGER,
             file_path TEXT NOT NULL,
             release_date TEXT,
@@ -552,12 +563,16 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
             content_hash TEXT,
             content_size INTEGER,
             content_mtime INTEGER,
-            FOREIGN KEY (season_id) REFERENCES season(id) ON DELETE CASCADE,
-            UNIQUE(season_id, episode_number)
+            FOREIGN KEY (season_id) REFERENCES season(id) ON DELETE CASCADE
         )",
     )
     .execute(&pool)
     .await?;
+    // The lookup the UNIQUE constraint used to give for free: a season's
+    // episodes, in number order.
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_episode_season_number ON episode(season_id, episode_number)")
+        .execute(&pool)
+        .await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS season_cast (
@@ -1451,6 +1466,84 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .execute(&pool)
     .await?;
 
+    // ── Media servers (remote.rs) ─────────────────────────────────────
+    // A server the user has signed in to, saved once and shared by every
+    // library made from it. The secret that signs requests — a Subsonic
+    // password, a Jellyfin access token — is NOT here: it lives in the OS
+    // credential store under "server:<id>".
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS server (
+            id TEXT PRIMARY KEY,
+            -- 'jellyfin' | 'subsonic'
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            username TEXT NOT NULL,
+            -- Jellyfin only: the signed-in user's id, the server's own id
+            -- (a changed address must still be the same server) and the
+            -- device id this app announces itself with there.
+            user_id TEXT,
+            remote_id TEXT,
+            device_id TEXT,
+            -- What the server said it is: 'Jellyfin 12.4.0', 'navidrome 0.65.0'.
+            product TEXT,
+            is_admin INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Which of a server's own libraries feed a waverunner library — the
+    // part folders play for a local one. `kind` is the server's type for
+    // it: movies / tvshows / mixed / music.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS library_server_view (
+            library_id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            view_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (library_id, view_id),
+            FOREIGN KEY (library_id) REFERENCES library(id) ON DELETE CASCADE,
+            FOREIGN KEY (server_id) REFERENCES server(id)
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // A movie or show synced from a server: the server's id for it (what a
+    // refresh matches rows by, and what the movie plays from) and a digest
+    // of what was stored, so an unchanged item is not rewritten.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS remote_entry (
+            entry_id INTEGER PRIMARY KEY,
+            remote_id TEXT NOT NULL,
+            stamp TEXT,
+            FOREIGN KEY (entry_id) REFERENCES media_entry(id) ON DELETE CASCADE
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // What the server said about each synced track beyond what the track
+    // row holds: its own ids (a track's is also inside the file_path
+    // locator; they change when the server's tags do) and the file path it
+    // reports — real only when the server is set to say so. Kept for
+    // matching the same track across re-syncs and devices later.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS remote_track (
+            track_id INTEGER PRIMARY KEY,
+            remote_id TEXT NOT NULL,
+            remote_album_id TEXT,
+            path TEXT,
+            FOREIGN KEY (track_id) REFERENCES track(id) ON DELETE CASCADE
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
     // ── Recently-listened dismissals ──────────────────────────────────
     // "Remove from Recently listened to": hides a track's plays UP TO the
     // dismissal moment from recency surfaces without deleting the play log
@@ -1459,6 +1552,39 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
         "CREATE TABLE IF NOT EXISTS music_listen_dismiss (
             track_id INTEGER PRIMARY KEY,
             dismissed_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (track_id) REFERENCES track(id) ON DELETE CASCADE
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // ── A server library's plays, as its server counts them ───────────
+    // The server holds one number and one date per track for the account,
+    // fed by every app of that account. This is the app's COPY of them
+    // (play_sync.rs): a server library's play counts read from here, not
+    // from this computer's own `music_play` log. `own_played` is the
+    // server's last-played date as it stood right after a play made HERE —
+    // a later date is a play made in another app, which Recently played
+    // then lists. Times are UTC, written as SQLite writes datetime('now').
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS remote_track_play (
+            track_id INTEGER PRIMARY KEY,
+            play_count INTEGER NOT NULL DEFAULT 0,
+            last_played TEXT,
+            own_played TEXT,
+            FOREIGN KEY (track_id) REFERENCES track(id) ON DELETE CASCADE
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Plays the server never heard of (it couldn't be reached), one row
+    // each with when it was played, waiting to be sent.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS music_play_unsent (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            track_id INTEGER NOT NULL,
+            played_at TEXT NOT NULL,
             FOREIGN KEY (track_id) REFERENCES track(id) ON DELETE CASCADE
         )",
     )
@@ -1484,12 +1610,28 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .execute(&pool)
     .await?;
 
-    // ── Sounds domain (ambient/rain/etc inside a music library) ───────
+    // ── Album build stamp (server libraries) ──────────────────────────
+    // A digest of everything a server album was last BUILT from (see
+    // music::album_stamp). A refresh hands every album to the build again;
+    // one whose stamp and tracks are as they were is passed over whole.
+    // No row = build it. Written only after a build finished.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS album_scan_stamp (
+            album_id INTEGER PRIMARY KEY,
+            stamp INTEGER NOT NULL,
+            FOREIGN KEY (album_id) REFERENCES media_entry(id) ON DELETE CASCADE
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // ── Sounds (ambient/rain/etc: a Sounds library's folders) ─────────
     // library_path.kind has a baked CHECK ('movie','show','music'), so sounds
     // bases are ordinary kind='music' rows plus a row here. The scanner
-    // stamps albums found under these bases into sound_album; music surfaces
-    // exclude sound-marked albums the same way they exclude loose containers,
-    // and the Sounds node shows only them.
+    // sound-marks everything under these bases (sound_album); music
+    // surfaces exclude sound-marked rows the same way they exclude loose
+    // containers. Only a Sounds library has such folders (they were allowed
+    // inside a music library until 2026-12-21).
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS sound_path (
             library_id TEXT NOT NULL,
@@ -1501,9 +1643,8 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .execute(&pool)
     .await?;
 
-    // Presence of a row = the album (or loose container) is a SOUND album.
-    // Rebuilt by scan/rescan from folder placement; retyping a folder flips
-    // its albums on the next rescan.
+    // Presence of a row = the container holds SOUNDS: in practice a Sounds
+    // library's one pool of sounds (a loose container). Kept by scan/rescan.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS sound_album (
             album_id INTEGER PRIMARY KEY,
@@ -1513,30 +1654,20 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .execute(&pool)
     .await?;
 
-    // Virtual sound COLLECTIONS: the user-facing grouping for sounds. A row
-    // marks an album entry as a collection — never folder-claimed by rescans,
-    // never swept, lives until the user deletes it. Folder-mimicked at first
-    // scan (folder_path kept for cover art), user-created afterwards.
+    // A SOUND's own genres — its categories in a Sounds library (a music
+    // library holding nothing but sounds: library_setting 'kind' =
+    // 'sounds'). Music keeps its genres on the album (album_genre); a sound
+    // has no album, and may sit in several categories at once. Rewritten
+    // for each sound track every time the scanner (or a server refresh)
+    // writes it, from the track's effective genres: the file's genre tag or
+    // the server's Genres, under any edit.
     sqlx::query(
-        "CREATE TABLE IF NOT EXISTS sound_collection (
-            album_id INTEGER PRIMARY KEY,
-            FOREIGN KEY (album_id) REFERENCES album(id) ON DELETE CASCADE
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    // Where a sound track lives, decided once by folder-mimicking or by the
-    // user. album_id NULL = explicitly loose. NO row = never placed — the
-    // scan folder-mimics it (this is how new files auto-organize and how a
-    // pre-collections library migrates). Reapplied after every scan/rescan,
-    // so source moves/renames never override a user's placement.
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS sound_track_home (
-            track_id INTEGER PRIMARY KEY,
-            album_id INTEGER,
+        "CREATE TABLE IF NOT EXISTS track_genre (
+            track_id INTEGER NOT NULL,
+            genre_id INTEGER NOT NULL,
+            PRIMARY KEY (track_id, genre_id),
             FOREIGN KEY (track_id) REFERENCES track(id) ON DELETE CASCADE,
-            FOREIGN KEY (album_id) REFERENCES album(id) ON DELETE SET NULL
+            FOREIGN KEY (genre_id) REFERENCES genre(id) ON DELETE CASCADE
         )",
     )
     .execute(&pool)
@@ -1785,17 +1916,24 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .execute(&pool)
     .await?;
 
+    // One item of a playlist. It is exactly one of: a media entry — a movie
+    // or a track (never a show: a show goes in as its episodes) — or an
+    // episode. Each item is its own row, so a movie can sit between two
+    // episodes of a show.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS media_link (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            target_entry_id INTEGER NOT NULL,
+            target_entry_id INTEGER,
+            target_episode_id INTEGER,
             sort_order INTEGER NOT NULL DEFAULT 0,
             selected_cover TEXT,
             parent_playlist_id INTEGER,
             parent_collection_id INTEGER,
             FOREIGN KEY (target_entry_id) REFERENCES media_entry(id) ON DELETE CASCADE,
+            FOREIGN KEY (target_episode_id) REFERENCES episode(id) ON DELETE CASCADE,
             FOREIGN KEY (parent_playlist_id) REFERENCES media_playlist(id) ON DELETE CASCADE,
             FOREIGN KEY (parent_collection_id) REFERENCES media_playlist_collection(id) ON DELETE CASCADE,
+            CHECK ((target_entry_id IS NULL) != (target_episode_id IS NULL)),
             CHECK (
                 (parent_playlist_id IS NOT NULL AND parent_collection_id IS NULL)
                 OR (parent_playlist_id IS NULL AND parent_collection_id IS NOT NULL)
@@ -1804,6 +1942,33 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     )
     .execute(&pool)
     .await?;
+    // Deleting an episode (a rescan sweeping one) looks its links up by this.
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_media_link_episode ON media_link(target_episode_id)")
+        .execute(&pool)
+        .await?;
+
+    // ── Server playlists ──────────────────────────────────────────────
+    // A server library's playlists are the server's own, mirrored into
+    // media_playlist / media_link so every page reads them like any other
+    // playlist. These hold the server's side of each: the playlist's id
+    // there, and the server's id for one place in it (what removing or
+    // moving that place needs). A playlist with a row here is never
+    // changed locally without the server having taken the change first
+    // (remote.rs, "Playlists").
+    for stmt in [
+        "CREATE TABLE IF NOT EXISTS remote_playlist (
+            playlist_id INTEGER PRIMARY KEY,
+            remote_id TEXT NOT NULL,
+            FOREIGN KEY (playlist_id) REFERENCES media_playlist(id) ON DELETE CASCADE
+        )",
+        "CREATE TABLE IF NOT EXISTS remote_link (
+            link_id INTEGER PRIMARY KEY,
+            remote_entry_id TEXT NOT NULL,
+            FOREIGN KEY (link_id) REFERENCES media_link(id) ON DELETE CASCADE
+        )",
+    ] {
+        sqlx::query(stmt).execute(&pool).await?;
+    }
 
     // ── Third-party ratings (OMDB: IMDb, Rotten Tomatoes, Metacritic) ─
     // Fetched lazily the first time a detail page wants them, then cached.
@@ -1956,8 +2121,9 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     // ── Watch history ─────────────────────────────────────────────────
     // Progress + watched state, written by the player event loop every ~5s of
     // playback. position_secs is the resume point — NULL when there isn't one
-    // (finished, or never got past the 30s noise floor). watched flips at
-    // ≥95% or ≤60s remaining and is sticky across rewatches. Keyed on ids,
+    // (finished, or never got past the first 5%). watched flips past 90% and
+    // is sticky across rewatches (a title being watched again holds both a
+    // resume point and the flag) — Jellyfin's rules, see watch.rs. Keyed on ids,
     // which rescans keep stable for unchanged paths (and, with file hashing,
     // for renamed/moved files too).
     sqlx::query(
@@ -1983,6 +2149,35 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
             watched_at TEXT,
             last_played_at TEXT,
             FOREIGN KEY (episode_id) REFERENCES episode(id) ON DELETE CASCADE
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Server libraries (watch_sync.rs): the watch tables above are a COPY of
+    // what the server holds. A stop the server never heard waits here with
+    // the time it happened, to be sent when the server is back.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS watch_unsent (
+            kind TEXT NOT NULL,
+            id INTEGER NOT NULL,
+            played_at TEXT NOT NULL,
+            PRIMARY KEY (kind, id)
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // "Remove from Recently watched" clears a title's last-played date; on
+    // a server library the server would hand the date straight back. This
+    // remembers the date that was dismissed, so the title only returns to
+    // the rail when it is played again.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS watch_dismissed (
+            kind TEXT NOT NULL,
+            id INTEGER NOT NULL,
+            played_at TEXT NOT NULL,
+            PRIMARY KEY (kind, id)
         )",
     )
     .execute(&pool)

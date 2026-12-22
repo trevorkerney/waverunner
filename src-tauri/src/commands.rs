@@ -75,13 +75,47 @@ pub struct Library {
     /// scanner needs it (see get_library_typed_paths).
     pub paths: Vec<String>,
     pub format: String,
-    /// 'local' = read folders from disk. Future: 'jellyfin', 'plex', ... (client mode).
+    /// 'local' = read folders from disk; else the kind of media server it
+    /// comes from ('jellyfin' | 'subsonic', see remote.rs).
     pub source: String,
+    /// The saved server a server library comes from; None for a local one.
+    pub server_id: Option<String>,
     pub default_sort_mode: String,
     /// Import-wizard stage ('scan' | 'match' | 'review') while setup is
     /// unfinished; None = fully set up. Unfinished libraries render greyed
     /// ("Finish setup…") and are not browsable until the wizard completes.
     pub setup_stage: Option<String>,
+    /// A SOUNDS library (see library_is_sounds): `format` is "music" — it
+    /// plays through the same player — but it holds only sounds.
+    pub sounds: bool,
+}
+
+/// Is this a SOUNDS library — a music-format library that holds nothing but
+/// sounds (rain, ambience, effects)? Recorded at creation as library_setting
+/// 'kind' = 'sounds' and never changed afterwards.
+///
+/// Such a library has no artists and no albums: every file or server song
+/// in it is a sound — a title, a length and its categories (its genres;
+/// track_genre) — and its one page lists them. Everything that keeps sounds
+/// out of the music pages of an ordinary music library (the sound markers)
+/// is what keeps this one's music pages empty; they are simply not shown.
+pub(crate) async fn library_is_sounds(pool: &sqlx::SqlitePool, library_id: &str) -> Result<bool, String> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT value FROM library_setting WHERE library_id = ? AND key = 'kind'")
+            .bind(library_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    Ok(row.is_some_and(|(v,)| v == "sounds"))
+}
+
+/// Where a server library comes from, as the create dialog sends it: a
+/// saved server and the libraries of it that were ticked.
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSource {
+    pub server_id: String,
+    pub view_ids: Vec<String>,
 }
 
 /// One tagged source folder of a library (a row of the library_path table).
@@ -502,7 +536,7 @@ async fn download_person_image(
     Ok(())
 }
 
-fn uuid_simple() -> String {
+pub(crate) fn uuid_simple() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -547,6 +581,9 @@ pub async fn set_setting(
     // Live side-effects for settings a backend worker watches.
     if key == "discord_presence" {
         crate::discord_presence::set_enabled(value == "true");
+    }
+    if key == crate::decode::SETTING {
+        crate::player::decoding_mode_changed(&state, &value);
     }
     Ok(())
 }
@@ -744,21 +781,52 @@ pub async fn create_library(
     name: String,
     paths: Vec<LibraryPath>,
     format: String,
-    source: String,
+    // A server library: the saved server and which of its libraries feed
+    // this one. It has no folders. None = a local library.
+    server: Option<ServerSource>,
+    // A SOUNDS library (library_is_sounds): format "music", every folder a
+    // sounds folder; or, from a server, its music libraries read as sounds.
+    sounds: Option<bool>,
+    // May this library look things up online (the create dialog's switch)?
+    // Recorded HERE, with the library, not by the caller after the scan: a
+    // creation that is stopped — or loses the app mid-scan — and finished
+    // later used to come back with no record of the choice, which reads as
+    // "yes" (found 2026-12-21). None = yes.
+    online_metadata: Option<bool>,
 ) -> Result<Library, String> {
     if !matches!(format.as_str(), "video" | "music") {
         return Err(format!("Unsupported library format: {}", format));
     }
-    if source != "local" {
-        return Err(format!("Unsupported library source: {}", source));
+    let sounds = sounds.unwrap_or(false);
+    if sounds && format != "music" {
+        return Err("A Sounds library is an audio library.".to_string());
     }
-    if paths.is_empty() {
+    if sounds && paths.iter().any(|lp| lp.kind != "sounds") {
+        return Err("A Sounds library takes sounds folders only.".to_string());
+    }
+    let remote = server.is_some();
+    // Ask the server BEFORE anything is created: a sign-in that no longer
+    // works, or a library that is gone from it, leaves nothing behind to
+    // clean up. The library's source is the kind of server it comes from.
+    let (source, views) = match &server {
+        Some(from) => {
+            let kind = crate::remote::server_kind(&state.app_db, &from.server_id).await?;
+            let views = crate::remote::checked_views(&state.app_db, &from.server_id, &format, &from.view_ids).await?;
+            (kind, views)
+        }
+        None => (crate::remote::SOURCE_LOCAL.to_string(), Vec::new()),
+    };
+    let paths = if remote { Vec::new() } else { paths };
+    if paths.is_empty() && !remote {
         return Err("At least one folder is required".to_string());
     }
-    // Each folder's kind must be valid for the library format.
+    // Each folder's kind must be valid for the library format. Sounds
+    // folders belong to a Sounds library only (checked above for one); a
+    // music library holds music.
     let valid_kinds: &[&str] = match format.as_str() {
         "video" => &["movie", "show"],
-        "music" => &["music", "sounds"],
+        "music" if sounds => &["sounds"],
+        "music" => &["music"],
         _ => &[],
     };
     for lp in &paths {
@@ -781,8 +849,10 @@ pub async fn create_library(
         paths: paths.iter().map(|lp| lp.path.clone()).collect(),
         format: format.clone(),
         source: source.clone(),
+        server_id: server.as_ref().map(|from| from.server_id.clone()),
         default_sort_mode: "alpha".to_string(),
         setup_stage: None,
+        sounds,
     };
 
     sqlx::query(
@@ -796,6 +866,24 @@ pub async fn create_library(
     .execute(&state.app_db)
     .await
     .map_err(|e| e.to_string())?;
+
+    // What kind of audio library it is, and whether it may look things up
+    // online — before the scan, which reads both. Nothing about a sound is
+    // looked up online, and a server library's metadata is its server's.
+    let online = online_metadata.unwrap_or(true) && !sounds && !remote;
+    let mut settings = vec![("online_metadata", if online { "on" } else { "off" })];
+    if sounds {
+        settings.push(("kind", "sounds"));
+    }
+    for (key, value) in settings {
+        sqlx::query("INSERT OR REPLACE INTO library_setting (library_id, key, value) VALUES (?, ?, ?)")
+            .bind(&id)
+            .bind(key)
+            .bind(value)
+            .execute(&state.app_db)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     // Store the tagged source folders (replaces the old library.paths JSON blob).
     // "sounds" folders: library_path.kind carries a baked CHECK constraint on
@@ -818,6 +906,16 @@ pub async fn create_library(
                 .execute(&state.app_db)
                 .await
                 .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // A server library: which of the server's libraries feed it. Failing
+    // here undoes the row just inserted.
+    if let Some(from) = &server {
+        if let Err(e) = crate::remote::attach_views(&state.app_db, &id, &from.server_id, &views).await {
+            delete_cache_for_library(&state.app_data_dir, &id);
+            let _ = sqlx::query("DELETE FROM library WHERE id = ?").bind(&id).execute(&state.app_db).await;
+            return Err(e);
         }
     }
 
@@ -851,6 +949,11 @@ pub async fn create_library(
                     .execute(pool)
                     .await
                     .map_err(|e| e.to_string())?;
+                if remote {
+                    // No folders to read: the server's catalogue is the scan.
+                    let notes = crate::remote::sync_library(&app, pool, &id, &cache_base, cancel).await?;
+                    emit_sync_notes(&app, &id, &name, &notes);
+                }
                 for lp in &paths {
                     let kind = if lp.kind == "show" { ScanKind::Show } else { ScanKind::Movie };
                     scan_video_library(&app, pool, &id, &PathBuf::from(&lp.path), &cache_base, kind, cancel).await.map_err(|e| e.to_string())?;
@@ -863,6 +966,11 @@ pub async fn create_library(
                     .await
                     .map_err(|e| e.to_string())?;
                 crate::music::clear_issues(pool, &id).await?;
+                if remote {
+                    // No folders to read: the server's catalogue is the scan.
+                    let notes = crate::remote::sync_library(&app, pool, &id, &cache_base, cancel).await?;
+                    emit_sync_notes(&app, &id, &name, &notes);
+                }
                 for lp in &paths {
                     crate::music::scan_music_library(&app, pool, &id, &PathBuf::from(&lp.path), &cache_base, cancel, lp.kind == "sounds").await?;
                 }
@@ -878,7 +986,8 @@ pub async fn create_library(
         Ok(()) => {
             // Every full scan ends by fingerprinting what it left unprinted
             // (under the library's online switch; a no-op when nothing is).
-            if format == "music" {
+            // A server library has no files to fingerprint.
+            if format == "music" && !remote {
                 crate::acoustid::start_after_scan(&app, state.app_db.clone(), id.clone());
             }
             sqlx::query("UPDATE library SET creating = 0 WHERE id = ?")
@@ -1001,6 +1110,28 @@ pub async fn get_running_scans() -> Result<Vec<RunningScan>, String> {
     Ok(RUNNING_SCANS.lock().map(|r| r.clone()).unwrap_or_default())
 }
 
+/// Is this library being scanned (or read from its server) right now?
+pub(crate) fn is_scanning(library_id: &str) -> bool {
+    RUNNING_SCANS
+        .lock()
+        .map(|running| running.iter().any(|r| r.library_id == library_id))
+        .unwrap_or(false)
+}
+
+/// What a server sync left out, and why — `{ libraryId, name, notes }`.
+/// A refresh hands its notes back to its caller; a library's FIRST sync
+/// has no caller waiting for them (create returns the library), so they
+/// travel as an event.
+fn emit_sync_notes(app: &tauri::AppHandle, library_id: &str, name: &str, notes: &[String]) {
+    if notes.is_empty() {
+        return;
+    }
+    let _ = app.emit(
+        "server-sync-notes",
+        serde_json::json!({ "libraryId": library_id, "name": name, "notes": notes }),
+    );
+}
+
 /// Sweep what a library deletion's FK cascade cannot reach. Most domain
 /// tables hang off media_entry with ON DELETE CASCADE, but a handful hold
 /// loose entity ids with no FK at all (artist_persona, mb_derive_exhausted,
@@ -1117,8 +1248,9 @@ pub async fn cleanup_incomplete_libraries(
 
 #[tauri::command]
 pub async fn get_libraries(state: tauri::State<'_, AppState>) -> Result<Vec<Library>, String> {
-    let rows: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT l.id, l.name, l.format, l.source, l.default_sort_mode, ls.stage
+    let rows: Vec<(String, String, String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT l.id, l.name, l.format, l.source, l.default_sort_mode, ls.stage,
+                (SELECT v.server_id FROM library_server_view v WHERE v.library_id = l.id LIMIT 1)
          FROM library l LEFT JOIN library_setup ls ON ls.library_id = l.id
          WHERE l.creating = 0 ORDER BY l.name",
     )
@@ -1138,15 +1270,27 @@ pub async fn get_libraries(state: tauri::State<'_, AppState>) -> Result<Vec<Libr
     for (library_id, path) in path_rows {
         paths_by_lib.entry(library_id).or_default().push(path);
     }
+    // The Sounds libraries (library_is_sounds).
+    let sounds: std::collections::HashSet<String> = sqlx::query_as::<_, (String,)>(
+        "SELECT library_id FROM library_setting WHERE key = 'kind' AND value = 'sounds'",
+    )
+    .fetch_all(&state.app_db)
+    .await
+    .map_err(|e| e.to_string())?
+    .into_iter()
+    .map(|(id,)| id)
+    .collect();
 
     Ok(rows
         .into_iter()
-        .map(|(id, name, format, source, default_sort_mode, setup_stage)| Library {
+        .map(|(id, name, format, source, default_sort_mode, setup_stage, server_id)| Library {
             paths: paths_by_lib.remove(&id).unwrap_or_default(),
+            sounds: sounds.contains(&id),
             id,
             name,
             format,
             source,
+            server_id,
             default_sort_mode,
             setup_stage,
         })
@@ -1234,14 +1378,25 @@ pub async fn delete_library(
     // outlive it (a reimport reuses them) — their call, 2026-10-20.
     forget_fingerprints: Option<bool>,
 ) -> Result<(), String> {
+    delete_library_inner(&state, &library_id, forget_fingerprints == Some(true)).await
+}
+
+/// Delete a library and everything of it — shared with removing a media
+/// server, which takes the libraries made from it along. (A server
+/// library's sign-in belongs to its server, so nothing of it goes here.)
+pub(crate) async fn delete_library_inner(
+    state: &AppState,
+    library_id: &str,
+    forget_fingerprints: bool,
+) -> Result<(), String> {
     // Background work on this library stops first: the pass, if it's on
     // this library, and every registered job (artist images, prefetches).
     // Each polls its flag per item, so they end at their next step instead
     // of walking a snapshot of rows the cascade below deletes — the image
     // job used to keep asking Wikidata for every artist of a gone library.
-    crate::music_mb::cancel_pass_for_library(&library_id);
-    crate::jobs::cancel_for_library(&library_id);
-    let cache_dir = state.app_data_dir.join("cache").join(&library_id);
+    crate::music_mb::cancel_pass_for_library(library_id);
+    crate::jobs::cancel_for_library(library_id);
+    let cache_dir = state.app_data_dir.join("cache").join(library_id);
     if cache_dir.exists() {
         std::fs::remove_dir_all(&cache_dir).map_err(|e| {
             format!("Could not delete library cache: {}", e)
@@ -1302,7 +1457,7 @@ pub async fn delete_library(
     // After the cascade, the library's tracks are gone — its prints are
     // "unused" now, along with any other orphans (vanished or re-encoded
     // files, earlier deletes), and one sweep takes them all.
-    if forget_fingerprints == Some(true) {
+    if forget_fingerprints {
         crate::acoustid::forget_unused(&state.app_db).await?;
     }
 
@@ -1349,9 +1504,6 @@ pub async fn get_entries(
         Some("show") => Some("show"),
         Some("collection") => Some("collection"),
         Some("album") => Some("album"),
-        // Sound albums (the Sounds node) — same shape as "album" with the
-        // sound marker flipped.
-        Some("sound") => Some("sound"),
         Some(other) => return Err(format!("Invalid entry_type_filter: {}", other)),
     };
 
@@ -1632,17 +1784,11 @@ pub async fn get_entries(
             // release it is — artist name rides collection_display as the card
             // subtitle. Its sort mode lives in a settings key (a music
             // library's default_sort_mode belongs to the Artists view).
-            if validated_type == Some("album") || validated_type == Some("sound") {
-                let sounds = validated_type == Some("sound");
-                let sort_key = if sounds {
-                    format!("music_sounds_sort_mode:{library_id}")
-                } else {
-                    format!("music_albums_sort_mode:{library_id}")
-                };
+            if validated_type == Some("album") {
                 let sort_mode: String = sqlx::query_as::<_, (String,)>(
                     "SELECT value FROM settings WHERE key = ?",
                 )
-                .bind(sort_key)
+                .bind(format!("music_albums_sort_mode:{library_id}"))
                 .fetch_optional(&state.app_db)
                 .await
                 .map_err(|e| e.to_string())?
@@ -1657,18 +1803,15 @@ pub async fn get_entries(
                     "date-desc" => "ORDER BY (al.release_date IS NULL OR al.release_date = '') DESC, al.release_date DESC, al.sort_title COLLATE NOCASE ASC",
                     _ => "ORDER BY al.sort_title COLLATE NOCASE ASC",
                 };
-                let marker = if sounds {
-                    "AND EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = al.id)"
-                } else {
-                    "AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = al.id)"
-                };
+                // Never a sound-marked container: sounds have no albums.
                 let query_str = format!(
                     "SELECT al.id, al.title, al.release_date, al.folder_path, al.selected_cover \
                      FROM album al \
                      JOIN media_entry me ON me.id = al.id \
                      WHERE me.library_id = ? \
                        AND NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = al.id) \
-                       {marker} {order_clause}"
+                       AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = al.id) \
+                       {order_clause}"
                 );
                 let rows: Vec<(i64, String, Option<String>, String, Option<String>)> =
                     sqlx::query_as(&query_str)
@@ -1745,28 +1888,19 @@ pub async fn get_entries(
                     .collect();
                 // Loose-track count rides along so the header button renders
                 // in the same commit as the grid.
-                let loose_marker = if sounds {
-                    "AND EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = me.parent_id)"
-                } else {
-                    "AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = me.parent_id)"
-                };
-                let (loose_count,): (i64,) = sqlx::query_as(&format!(
+                let (loose_count,): (i64,) = sqlx::query_as(
                     "SELECT COUNT(*) FROM track t \
                      JOIN media_entry me ON me.id = t.id \
                      JOIN loose_album la ON la.album_id = me.parent_id \
-                     WHERE me.library_id = ? {loose_marker}",
-                ))
+                     WHERE me.library_id = ? \
+                       AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = me.parent_id)",
+                )
                 .bind(&library_id)
                 .fetch_one(&state.app_db)
                 .await
                 .map_err(|e| e.to_string())?;
-                // The shape hints ride along for the Albums page (not the
-                // Sounds page — virtual collections have no tag shape).
-                let shape_hints = if sounds {
-                    None
-                } else {
-                    Some(crate::music_shape::lite_hints(&state.app_db, &library_id).await?)
-                };
+                // The shape hints ride along for the Albums page.
+                let shape_hints = Some(crate::music_shape::lite_hints(&state.app_db, &library_id).await?);
                 return Ok(EntriesResponse {
                     entries,
                     sort_mode,
@@ -5224,10 +5358,11 @@ pub struct PlaylistSummary {
     pub title: String,
     pub selected_cover: Option<String>,
     pub covers: Vec<String>,
-    /// Aggregate movie/show counts + year range across the whole playlist (links
-    /// at the root and nested in groupings) for the card subtitle.
+    /// Aggregate movie/episode/track counts + year range across the whole
+    /// playlist (links at the root and nested in groupings) for the card subtitle.
     pub movie_count: i64,
-    pub show_count: i64,
+    pub episode_count: i64,
+    pub track_count: i64,
     /// Nested collections (recursive). With the link counts this decides whether
     /// deleting the playlist needs a confirmation (empty ones just go).
     pub collection_count: i64,
@@ -5278,11 +5413,12 @@ pub async fn get_playlists(
         ) \
         SELECT \
             COALESCE(SUM(CASE WHEN met.name = 'movie' THEN 1 ELSE 0 END), 0), \
-            COALESCE(SUM(CASE WHEN met.name = 'show' THEN 1 ELSE 0 END), 0), \
+            COALESCE(SUM(CASE WHEN ml.target_episode_id IS NOT NULL THEN 1 ELSE 0 END), 0), \
+            COALESCE(SUM(CASE WHEN met.name = 'track' THEN 1 ELSE 0 END), 0), \
             (SELECT COUNT(*) FROM pcs) \
         FROM media_link ml \
-        JOIN media_entry me ON me.id = ml.target_entry_id \
-        JOIN media_entry_type met ON me.entry_type_id = met.id \
+        LEFT JOIN media_entry me ON me.id = ml.target_entry_id \
+        LEFT JOIN media_entry_type met ON me.entry_type_id = met.id \
         WHERE ml.parent_playlist_id = ? OR ml.parent_collection_id IN (SELECT id FROM pcs)";
     let range_sql = "WITH RECURSIVE pcs(id) AS ( \
             SELECT id FROM media_playlist_collection WHERE parent_playlist_id = ? \
@@ -5290,7 +5426,7 @@ pub async fn get_playlists(
             SELECT mpc.id FROM media_playlist_collection mpc JOIN pcs ON mpc.parent_collection_id = pcs.id \
         ), \
         targets AS ( \
-            SELECT ml.target_entry_id AS tid FROM media_link ml \
+            SELECT ml.target_entry_id AS tid, ml.target_episode_id AS eid FROM media_link ml \
             WHERE ml.parent_playlist_id = ? OR ml.parent_collection_id IN (SELECT id FROM pcs) \
         ) \
         SELECT MIN(yr), MAX(yr) FROM ( \
@@ -5298,15 +5434,14 @@ pub async fn get_playlists(
               WHERE m.id IN (SELECT tid FROM targets) AND m.release_date IS NOT NULL \
             UNION ALL \
             SELECT SUBSTR(e.release_date, 1, 4) AS yr FROM episode e \
-              JOIN season s ON e.season_id = s.id \
-              WHERE s.show_id IN (SELECT tid FROM targets) AND e.release_date IS NOT NULL \
+              WHERE e.id IN (SELECT eid FROM targets) AND e.release_date IS NOT NULL \
         )";
 
     let mut playlists = Vec::with_capacity(rows.len());
     for (id, title, selected_cover) in rows {
         let dir = playlist_covers_dir(&state.app_data_dir, "playlist", id);
         let covers = list_playlist_covers(&dir);
-        let (movie_count, show_count, collection_count): (i64, i64, i64) = sqlx::query_as(counts_sql)
+        let (movie_count, episode_count, track_count, collection_count): (i64, i64, i64, i64) = sqlx::query_as(counts_sql)
             .bind(id)
             .bind(id)
             .fetch_one(&state.app_db)
@@ -5332,7 +5467,7 @@ pub async fn get_playlists(
         .map_err(|e| e.to_string())?;
         playlists.push(PlaylistSummary {
             id, title, selected_cover, covers,
-            movie_count, show_count, collection_count, root_item_count,
+            movie_count, episode_count, track_count, collection_count, root_item_count,
             year: min_year, end_year,
         });
     }
@@ -5460,23 +5595,29 @@ pub async fn create_playlist(
     library_id: String,
     title: String,
 ) -> Result<i64, String> {
-    let sort_title = title.to_lowercase();
-    let max_order: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(sort_order), 0) FROM media_playlist WHERE library_id = ?")
-        .bind(&library_id)
-        .fetch_one(&state.app_db)
-        .await
-        .map_err(|e| e.to_string())?;
-    let result = sqlx::query(
-        "INSERT INTO media_playlist (library_id, title, sort_title, sort_order) VALUES (?, ?, ?, ?)",
-    )
-    .bind(&library_id)
-    .bind(&title)
-    .bind(&sort_title)
-    .bind(max_order.0 + 1)
-    .execute(&state.app_db)
-    .await
-    .map_err(|e| e.to_string())?;
-    let id = result.last_insert_rowid();
+    // A server library's playlist is made on the server first; the row that
+    // comes back stands for it.
+    let id = match crate::remote::create_playlist(&state.app_db, &library_id, &title).await? {
+        Some(id) => id,
+        None => {
+            let sort_title = title.to_lowercase();
+            let max_order: (i64,) =
+                sqlx::query_as("SELECT COALESCE(MAX(sort_order), 0) FROM media_playlist WHERE library_id = ?")
+                    .bind(&library_id)
+                    .fetch_one(&state.app_db)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            sqlx::query("INSERT INTO media_playlist (library_id, title, sort_title, sort_order) VALUES (?, ?, ?, ?)")
+                .bind(&library_id)
+                .bind(&title)
+                .bind(&sort_title)
+                .bind(max_order.0 + 1)
+                .execute(&state.app_db)
+                .await
+                .map_err(|e| e.to_string())?
+                .last_insert_rowid()
+        }
+    };
     // A newborn playlist must start coverless: after a database reset (fresh
     // autoincrement ids, surviving app-data) a cover folder for this id can
     // still exist on disk — without this, the new playlist adopts a previous
@@ -5493,6 +5634,9 @@ pub async fn delete_playlist(
     state: tauri::State<'_, AppState>,
     playlist_id: i64,
 ) -> Result<(), String> {
+    // A server library's playlist is deleted on the server first; if that
+    // fails, it stays here too.
+    crate::remote::delete_playlist(&state.app_db, playlist_id).await?;
     // Collect every nested collection id before the cascade delete removes them, so we
     // can also wipe their on-disk cover directories (the DB cascade doesn't touch disk).
     let descendant_ids: Vec<(i64,)> = sqlx::query_as(
@@ -5538,6 +5682,8 @@ pub async fn rename_playlist(
     playlist_id: i64,
     new_title: String,
 ) -> Result<(), String> {
+    // A server library's playlist is renamed on the server first.
+    crate::remote::rename_playlist(&state.app_db, playlist_id, &new_title).await?;
     sqlx::query("UPDATE media_playlist SET title = ?, sort_title = LOWER(?) WHERE id = ?")
         .bind(&new_title)
         .bind(&new_title)
@@ -5610,6 +5756,9 @@ pub async fn create_playlist_collection(
     if parent_playlist_id.is_some() == parent_collection_id.is_some() {
         return Err("Exactly one of parent_playlist_id or parent_collection_id must be set".to_string());
     }
+    if let Some(pid) = parent_playlist_id {
+        crate::remote::refuse_playlist_folders(&state.app_db, pid).await?;
+    }
     let sort_title = title.to_lowercase();
     let max_order: (i64,) = sqlx::query_as(
         "SELECT COALESCE(MAX(sort_order), 0) FROM media_playlist_collection \
@@ -5641,96 +5790,255 @@ pub async fn create_playlist_collection(
     Ok(id)
 }
 
-#[tauri::command]
-pub async fn add_media_link(
-    state: tauri::State<'_, AppState>,
-    target_entry_id: i64,
-    parent_playlist_id: Option<i64>,
-    parent_collection_id: Option<i64>,
-) -> Result<i64, String> {
-    if parent_playlist_id.is_some() == parent_collection_id.is_some() {
-        return Err("Exactly one of parent_playlist_id or parent_collection_id must be set".to_string());
-    }
+/// What "Add to playlist" was asked to add. A playlist holds movies,
+/// episodes and tracks, each as its own item; a SEASON or a SHOW stands
+/// for its episodes as they are right now, in play order (episodes that
+/// arrive later don't join). An entry that is a show reads the same way.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum PlaylistTarget {
+    Entry { id: i64 },
+    Episode { id: i64 },
+    Season { id: i64 },
+    Show { id: i64 },
+}
 
-    // Cross-library linking is rejected in v1: the target entry must live in the same library
-    // as the parent playlist. Resolve the playlist's library_id from whichever parent is set.
-    // Collections are also rejected — only leaf media (movie/show/track) can be linked into playlists.
-    let target_row: Option<(String, String)> = sqlx::query_as(
-        "SELECT library_id, entry_type FROM media_entry_full WHERE id = ?",
+/// "S2 E5" for an episode in a list that mixes shows and movies; "S2 E5–6"
+/// for a file covering two; whatever part is known when the rest isn't.
+fn episode_label(season: Option<i64>, number: Option<i64>, number_end: Option<i64>) -> String {
+    let episode = match (number, number_end) {
+        (Some(n), Some(end)) if end > n => format!("E{n}–{end}"),
+        (Some(n), _) => format!("E{n}"),
+        (None, _) => String::new(),
+    };
+    match (season, episode.is_empty()) {
+        (Some(s), false) => format!("S{s} {episode}"),
+        (Some(s), true) => format!("S{s}"),
+        (None, _) => episode,
+    }
+}
+
+/// A show's episodes in play order: seasons by number with specials last,
+/// then episodes by number (two files for one episode keep their order).
+const SHOW_EPISODE_ORDER: &str = "s.season_number IS NULL, s.season_number = 0, s.season_number, \
+     e.episode_number IS NULL, e.episode_number, e.sort_order";
+
+/// The items a request stands for, in the order asked, every one checked
+/// to belong to `library_id` (a playlist holds only its own library's).
+async fn resolve_playlist_targets(
+    pool: &SqlitePool,
+    library_id: &str,
+    targets: &[PlaylistTarget],
+) -> Result<Vec<crate::remote::LinkTarget>, String> {
+    use crate::remote::LinkTarget;
+    let other_library = || "A playlist holds only its own library's movies, episodes and tracks.".to_string();
+    let show_episodes = |show_id: i64| async move {
+        sqlx::query_scalar::<_, i64>(&format!(
+            "SELECT e.id FROM episode e JOIN season s ON e.season_id = s.id \
+             WHERE s.show_id = ? ORDER BY {SHOW_EPISODE_ORDER}"
+        ))
+        .bind(show_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())
+    };
+    let mut out: Vec<LinkTarget> = Vec::new();
+    for target in targets {
+        match *target {
+            PlaylistTarget::Entry { id } | PlaylistTarget::Show { id } => {
+                let row: Option<(String, String)> =
+                    sqlx::query_as("SELECT library_id, entry_type FROM media_entry_full WHERE id = ?")
+                        .bind(id)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                let (lib, kind) = row.ok_or("That item is no longer in the library.")?;
+                if lib != library_id {
+                    return Err(other_library());
+                }
+                match kind.as_str() {
+                    "movie" | "track" => out.push(LinkTarget::Entry(id)),
+                    "show" => out.extend(show_episodes(id).await?.into_iter().map(LinkTarget::Episode)),
+                    other => return Err(format!("A {other} can't go in a playlist — movies, episodes and tracks can.")),
+                }
+            }
+            PlaylistTarget::Season { id } => {
+                let lib: Option<String> = sqlx::query_scalar(
+                    "SELECT me.library_id FROM season s JOIN media_entry me ON me.id = s.show_id WHERE s.id = ?",
+                )
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+                if lib.ok_or("That season is no longer in the library.")? != library_id {
+                    return Err(other_library());
+                }
+                let episodes: Vec<i64> = sqlx::query_scalar(
+                    "SELECT e.id FROM episode e WHERE e.season_id = ? \
+                     ORDER BY e.episode_number IS NULL, e.episode_number, e.sort_order",
+                )
+                .bind(id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+                out.extend(episodes.into_iter().map(LinkTarget::Episode));
+            }
+            PlaylistTarget::Episode { id } => {
+                let lib: Option<String> = sqlx::query_scalar(
+                    "SELECT me.library_id FROM episode e JOIN season s ON s.id = e.season_id \
+                     JOIN media_entry me ON me.id = s.show_id WHERE e.id = ?",
+                )
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+                if lib.ok_or("That episode is no longer in the library.")? != library_id {
+                    return Err(other_library());
+                }
+                out.push(LinkTarget::Episode(id));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("There is nothing to add: it has no episodes.".to_string());
+    }
+    Ok(out)
+}
+
+/// Everything a playlist holds, anywhere in it (its folders included).
+async fn playlist_held(
+    pool: &SqlitePool,
+    playlist_id: i64,
+) -> Result<std::collections::HashSet<crate::remote::LinkTarget>, String> {
+    let rows: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
+        "WITH RECURSIVE descendants(id) AS ( \
+            SELECT id FROM media_playlist_collection WHERE parent_playlist_id = ? \
+            UNION ALL \
+            SELECT c.id FROM media_playlist_collection c \
+              JOIN descendants d ON c.parent_collection_id = d.id \
+         ) \
+         SELECT target_entry_id, target_episode_id FROM media_link \
+          WHERE parent_playlist_id = ? OR parent_collection_id IN (SELECT id FROM descendants)",
     )
-    .bind(target_entry_id)
-    .fetch_optional(&state.app_db)
+    .bind(playlist_id)
+    .bind(playlist_id)
+    .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let (target_lib, target_type) = target_row.ok_or("Target media entry not found")?;
-    if target_type != "movie" && target_type != "show" && target_type != "track" {
-        return Err(format!("Cannot add {target_type} to a playlist — only movies, shows, and tracks can be linked"));
-    }
+    Ok(rows
+        .into_iter()
+        .filter_map(|(entry, episode)| match (entry, episode) {
+            (Some(id), None) => Some(crate::remote::LinkTarget::Entry(id)),
+            (None, Some(id)) => Some(crate::remote::LinkTarget::Episode(id)),
+            _ => None,
+        })
+        .collect())
+}
 
-    let parent_lib: Option<(String,)> = if let Some(pid) = parent_playlist_id {
-        sqlx::query_as("SELECT library_id FROM media_playlist WHERE id = ?")
-            .bind(pid)
-            .fetch_optional(&state.app_db)
-            .await
-            .map_err(|e| e.to_string())?
-    } else if let Some(cid) = parent_collection_id {
-        // Walk up the collection chain until we hit a parent playlist, then take its library.
-        sqlx::query_as(
-            "WITH RECURSIVE up(pl_id, pc_id) AS ( \
-               SELECT parent_playlist_id, parent_collection_id FROM media_playlist_collection WHERE id = ? \
-               UNION ALL \
-               SELECT c.parent_playlist_id, c.parent_collection_id \
-                 FROM media_playlist_collection c JOIN up ON c.id = up.pc_id \
-             ) \
-             SELECT library_id FROM media_playlist WHERE id = (SELECT pl_id FROM up WHERE pl_id IS NOT NULL LIMIT 1)",
-        )
-        .bind(cid)
-        .fetch_optional(&state.app_db)
+async fn playlist_library(pool: &SqlitePool, playlist_id: i64) -> Result<String, String> {
+    sqlx::query_scalar::<_, String>("SELECT library_id FROM media_playlist WHERE id = ?")
+        .bind(playlist_id)
+        .fetch_optional(pool)
         .await
         .map_err(|e| e.to_string())?
-    } else {
-        None
-    };
-    let parent_lib = parent_lib.ok_or("Parent playlist not found")?.0;
+        .ok_or_else(|| "That playlist no longer exists.".to_string())
+}
 
-    if target_lib != parent_lib {
-        return Err("Cross-library linking is not supported in this version".to_string());
+/// What became of an "Add to playlist".
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PlaylistAddReport {
+    /// How many items the request stood for (a show counts its episodes).
+    pub asked: usize,
+    /// How many the playlist gained.
+    pub added: usize,
+    /// How many were left out because the playlist already held them.
+    pub skipped: usize,
+}
+
+/// Add items to the end of a playlist, in the order asked.
+///
+/// `repeats` = add what the playlist already holds a second time (the
+/// person said "add anyway"). Without it those are left out. A Jellyfin
+/// library's playlist never takes a repeat — that server keeps one of
+/// each. Any server library's playlist takes the items on the server
+/// first; the copy here then follows what the server holds.
+#[tauri::command]
+pub async fn add_playlist_items(
+    state: tauri::State<'_, AppState>,
+    playlist_id: i64,
+    targets: Vec<PlaylistTarget>,
+    repeats: bool,
+) -> Result<PlaylistAddReport, String> {
+    add_playlist_targets(&state.app_db, playlist_id, &targets, repeats).await
+}
+
+pub(crate) async fn add_playlist_targets(
+    pool: &SqlitePool,
+    playlist_id: i64,
+    targets: &[PlaylistTarget],
+    repeats: bool,
+) -> Result<PlaylistAddReport, String> {
+    use crate::remote::LinkTarget;
+    let library_id = playlist_library(pool, playlist_id).await?;
+    let resolved = resolve_playlist_targets(pool, &library_id, targets).await?;
+    let asked = resolved.len();
+    let one_of_each = crate::remote::keeps_one_of_each(pool, playlist_id).await?;
+
+    let adding: Vec<LinkTarget> = if repeats && !one_of_each {
+        resolved
+    } else {
+        let mut seen = playlist_held(pool, playlist_id).await?;
+        resolved.into_iter().filter(|t| seen.insert(*t)).collect()
+    };
+    let skipped = asked - adding.len();
+    if adding.is_empty() {
+        return Ok(PlaylistAddReport { asked, added: 0, skipped });
     }
 
-    let max_order: (i64,) = sqlx::query_as(
-        "SELECT COALESCE(MAX(sort_order), 0) FROM media_link \
-         WHERE parent_playlist_id IS ? AND parent_collection_id IS ?",
-    )
-    .bind(parent_playlist_id)
-    .bind(parent_collection_id)
-    .fetch_one(&state.app_db)
-    .await
-    .map_err(|e| e.to_string())?;
-    // Seed the link's own selected_cover from the target entry's current cover so the
-    // initial render matches the library. After this the two covers are independent —
-    // cover changes in the library never touch `media_link.selected_cover`, and vice versa.
-    let target_cover: Option<(Option<String>,)> = sqlx::query_as(
-        "SELECT selected_cover FROM media_entry_full WHERE id = ?",
-    )
-    .bind(target_entry_id)
-    .fetch_optional(&state.app_db)
-    .await
-    .map_err(|e| e.to_string())?;
-    let initial_cover = target_cover.and_then(|(c,)| c);
+    if let Some(added) = crate::remote::add_to_playlist(pool, playlist_id, &adding).await? {
+        return Ok(PlaylistAddReport { asked, added, skipped });
+    }
 
-    let result = sqlx::query(
-        "INSERT INTO media_link (target_entry_id, sort_order, selected_cover, parent_playlist_id, parent_collection_id) \
-         VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(target_entry_id)
-    .bind(max_order.0 + 1)
-    .bind(&initial_cover)
-    .bind(parent_playlist_id)
-    .bind(parent_collection_id)
-    .execute(&state.app_db)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(result.last_insert_rowid())
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let (mut order,): (i64,) =
+        sqlx::query_as("SELECT COALESCE(MAX(sort_order), 0) FROM media_link WHERE parent_playlist_id = ?")
+            .bind(playlist_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    for target in &adding {
+        // A movie's or a track's link starts on the cover its entry shows
+        // now; after this the two are independent — a cover change in the
+        // library never touches the link's, and the other way round. (An
+        // episode shows its show's cover, whatever that is at the time.)
+        let cover: Option<String> = match target {
+            LinkTarget::Entry(id) => sqlx::query_scalar::<_, Option<String>>(
+                "SELECT selected_cover FROM media_entry_full WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .flatten(),
+            LinkTarget::Episode(_) => None,
+        };
+        let (entry_id, episode_id) = target.columns();
+        order += 1;
+        sqlx::query(
+            "INSERT INTO media_link (target_entry_id, target_episode_id, sort_order, selected_cover, parent_playlist_id) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(entry_id)
+        .bind(episode_id)
+        .bind(order)
+        .bind(&cover)
+        .bind(playlist_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(PlaylistAddReport { asked, added: adding.len(), skipped })
 }
 
 /// Update the per-link cover override. Only applies to playlist links — the target
@@ -5755,6 +6063,11 @@ pub async fn remove_media_link(
     state: tauri::State<'_, AppState>,
     link_id: i64,
 ) -> Result<(), String> {
+    // A server playlist's track is taken out on the server, and the copy
+    // here is then made to match what the server holds.
+    if crate::remote::remove_link(&state.app_db, link_id).await? {
+        return Ok(());
+    }
     sqlx::query("DELETE FROM media_link WHERE id = ?")
         .bind(link_id)
         .execute(&state.app_db)
@@ -5763,34 +6076,36 @@ pub async fn remove_media_link(
     Ok(())
 }
 
-/// Walk the playlist's full tree (root + every nested playlist_collection) and return
-/// true if any `media_link` anywhere inside it already targets `target_entry_id`.
-/// Used by the "Add to playlist" flow to decide whether to prompt for duplicate confirmation.
+/// How much of a request a playlist already holds.
+#[derive(Debug, Serialize)]
+pub struct PlaylistPresence {
+    /// How many items the request stands for (a show counts its episodes).
+    pub total: usize,
+    /// How many of them are already somewhere in the playlist.
+    pub present: usize,
+    /// The playlist's server keeps one of each item, so what is already
+    /// there can't be added again (`remote::keeps_one_of_each`).
+    pub one_of_each: bool,
+}
+
+/// Count how many of the items a request stands for the playlist already
+/// holds, anywhere in it. The "Add to playlist" flow asks before adding, to
+/// decide whether there is an "already there — add again?" to put.
 #[tauri::command]
-pub async fn playlist_contains_target(
+pub async fn playlist_count_present(
     state: tauri::State<'_, AppState>,
     playlist_id: i64,
-    target_entry_id: i64,
-) -> Result<bool, String> {
-    let row: Option<(i64,)> = sqlx::query_as(
-        "WITH RECURSIVE descendants(id) AS ( \
-            SELECT id FROM media_playlist_collection WHERE parent_playlist_id = ? \
-            UNION ALL \
-            SELECT c.id FROM media_playlist_collection c \
-              JOIN descendants d ON c.parent_collection_id = d.id \
-         ) \
-         SELECT 1 FROM media_link \
-          WHERE target_entry_id = ? \
-            AND (parent_playlist_id = ? OR parent_collection_id IN (SELECT id FROM descendants)) \
-          LIMIT 1",
-    )
-    .bind(playlist_id)
-    .bind(target_entry_id)
-    .bind(playlist_id)
-    .fetch_optional(&state.app_db)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(row.is_some())
+    targets: Vec<PlaylistTarget>,
+) -> Result<PlaylistPresence, String> {
+    let pool = &state.app_db;
+    let library_id = playlist_library(pool, playlist_id).await?;
+    let resolved = resolve_playlist_targets(pool, &library_id, &targets).await?;
+    let held = playlist_held(pool, playlist_id).await?;
+    Ok(PlaylistPresence {
+        total: resolved.len(),
+        present: resolved.iter().filter(|t| held.contains(t)).count(),
+        one_of_each: crate::remote::keeps_one_of_each(pool, playlist_id).await?,
+    })
 }
 
 /// Re-parent an existing media_link inside the same playlist. Exactly one of the two
@@ -5805,6 +6120,15 @@ pub async fn move_media_link(
 ) -> Result<(), String> {
     if parent_playlist_id.is_some() == parent_collection_id.is_some() {
         return Err("Exactly one of parent_playlist_id or parent_collection_id must be set".to_string());
+    }
+    // A server playlist has no folders to move a track into or out of.
+    let from: Option<(Option<i64>,)> = sqlx::query_as("SELECT parent_playlist_id FROM media_link WHERE id = ?")
+        .bind(link_id)
+        .fetch_optional(&state.app_db)
+        .await
+        .map_err(|e| e.to_string())?;
+    for pid in [from.and_then(|(p,)| p), parent_playlist_id].into_iter().flatten() {
+        crate::remote::refuse_playlist_folders(&state.app_db, pid).await?;
     }
     let max_order: (i64,) = sqlx::query_as(
         "SELECT COALESCE(MAX(sort_order), 0) FROM media_link \
@@ -6314,6 +6638,20 @@ pub async fn update_playlist_sort_order(
     parent_collection_id: Option<i64>,
     items: Vec<PlaylistSortItem>,
 ) -> Result<(), String> {
+    // A server playlist's order is the server's: the new order is made
+    // there, and the copy here follows what the server then holds.
+    if let (Some(pid), None) = (playlist_id, parent_collection_id) {
+        let links: Vec<i64> = items
+            .iter()
+            .filter_map(|item| match item {
+                PlaylistSortItem::Link { id } => Some(*id),
+                PlaylistSortItem::Collection { .. } => None,
+            })
+            .collect();
+        if crate::remote::reorder_playlist(&state.app_db, pid, &links).await? {
+            return Ok(());
+        }
+    }
     for (i, item) in items.iter().enumerate() {
         match item {
             PlaylistSortItem::Link { id } => {
@@ -6530,6 +6868,71 @@ pub async fn get_playlist_contents(
         items.push((sort_order, sort_title.unwrap_or_default(), sort_date, entry));
     }
 
+    // ── Episode links at this level ──
+    // An episode is its own playlist item (a show goes in as its episodes).
+    // It rides in a MediaEntry shaped for the list: `id` is the EPISODE's,
+    // `entry_type` "episode", `parent_id` its show's entry, the show's name
+    // in `collection_display` and "S2 E5" in `season_display`; the cover
+    // pool and pick are the show's (or the link's own pick).
+    let episode_rows: Vec<(
+        i64, i64, i64,
+        String, Option<String>, String, i64, String, Option<String>, Option<String>,
+        Option<i64>, Option<i64>, Option<i64>,
+    )> = sqlx::query_as(
+        "SELECT ml.id, ml.sort_order, e.id, \
+                e.title, e.release_date, COALESCE(mef.folder_path, '') as folder_path, \
+                mef.id as show_id, mef.title as show_title, \
+                COALESCE(ml.selected_cover, mef.selected_cover) as selected_cover, \
+                mef.sort_title as show_sort_title, \
+                s.season_number, e.episode_number, e.episode_number_end \
+         FROM media_link ml \
+         JOIN episode e ON e.id = ml.target_episode_id \
+         JOIN season s ON s.id = e.season_id \
+         JOIN media_entry_full mef ON mef.id = s.show_id \
+         WHERE (ml.parent_playlist_id IS ? AND ml.parent_collection_id IS ?)",
+    )
+    .bind(if parent_collection_id.is_none() { Some(playlist_id) } else { None })
+    .bind(parent_collection_id)
+    .fetch_all(&state.app_db)
+    .await
+    .map_err(|e| e.to_string())?;
+    for (link_id, sort_order, id, title, release_date, folder_path, show_id, show_title, selected_cover, show_sort_title, season, number, number_end) in episode_rows {
+        let covers = covers_map.get(&folder_path).cloned().unwrap_or_default();
+        let label = episode_label(season, number, number_end);
+        // Alphabetical order keeps a show's episodes together, in play order.
+        let sort_title = format!(
+            "{} {:05} {:05} {}",
+            show_sort_title.unwrap_or_else(|| show_title.to_lowercase()),
+            season.unwrap_or(99_999),
+            number.unwrap_or(99_999),
+            title.to_lowercase()
+        );
+        let entry = MediaEntry {
+            id,
+            title,
+            year: release_date.as_deref().map(|d| d[..d.len().min(4)].to_string()),
+            end_year: None,
+            folder_path,
+            parent_id: Some(show_id),
+            entry_type: "episode".to_string(),
+            covers,
+            selected_cover,
+            child_count: 0,
+            season_display: (!label.is_empty()).then_some(label),
+            collection_display: Some(show_title),
+            role_display: None,
+            tmdb_id: None,
+            link_id: Some(link_id),
+            interactive: false,
+            watched: false,
+            watch_progress: None,
+            unwatched: false,
+            has_progress: false,
+            sort_date: None, release_count: None, mb_state: None,
+        };
+        items.push((sort_order, sort_title, release_date, entry));
+    }
+
     for (id, title, selected_cover, sort_order, sort_title) in collection_rows {
         // Count children (links + sub-collections) for display.
         let child_count: (i64,) = sqlx::query_as(
@@ -6543,10 +6946,11 @@ pub async fn get_playlist_contents(
         .await
         .map_err(|e| e.to_string())?;
 
-        // Aggregate movie/show counts + year range over this grouping's links
-        // (recursing through nested groupings) for the "N movies and M shows ·
-        // 2008–2014" subtitle — mirrors how library collections summarize.
-        let (movie_count, show_count): (i64, i64) = sqlx::query_as(
+        // Aggregate movie/episode counts + year range over this grouping's
+        // links (recursing through nested groupings) for the "N movies and M
+        // episodes · 2008–2014" subtitle — mirrors how library collections
+        // summarize.
+        let (movie_count, episode_count): (i64, i64) = sqlx::query_as(
             "WITH RECURSIVE pc_descendants(id) AS ( \
                 SELECT ? \
                 UNION ALL \
@@ -6554,10 +6958,10 @@ pub async fn get_playlist_contents(
              ) \
              SELECT \
                 COALESCE(SUM(CASE WHEN met.name = 'movie' THEN 1 ELSE 0 END), 0), \
-                COALESCE(SUM(CASE WHEN met.name = 'show' THEN 1 ELSE 0 END), 0) \
+                COALESCE(SUM(CASE WHEN ml.target_episode_id IS NOT NULL THEN 1 ELSE 0 END), 0) \
              FROM media_link ml \
-             JOIN media_entry me ON me.id = ml.target_entry_id \
-             JOIN media_entry_type met ON me.entry_type_id = met.id \
+             LEFT JOIN media_entry me ON me.id = ml.target_entry_id \
+             LEFT JOIN media_entry_type met ON me.entry_type_id = met.id \
              WHERE ml.parent_collection_id IN (SELECT id FROM pc_descendants)",
         )
         .bind(id)
@@ -6574,7 +6978,7 @@ pub async fn get_playlist_contents(
                 SELECT mpc.id FROM media_playlist_collection mpc JOIN pc_descendants d ON mpc.parent_collection_id = d.id \
              ), \
              targets AS ( \
-                SELECT ml.target_entry_id AS tid FROM media_link ml \
+                SELECT ml.target_entry_id AS tid, ml.target_episode_id AS eid FROM media_link ml \
                   WHERE ml.parent_collection_id IN (SELECT id FROM pc_descendants) \
              ) \
              SELECT MIN(dt), MAX(dt) FROM ( \
@@ -6582,8 +6986,7 @@ pub async fn get_playlist_contents(
                   WHERE m.id IN (SELECT tid FROM targets) AND m.release_date IS NOT NULL \
                 UNION ALL \
                 SELECT e.release_date AS dt FROM episode e \
-                  JOIN season s ON e.season_id = s.id \
-                  WHERE s.show_id IN (SELECT tid FROM targets) AND e.release_date IS NOT NULL \
+                  WHERE e.id IN (SELECT eid FROM targets) AND e.release_date IS NOT NULL \
              )",
         )
         .bind(id)
@@ -6598,8 +7001,8 @@ pub async fn get_playlist_contents(
             if movie_count > 0 {
                 parts.push(if movie_count == 1 { "1 movie".to_string() } else { format!("{movie_count} movies") });
             }
-            if show_count > 0 {
-                parts.push(if show_count == 1 { "1 show".to_string() } else { format!("{show_count} shows") });
+            if episode_count > 0 {
+                parts.push(if episode_count == 1 { "1 episode".to_string() } else { format!("{episode_count} episodes") });
             }
             // An empty grouping reads "empty" rather than showing no subtitle.
             Some(if parts.is_empty() { "empty".to_string() } else { parts.join(" and ") })
@@ -6802,6 +7205,11 @@ pub async fn get_movie_file_path(
     library_id: String,
     entry_id: i64,
 ) -> Result<String, String> {
+    // A server library's movie has no file here: what plays it is the
+    // locator of its server item (the player turns that into the stream).
+    if crate::remote::is_remote(&state.app_db, &library_id).await {
+        return crate::remote_video::movie_locator(&state.app_db, &library_id, entry_id).await;
+    }
     let (_, video, _) = movie_playback_info(&state.app_db, &library_id, entry_id).await?;
     Ok(video.to_string_lossy().into_owned())
 }
@@ -7377,6 +7785,10 @@ pub async fn get_episode_file_path(
 
 
     let file_path = ep_row.ok_or("Episode not found")?.0;
+    // A server library's episode: its path IS what plays it (a locator).
+    if crate::remote::is_locator(&file_path) {
+        return Ok(file_path);
+    }
 
     let mut full_path: Option<PathBuf> = None;
     for p in &lib_paths {
@@ -7893,8 +8305,9 @@ pub async fn delete_entry(
     Ok(())
 }
 
-/// The library's source folders with their EFFECTIVE kinds — music bases
-/// flagged in sound_path report as "sounds" (the Manage Folders dialog view).
+/// The library's source folders with their EFFECTIVE kinds — a Sounds
+/// library's bases (flagged in sound_path) report as "sounds" (the Manage
+/// Folders dialog view).
 #[tauri::command]
 pub async fn get_library_folders(
     state: tauri::State<'_, AppState>,
@@ -7929,8 +8342,8 @@ pub async fn get_library_folders(
         .collect())
 }
 
-/// Append typed source folders to an existing library — music/sounds kinds
-/// for music libraries (sounds folders store as kind='music' plus a
+/// Append typed source folders to an existing library — music for a music
+/// library, sounds for a Sounds library (stored as kind='music' plus a
 /// sound_path row, same encoding create_library uses), movie/show for video.
 /// The caller triggers a rescan afterwards; new folders contribute nothing
 /// until it runs.
@@ -7944,9 +8357,11 @@ pub async fn add_library_paths(
         return Err("At least one folder is required".to_string());
     }
     let (format, existing, _default_sort_mode) = get_library_meta(&state.app_db, &library_id).await?;
+    let sounds_only = library_is_sounds(&state.app_db, &library_id).await?;
     for lp in &paths {
         let ok = match format.as_str() {
-            "music" => matches!(lp.kind.as_str(), "music" | "sounds"),
+            "music" if sounds_only => lp.kind == "sounds",
+            "music" => lp.kind == "music",
             "video" => matches!(lp.kind.as_str(), "movie" | "show"),
             _ => false,
         };
@@ -8036,6 +8451,7 @@ pub async fn rescan_library(
 ) -> Result<Vec<String>, String> {
     crate::music_mb::ensure_not_matching(&state.app_db, &library_id).await?;
     let (format, lib_paths, _default_sort_mode) = get_library_meta(&state.app_db, &library_id).await?;
+    let remote = crate::remote::is_remote(&state.app_db, &library_id).await;
 
     let cache_base = state.app_data_dir.join("cache").join(&library_id);
     std::fs::create_dir_all(&cache_base).map_err(|e| e.to_string())?;
@@ -8056,6 +8472,13 @@ pub async fn rescan_library(
     // longer aborts the whole rescan — it's logged here and surfaced to the user.
     let rescan_result: Result<Vec<String>, String> = async {
         match format.as_str() {
+            "video" if remote => {
+                // A server library refreshes from its server: the same sync
+                // that built it, reconciling over what is already here. Its
+                // notes (what the server holds that was left out) go back
+                // to the caller like a file rescan's warnings.
+                crate::remote::sync_library(&app, &state.app_db, &library_id, &cache_base, &cancel).await
+            }
             "video" => {
                 // Video rescan classifies by each folder's movie/show tag, so pull the typed paths.
                 let typed = get_library_typed_paths(&state.app_db, &library_id).await?;
@@ -8064,6 +8487,11 @@ pub async fn rescan_library(
                     .map(|lp| (PathBuf::from(&lp.path), if lp.kind == "show" { ScanKind::Show } else { ScanKind::Movie }))
                     .collect();
                 rescan_video_library(&app, &state.app_db, &library_id, &typed_bases, &cache_base).await
+            }
+            "music" if remote => {
+                let lock = crate::music_edit::scan_lock(&library_id);
+                let _guard = lock.lock().await;
+                crate::remote::sync_library(&app, &state.app_db, &library_id, &cache_base, &cancel).await
             }
             "music" => {
                 // Sounds-typed bases (sound_path rows) sound-mark everything they yield.
@@ -8099,7 +8527,7 @@ pub async fn rescan_library(
 
     emit_scan_state(&app, &library_id, &lib_name, &format, false, if rescan_result.is_ok() { "finished" } else { "failed" });
     // Files the rescan brought in get their fingerprints (see create).
-    if rescan_result.is_ok() && format == "music" {
+    if rescan_result.is_ok() && format == "music" && !remote {
         crate::acoustid::start_after_scan(&app, state.app_db.clone(), library_id.clone());
     }
     rescan_result
@@ -8207,8 +8635,7 @@ async fn rescan_video_library(
     use std::collections::{HashSet, HashMap};
 
     // Collected per-item failures (skipped episodes/seasons/shows). Isolating
-    // failures here means one bad file (e.g. a duplicate episode number) no
-    // longer aborts the entire rescan.
+    // failures here means one bad file no longer aborts the entire rescan.
     let mut warnings: Vec<String> = Vec::new();
 
     // Get entry_type_id mappings
@@ -8489,8 +8916,11 @@ async fn rescan_video_library(
         .filter(|(_, p, _, _)| surviving_paths.contains(p))
         .map(|(id, p, _, _)| (*id, p.clone()))
         .collect();
+    // Each step from here on says what it is doing: the screen used to sit
+    // on the last new folder's name through all of them.
     for (entry_id, rel_path) in &existing_entries {
         if let Some(base) = path_to_base.get(rel_path) {
+            emit_scan_progress(app, library_id, &format!("Checking artwork and extras — {rel_path}"));
             let res: Result<(), String> = async {
                 sync_entry_images(pool, library_id, cache_base, base, rel_path).await?;
                 sync_extras_for_entry(pool, *entry_id, base, rel_path)
@@ -8520,9 +8950,10 @@ async fn rescan_video_library(
     for (show_id, show_rel) in &all_shows {
         // Each show's season/episode sync is isolated: structural failures (can't
         // resolve/read the show folder, can't query its seasons) skip just this
-        // show; a bad season skips that season; a bad episode file (e.g. a
-        // duplicate (season,episode_number)) skips that one file. Everything else
+        // show; a bad season skips that season; a bad episode file skips that
+        // one file. Everything else
         // still syncs. Warnings bubble up to the user.
+        emit_scan_progress(app, library_id, &format!("Checking episodes — {show_rel}"));
         let show_res: Result<Vec<String>, String> = async {
             let mut w: Vec<String> = Vec::new();
 
@@ -8805,9 +9236,10 @@ async fn rescan_video_library(
                             .map_err(|e| e.to_string())?;
                     let sort_order = max_order.map(|(v,)| v + 1).unwrap_or(0);
 
-                    // THE fix: a duplicate (season_id, episode_number) — or any
-                    // other insert failure — skips just this file with a warning
-                    // instead of `?`-aborting the entire rescan.
+                    // An insert failure skips just this file with a warning
+                    // instead of `?`-aborting the entire rescan. (Two files that
+                    // parse to one episode number are both kept: a number isn't
+                    // unique in its season since schema epoch 2.)
                     if let Err(e) = sqlx::query(
                         "INSERT INTO episode (season_id, title, episode_number, episode_number_end, file_path, sort_order) VALUES (?, ?, ?, ?, ?, ?)",
                     )
@@ -8838,6 +9270,7 @@ async fn rescan_video_library(
     // the NEXT rescan can recognise anything that moves. Gated on
     // (size, mtime), so a settled library reads no files at all here.
     let bases: Vec<PathBuf> = base_paths.iter().map(|(b, _)| b.clone()).collect();
+    emit_scan_progress(app, library_id, "Finishing up — checking for changed files");
     if let Err(e) = refresh_video_fingerprints(app, pool, library_id, &bases).await {
         warnings.push(format!("Content fingerprints skipped: {e}"));
     }
@@ -9458,9 +9891,9 @@ async fn scan_video_dir(
                     .to_string_lossy()
                     .to_string();
 
-                // Non-fatal: a duplicate (season_id, episode_number) — e.g. two
-                // files that parse to the same SxxExx — skips just that file and
-                // logs it, instead of aborting the whole library creation.
+                // Non-fatal: a failed insert skips just that file and logs it,
+                // instead of aborting the whole library creation. (Two files
+                // that parse to the same SxxExx are both kept.)
                 if let Err(e) = sqlx::query(
                     "INSERT INTO episode (season_id, title, episode_number, episode_number_end, file_path, sort_order) VALUES (?, ?, ?, ?, ?, ?)",
                 )

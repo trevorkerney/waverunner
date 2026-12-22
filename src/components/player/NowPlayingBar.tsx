@@ -4,6 +4,7 @@ import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, X, Music2, Chevro
 import { Slider } from "../ui/slider";
 import { MusicPlayerState, MusicPlayerActions, currentMusicItem, useMusicLoading } from "../../hooks/useMusicPlayer";
 import { useLoved } from "../music/LoveButton";
+import { isServerPath } from "@/lib/serverLibrary";
 import type { LoveLevel } from "../../types";
 import { UpNextPanel } from "./UpNextPanel";
 
@@ -240,6 +241,11 @@ export function NowPlayingBar({ state, actions, hidden, onOpenAlbum, onOpenArtis
     };
   }, [currentTrackId]);
   const loved = useLoved(currentTrackId ?? -1, lovedSnapshot);
+  // A server library's track has one tier — liked, drawn filled like its
+  // row heart. (Asked of the track, not the library on show: what plays
+  // need not come from the page being looked at.)
+  const lovedFilled =
+    loved === "loved" || (loved !== null && isServerPath(currentMusicItem(state)?.path));
 
   // Waveform seekbar (Settings → Audio, default off): peaks fetched lazily
   // per track — the backend decodes once and caches, so the first play of a
@@ -385,9 +391,21 @@ export function NowPlayingBar({ state, actions, hidden, onOpenAlbum, onOpenArtis
               // Filled = loved, outline = liked (same tiers as the row hearts).
               <Heart
                 size={10}
-                fill={loved === "loved" ? "currentColor" : "none"}
+                fill={lovedFilled ? "currentColor" : "none"}
                 className="shrink-0 -translate-y-px text-rose-500"
               />
+            )}
+            {state.reduced && (
+              // What is actually being heard: the server's smaller version,
+              // not the file (the Streaming quality setting, or Auto
+              // stepping in on a slow connection). Same pill as the codec
+              // badges on track rows.
+              <span
+                title="Playing a smaller version from the server (Opus, 128 kbps) instead of the original file — see Settings → Audio Player → Streaming quality."
+                className="shrink-0 rounded bg-foreground/15 px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none text-foreground/80"
+              >
+                Opus 128
+              </span>
             )}
           </div>
           {subtitle && (

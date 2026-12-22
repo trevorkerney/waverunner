@@ -13,7 +13,6 @@ import {
 import { TrackEditDialog } from "./EditDialogs";
 import { MatchDialog } from "./MatchDialog";
 import { AddToPlaylistDialog } from "../AddToPlaylistDialog";
-import { MoveToCollectionDialog } from "./MoveToCollectionDialog";
 import { PlayingIndicator } from "./PlayingIndicator";
 import { LoveButton, LoveMenuItem } from "./LoveButton";
 import { RevealMenuItem } from "./RevealMenuItem";
@@ -21,19 +20,16 @@ import { CodecBadge } from "./CodecBadge";
 import { LibraryTrackRow, MusicQueueItem } from "../../types";
 import { fmtTrackTime, fmtAlbumRuntime, trackDisplayTitle } from "./musicQueue";
 import { useMbHidden } from "@/lib/mbVisibility";
+import { usePlaylistsOffered, useServerLibrary } from "@/lib/serverLibrary";
 
 interface LooseTracksPageProps {
   libraryId: string;
-  /** Sounds side (base-root + misc files) instead of the music loose pool. */
-  sounds: boolean;
   onPlayQueue: (items: MusicQueueItem[], startIndex: number) => void;
   currentTrackId: number | null;
   playing?: boolean;
   onPlaylistsChanged?: () => void;
   onEnqueue?: (items: MusicQueueItem[], mode: "next" | "last") => void;
   onNavigateToArtist?: (artistId: number, artistTitle: string) => void;
-  /** Sounds: a move created/changed collections — the host refreshes grids. */
-  onCollectionsChanged?: () => void;
   /** One-shot request to scroll a track's row into view and select it
    *  (Home's album-less tiles). A fresh nonce re-fires on repeat clicks. */
   focusRequest?: { trackId: number; nonce: number } | null;
@@ -162,22 +158,20 @@ const LooseTrackRow = memo(function LooseTrackRow({
 });
 
 /** The loose pool as a page, styled like an album detail page: placeholder
- *  cover, "Loose tracks" title, album-style rows. Music variant unions every
- *  hidden loose container (per-artist + root); sounds variant is the sound
- *  loose pool. Reached from the header button on the Albums/Sounds grids.
+ *  cover, "Loose tracks" title, album-style rows. It unions every hidden
+ *  loose container (per-artist + root). Reached from the header button on
+ *  the Albums grid.
  *
  *  Windowed like the Tracks page (2026-09-26): rows are uniform, so only
  *  the ones near the viewport mount and the list pads itself for the rest. */
 export function LooseTracksPage({
   libraryId,
-  sounds,
   onPlayQueue,
   currentTrackId,
   playing,
   onPlaylistsChanged,
   onEnqueue,
   onNavigateToArtist,
-  onCollectionsChanged,
   focusRequest,
 }: LooseTracksPageProps) {
   const [rows, setRows] = useState<LibraryTrackRow[] | null>(null);
@@ -187,11 +181,13 @@ export function LooseTracksPage({
   useDeselectOnBackgroundClick(useCallback(() => setSelectedTrackId(null), []));
   // Per-library "hide MusicBrainz outside the center" (center map toggle).
   const mbHidden = useMbHidden(libraryId);
+  // A server library: nothing to edit; playlists where it has them.
+  const server = useServerLibrary();
+  const playlistsOffered = usePlaylistsOffered();
   const [editTrackId, setEditTrackId] = useState<number | null>(null);
   // Track being matched to MusicBrainz (its own dialog).
   const [matchTrack, setMatchTrack] = useState<number | null>(null);
   const [playlistFor, setPlaylistFor] = useState<{ id: number; title: string } | null>(null);
-  const [moveFor, setMoveFor] = useState<{ id: number; title: string } | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   // The row under the pointer when the shared menu opened (a ref: no row
   // re-renders for it).
@@ -200,7 +196,7 @@ export function LooseTracksPage({
   useEffect(() => {
     let cancelled = false;
     if (reloadKey === 0) setRows(null); // silent refetch after edits
-    invoke<LibraryTrackRow[]>("get_music_tracks", { libraryId, looseOnly: true, sounds })
+    invoke<LibraryTrackRow[]>("get_music_tracks", { libraryId, looseOnly: true })
       .then((r) => {
         if (!cancelled) setRows(r);
       })
@@ -208,7 +204,7 @@ export function LooseTracksPage({
     return () => {
       cancelled = true;
     };
-  }, [libraryId, sounds, reloadKey]);
+  }, [libraryId, reloadKey]);
 
   // Rescans / metadata applies can promote or demote loose tracks — refetch
   // silently off the app-wide library-changed event.
@@ -295,7 +291,7 @@ export function LooseTracksPage({
         </div>
         <div className="min-w-0 pb-1">
           <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            {sounds ? "sounds" : "music"}
+            music
           </p>
           <h1 className="min-w-0 truncate font-heading text-3xl font-bold">Loose tracks</h1>
           <p className="mt-1 truncate text-sm text-muted-foreground">
@@ -380,26 +376,18 @@ export function LooseTracksPage({
                   </ContextMenuItem>
                 </>
               )}
-              {sounds && (
+              {/* A server library's tracks are the server's: nothing to edit. */}
+              {!server && (
                 <ContextMenuItem
                   onClick={() => {
                     const t = menuTrack();
-                    if (t) setMoveFor({ id: t.id, title: trackDisplayTitle(t.title, t.file_path) });
+                    if (t) setEditTrackId(t.id);
                   }}
                 >
-                  <ListPlus size={14} />
-                  Add to collection…
+                  <Pencil size={14} />
+                  Edit metadata
                 </ContextMenuItem>
               )}
-              <ContextMenuItem
-                onClick={() => {
-                  const t = menuTrack();
-                  if (t) setEditTrackId(t.id);
-                }}
-              >
-                <Pencil size={14} />
-                Edit metadata
-              </ContextMenuItem>
               {!mbHidden && (
                 <ContextMenuItem
                   onClick={() => {
@@ -417,15 +405,17 @@ export function LooseTracksPage({
                   return t ? { id: t.id, loved: t.loved } : null;
                 }}
               />
-              <ContextMenuItem
-                onClick={() => {
-                  const t = menuTrack();
-                  if (t) setPlaylistFor({ id: t.id, title: trackDisplayTitle(t.title, t.file_path) });
-                }}
-              >
-                <ListPlus size={14} />
-                Add to playlist
-              </ContextMenuItem>
+              {playlistsOffered && (
+                <ContextMenuItem
+                  onClick={() => {
+                    const t = menuTrack();
+                    if (t) setPlaylistFor({ id: t.id, title: trackDisplayTitle(t.title, t.file_path) });
+                  }}
+                >
+                  <ListPlus size={14} />
+                  Add to playlist
+                </ContextMenuItem>
+              )}
               <RevealMenuItem resolve={() => menuTrackRef.current} />
             </ContextMenuContent>
           </ContextMenu>
@@ -458,17 +448,6 @@ export function LooseTracksPage({
           open={matchTrack != null}
           onOpenChange={(o) => !o && setMatchTrack(null)}
           onChanged={() => setReloadKey((k) => k + 1)}
-        />
-      )}
-      {sounds && (
-        <MoveToCollectionDialog
-          libraryId={libraryId}
-          track={moveFor}
-          open={moveFor != null}
-          onOpenChange={(o) => {
-            if (!o) setMoveFor(null);
-          }}
-          onMoved={() => onCollectionsChanged?.()}
         />
       )}
     </div>

@@ -15,6 +15,7 @@ import {
   DropdownMenuItem,
 } from "@/components/ui/dropdown-menu";
 import { ScrubberRail } from "@/components/ScrubberRail";
+import { useServerLibrary } from "@/lib/serverLibrary";
 import type { CharacterMatch, DirectorCreatorCounts, PersonRole, PersonSummary, TitleCounts } from "@/types";
 
 // People pages hold thousands of entries, so the grid is virtualized: row
@@ -157,6 +158,7 @@ const CHARACTER_SECTION = "Played a matching character";
 export function PeoplePage({ people, libraryId, role, initialMode, onModeChange, onSelectPerson, onToggleFavorite, scrollContainerRef }: PeoplePageProps) {
   const [mode, setMode] = useState<"top" | "all">(initialMode);
   const [search, setSearch] = useState("");
+  const serverLibrary = useServerLibrary();
   const [charMatches, setCharMatches] = useState<CharacterMatch[]>([]);
   // Guards against an older, slower query response landing after a newer one.
   const charReqSeq = useRef(0);
@@ -523,6 +525,9 @@ export function PeoplePage({ people, libraryId, role, initialMode, onModeChange,
                 );
               })}
             </ContextMenuTrigger>
+            {/* Favorites are kept in this app only; a server library takes
+                nothing its server doesn't hold, so it has no menu here. */}
+            {!serverLibrary && (
             <ContextMenuContent>
               {ctxPerson && (
                 <ContextMenuItem onClick={() => onToggleFavorite(ctxPerson)}>
@@ -531,6 +536,7 @@ export function PeoplePage({ people, libraryId, role, initialMode, onModeChange,
                 </ContextMenuItem>
               )}
             </ContextMenuContent>
+            )}
             </ContextMenu>
           )}
         </div>

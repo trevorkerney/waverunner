@@ -14,7 +14,14 @@ import { Button } from "@/components/ui/button";
 import { Skeleton, useSkeletonDelay } from "@/components/ui/skeleton";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { CreatePlaylistDialog } from "@/components/CreatePlaylistDialog";
-import type { PlaylistSummary, PlaylistsResponse } from "@/types";
+import { useServerLibrary } from "@/lib/serverLibrary";
+import type {
+  PlaylistAddReport,
+  PlaylistPresence,
+  PlaylistSummary,
+  PlaylistTarget,
+  PlaylistsResponse,
+} from "@/types";
 
 interface AddToPlaylistDialogProps {
   open: boolean;
@@ -24,9 +31,15 @@ interface AddToPlaylistDialogProps {
   /** Several entries at once (a multi-selection), added in this order.
    *  With more than one, the title counts them and `entryTitle` is unused. */
   entryIds?: number[];
+  /** What to add when it isn't plain entries: an episode, a season, a show.
+   *  Given, it is used instead of `entryId` / `entryIds`. */
+  targets?: PlaylistTarget[];
   entryTitle: string | null;
   onAdded: () => void;
 }
+
+/** The playlist being asked about, with how much of the request it holds. */
+type Asking = PlaylistSummary & PlaylistPresence;
 
 export function AddToPlaylistDialog({
   open,
@@ -34,12 +47,26 @@ export function AddToPlaylistDialog({
   libraryId,
   entryId,
   entryIds,
+  targets,
   entryTitle,
   onAdded,
 }: AddToPlaylistDialogProps) {
-  // What gets added: the list when one was given, else the single entry.
-  const ids = entryIds && entryIds.length > 0 ? entryIds : entryId != null ? [entryId] : [];
-  const many = ids.length > 1;
+  // What gets added: the targets when given, else the list, else the single
+  // entry. (An entry that is a show goes in as its episodes — the backend
+  // works out what each target stands for.)
+  const asked: PlaylistTarget[] =
+    targets && targets.length > 0
+      ? targets
+      : (entryIds && entryIds.length > 0 ? entryIds : entryId != null ? [entryId] : []).map((id) => ({
+          kind: "entry" as const,
+          id,
+        }));
+  // Several targets is a multi-selection of tracks; one target that stands
+  // for several items is a show or a season.
+  const many = asked.length > 1;
+  const noun = many ? "tracks" : "episodes";
+  // A server library's playlists are the server's own (see serverLibrary.ts).
+  const server = useServerLibrary();
   const [playlists, setPlaylists] = useState<PlaylistSummary[] | null>(null);
   const [loading, setLoading] = useState(false);
   // Skeleton rows only past 500ms — the list is local and usually instant.
@@ -47,8 +74,8 @@ export function AddToPlaylistDialog({
   const [createOpen, setCreateOpen] = useState(false);
   const [submitting, setSubmitting] = useState<number | null>(null);
   // When non-null, we're showing the "already in playlist" confirmation for
-  // this playlist; `dups` = how many of the entries it already holds.
-  const [confirmDup, setConfirmDup] = useState<(PlaylistSummary & { dups: number }) | null>(null);
+  // this playlist.
+  const [confirmDup, setConfirmDup] = useState<Asking | null>(null);
 
   useEffect(() => {
     if (!open || !libraryId) return;
@@ -67,53 +94,83 @@ export function AddToPlaylistDialog({
     return () => { cancelled = true; };
   }, [open, libraryId, createOpen]);
 
-  async function performAdd(playlistId: number) {
-    if (ids.length === 0) return;
-    setSubmitting(playlistId);
+  /** `repeats` = also add what the playlist already holds (never asked of
+   *  a playlist whose server keeps one of each, `oneOfEach`). */
+  async function performAdd(pl: PlaylistSummary, repeats: boolean, oneOfEach: boolean) {
+    if (asked.length === 0) return;
+    setSubmitting(pl.id);
     try {
-      // One at a time, in order: the playlist keeps the order they were listed in.
-      for (const id of ids) {
-        await invoke("add_media_link", {
-          targetEntryId: id,
-          parentPlaylistId: playlistId,
-          parentCollectionId: null,
-        });
+      // One call: the items go in together, in the order asked.
+      const report = await invoke<PlaylistAddReport>("add_playlist_items", {
+        playlistId: pl.id,
+        targets: asked,
+        repeats,
+      });
+      if (report.added === 0) {
+        toast.info(`Nothing new to add to "${pl.title}"`);
+      } else {
+        const done = report.asked > 1 ? `Added ${report.added} ${noun} to playlist` : "Added to playlist";
+        if (report.skipped > 0) {
+          // Something to read, so it stays until dismissed.
+          toast.info(done, {
+            description: `${report.skipped === 1 ? "1 was" : `${report.skipped} were`} already in it${
+              oneOfEach ? "; the server keeps one of each in a playlist." : " and left out."
+            }`,
+          });
+        } else {
+          toast.success(done);
+        }
       }
-      toast.success(many ? `Added ${ids.length} tracks to playlist` : "Added to playlist");
       onAdded();
       onOpenChange(false);
     } catch (e) {
-      toast.error(String(e));
+      // A server may have taken some before it stopped: show what is there.
+      toast.error("The playlist wasn't fully updated", { description: String(e) });
+      onAdded();
     } finally {
       setSubmitting(null);
     }
   }
 
   async function handleAdd(pl: PlaylistSummary) {
-    if (ids.length === 0 || submitting != null) return;
+    if (asked.length === 0 || submitting != null) return;
     setSubmitting(pl.id);
+    let presence: PlaylistPresence;
     try {
-      let dups = 0;
-      for (const id of ids) {
-        const dup = await invoke<boolean>("playlist_contains_target", {
-          playlistId: pl.id,
-          targetEntryId: id,
-        });
-        if (dup) dups += 1;
-      }
-      if (dups > 0) {
-        // Pause — show the confirmation; performAdd runs if the user confirms.
-        setSubmitting(null);
-        setConfirmDup({ ...pl, dups });
-        return;
-      }
+      presence = await invoke<PlaylistPresence>("playlist_count_present", {
+        playlistId: pl.id,
+        targets: asked,
+      });
     } catch (e) {
       toast.error(String(e));
       setSubmitting(null);
       return;
     }
-    await performAdd(pl.id);
+    if (presence.one_of_each && presence.present === presence.total) {
+      // The server holds one of each: nothing to add, and no "add it
+      // again?" to ask.
+      setSubmitting(null);
+      toast.info(
+        presence.total > 1
+          ? `All ${presence.total} ${noun} are already in "${pl.title}"`
+          : `${entryTitle ? `"${entryTitle}" is` : "This is"} already in "${pl.title}"`,
+        { description: "The server keeps one of each in a playlist." },
+      );
+      return;
+    }
+    if (!presence.one_of_each && presence.present > 0) {
+      // Pause — show the confirmation; performAdd runs on the answer.
+      setSubmitting(null);
+      setConfirmDup({ ...pl, ...presence });
+      return;
+    }
+    await performAdd(pl, false, presence.one_of_each);
   }
+
+  const dupTotal = confirmDup?.total ?? 0;
+  const dupPresent = confirmDup?.present ?? 0;
+  const dupSeveral = dupTotal > 1;
+  const dupNew = dupTotal - dupPresent;
 
   return (
     <>
@@ -123,7 +180,7 @@ export function AddToPlaylistDialog({
           <DialogHeader>
             <DialogTitle className="truncate">
               {many
-                ? `Add ${ids.length} tracks to playlist`
+                ? `Add ${asked.length} tracks to playlist`
                 : entryTitle
                   ? `Add "${entryTitle}" to playlist`
                   : "Add to playlist"}
@@ -177,6 +234,7 @@ export function AddToPlaylistDialog({
       </Dialog>
       <CreatePlaylistDialog
         libraryId={libraryId}
+        server={server}
         open={createOpen}
         onOpenChange={setCreateOpen}
         onCreated={() => {
@@ -189,18 +247,28 @@ export function AddToPlaylistDialog({
         title="Already in playlist"
         message={
           <>
-            {many
-              ? `${confirmDup?.dups === ids.length ? `All ${ids.length}` : `${confirmDup?.dups} of these ${ids.length}`} tracks are already in "${confirmDup?.title}". Add all ${ids.length} anyway?`
+            {dupSeveral
+              ? `${dupNew === 0 ? `All ${dupTotal}` : `${dupPresent} of these ${dupTotal}`} ${noun} are already in "${confirmDup?.title}". Add all ${dupTotal} anyway?`
               : `${entryTitle ? `"${entryTitle}" is` : "This is"} already in "${confirmDup?.title}". Add it again?`}
           </>
         }
         cancelLabel="Don't add"
-        confirmLabel={many ? `Add all ${ids.length}` : "Add anyways"}
+        confirmLabel={dupSeveral ? `Add all ${dupTotal}` : "Add anyways"}
+        // Some are new: adding just those is the third answer.
+        alternative={
+          dupSeveral && dupNew > 0
+            ? {
+                label: `Only the ${dupNew} new`,
+                onSelect: () => {
+                  if (confirmDup) void performAdd(confirmDup, false, false);
+                },
+              }
+            : undefined
+        }
         destructive={false}
-        lines={many ? 2 : 1}
+        lines={dupSeveral ? 2 : 1}
         onConfirm={() => {
-          const id = confirmDup?.id;
-          if (id != null) void performAdd(id);
+          if (confirmDup) void performAdd(confirmDup, true, false);
         }}
       />
     </>

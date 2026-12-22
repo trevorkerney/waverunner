@@ -754,6 +754,95 @@ function DialogContent({
   )
 }
 
+/** A DialogContent whose height is MEASURED: for a frame whose line counts
+ *  can't be known ahead (names in the text, a message that takes the place
+ *  of a shorter one), where adding heights up leaves air or cuts a line.
+ *  The frame is declared at its own height minus whatever its DialogBody
+ *  has spare (or plus what it lacks), so it ends one gap under the last
+ *  thing on show. The DialogBody must wrap its content in ONE element —
+ *  that element is what gets measured.
+ *
+ *  It never measures while the frame is moving. A change-over lays the
+ *  arriving content out (invisible, at its own width) through the
+ *  fade-out: the measurement lands there, the resize step reads it, and
+ *  the frame goes to its final size in one motion. Reads during the
+ *  resize and the fade-in are skipped — the frame's own height is in the
+ *  sum, and re-declaring from a frame in flight re-aimed the resize on
+ *  every frame (2026-12-19). Content that changes later (an error where
+ *  the note was) re-measures once the dialog is idle and the shell grows
+ *  the frame in place.
+ *
+ *  `estimate` (px) is the opening guess, used until the content is laid
+ *  out; keep it close, since a first open onto an empty stack shows it
+ *  for a frame. */
+function FittedDialogContent({
+  estimate,
+  children,
+  ...props
+}: Omit<React.ComponentProps<typeof DialogContent>, "height" | "ref"> & {
+  estimate: number
+}) {
+  const phase = useDialogPhase()
+  const phaseRef = React.useRef(phase)
+  phaseRef.current = phase
+  const frameRef = React.useRef<HTMLDivElement | null>(null)
+  const [px, setPx] = React.useState<number | null>(null)
+
+  const read = React.useCallback(() => {
+    if (phaseRef.current === "resize" || phaseRef.current === "in") return
+    const frame = frameRef.current
+    const body = frame?.querySelector<HTMLElement>(':scope > [data-slot="dialog-body"]')
+    const inner = body?.firstElementChild
+    // Nothing laid out: the shell hasn't attached the content yet, or the
+    // dialog is parked under another one. A later read gets it.
+    if (!frame || !body || !inner || frame.offsetHeight === 0) return
+    // Used heights from the computed style: fractional (a rounded
+    // offsetHeight can come up a pixel short and summon a scrollbar) and
+    // layout values, which the shell's enter scale doesn't touch.
+    const bodyStyle = getComputedStyle(body)
+    const need =
+      parseFloat(getComputedStyle(frame).height) -
+      parseFloat(bodyStyle.height) +
+      parseFloat(getComputedStyle(inner).height) +
+      // The body's own padding (a lane for focus rings) is room the
+      // content can't use.
+      parseFloat(bodyStyle.paddingTop) +
+      parseFloat(bodyStyle.paddingBottom)
+    if (!Number.isFinite(need) || need <= 0) return
+    // A tenth of a pixel of give: layout rounds each height to 1/64px, and
+    // the same content measured against two frame sizes must not land on
+    // either side of a whole pixel (that would be a second, 1px resize).
+    setPx(Math.ceil(need - 0.1))
+  }, [])
+
+  // After every render: the content may have changed, and a phase change
+  // (the morph ending) re-renders this too — the read the morph skipped.
+  React.useLayoutEffect(() => {
+    read()
+  })
+
+  // And when a part changes size on its own: the content getting laid out
+  // for the first time, text re-wrapping. The body is deliberately not
+  // observed — it is the part that stretches with the frame.
+  React.useLayoutEffect(() => {
+    const frame = frameRef.current
+    if (!frame) return
+    const body = frame.querySelector(':scope > [data-slot="dialog-body"]')
+    const ro = new ResizeObserver(read)
+    for (const child of Array.from(frame.children)) {
+      if (child !== body) ro.observe(child)
+    }
+    if (body?.firstElementChild) ro.observe(body.firstElementChild)
+    return () => ro.disconnect()
+  }, [read])
+
+  return (
+    <DialogContent ref={frameRef} height={`${(px ?? estimate) / 16}rem`} {...props}>
+      {children}
+    </DialogContent>
+  )
+}
+
 /** The scrolling middle of a fixed-size dialog: header and footer stay put,
  *  this takes the rest and scrolls when content is taller. */
 function DialogBody({ className, ...props }: React.ComponentProps<"div">) {
@@ -971,6 +1060,7 @@ export {
   DialogHeader,
   DialogTitle,
   DialogTransition,
+  FittedDialogContent,
   ModalStackProvider,
   RevealAfterResize,
   useContentSwap,

@@ -31,13 +31,16 @@ function RowSkeleton() {
 
 /** Per-library settings, staged behind Save/Cancel (dialog settings are
  *  explicit commits, unlike in-app implicit prefs). Settings: the
- *  online-metadata opt-out, and (music) the tag-writing opt-in. */
+ *  online-metadata opt-out, and (music) the tag-writing opt-in. Local
+ *  libraries only: none of these apply to a server library. */
 export function LibrarySettingsDialog({
   library,
   onOpenChange,
   onChanged,
 }: {
-  library: { id: string; name: string; format: string } | null;
+  /** `sounds`: a Sounds library — never matched online and with nothing to
+   *  write tags from, so only the waveform action applies to it. */
+  library: { id: string; name: string; format: string; sounds?: boolean } | null;
   onOpenChange: (open: boolean) => void;
   onChanged?: (libraryId: string) => void;
 }) {
@@ -118,12 +121,13 @@ export function LibrarySettingsDialog({
   }
 
   const music = library?.format === "music";
-  const rows = music ? 3 : 1;
+  const sounds = music && library?.sounds === true;
+  const rows = sounds ? 1 : music ? 3 : 1;
 
   return (
     <Dialog open={library !== null} onOpenChange={(o) => { if (!o) onOpenChange(false); }}>
       {/* Static per format: 136 (frame) + rows of 88 with 16 between —
-          video has the one setting, music three. */}
+          video has the one setting, music three, sounds the one action. */}
       <DialogContent height={`${(136 + 88 * rows + 16 * (rows - 1)) / 16}rem`}>
         <DialogHeader>
           <DialogTitle className="truncate">Library settings — {library?.name}</DialogTitle>
@@ -146,6 +150,7 @@ export function LibrarySettingsDialog({
                 contentVisible ? "opacity-100" : "opacity-0"
               }`}
             >
+              {!sounds && (
               <div className="flex items-center gap-3 rounded-md border px-3 py-2.5">
                 <div className="min-w-0 flex-1">
                   <p className="text-sm font-medium">Online metadata</p>
@@ -159,7 +164,8 @@ export function LibrarySettingsDialog({
                 </div>
                 <Switch checked={online} onCheckedChange={setOnline} />
               </div>
-              {music && (
+              )}
+              {music && !sounds && (
                 <div className="flex items-center gap-3 rounded-md border px-3 py-2.5">
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-medium">Write tags to files</p>

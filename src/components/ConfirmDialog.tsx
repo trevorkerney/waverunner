@@ -24,6 +24,7 @@ export function ConfirmDialog({
   destructive = true,
   lines = 2,
   onConfirm,
+  alternative,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -36,6 +37,9 @@ export function ConfirmDialog({
    *  is sized to exactly that — static, never to the text. */
   lines?: 1 | 2 | 3 | 4 | 5;
   onConfirm: () => void;
+  /** A second way to go ahead, between Cancel and the confirm button —
+   *  for a question with two real answers besides "don't". */
+  alternative?: { label: string; onSelect: () => void };
 }) {
   // 136 (frame, see NameDialog) + 20 per line of text-sm.
   const height = `${(136 + 20 * lines) / 16}rem`;
@@ -52,6 +56,17 @@ export function ConfirmDialog({
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             {cancelLabel}
           </Button>
+          {alternative && (
+            <Button
+              variant="outline"
+              onClick={() => {
+                alternative.onSelect();
+                onOpenChange(false);
+              }}
+            >
+              {alternative.label}
+            </Button>
+          )}
           <Button
             variant={destructive ? "destructive" : "default"}
             onClick={() => {

@@ -199,7 +199,16 @@ export function HomePage({
   useEffect(() => {
     const onClosed = () => setReloadKey((k) => k + 1);
     window.addEventListener("waverunner:player-closed", onClosed);
-    return () => window.removeEventListener("waverunner:player-closed", onClosed);
+    // Also when watch state changed underneath (a server's marks arrived).
+    window.addEventListener("waverunner:watch-synced", onClosed);
+    // And when a server's music plays arrived (a track played in another
+    // app of the account belongs on the Recently played rail).
+    window.addEventListener("waverunner:plays-synced", onClosed);
+    return () => {
+      window.removeEventListener("waverunner:player-closed", onClosed);
+      window.removeEventListener("waverunner:watch-synced", onClosed);
+      window.removeEventListener("waverunner:plays-synced", onClosed);
+    };
   }, []);
 
   const resume = async (item: ContinueWatchingItem) => {

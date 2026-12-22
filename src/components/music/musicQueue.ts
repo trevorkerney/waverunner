@@ -75,6 +75,8 @@ export function cleanTrackTitle(title: string): string {
  *  never parsed into metadata). */
 export function trackDisplayTitle(title: string, filePath: string): string {
   if (title.trim()) return cleanTrackTitle(title);
+  // A server library's track has no file name — its path is a server id.
+  if (filePath.startsWith("wrsrv://")) return "Untitled";
   const parts = filePath.replace(/\\/g, "/").split("/");
   return parts[parts.length - 1] || "Untitled";
 }

@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { toast } from "@/lib/toast";
 import { MATCH_LOCK_TITLE, useMatchLock } from "@/hooks/libraryRuns";
+import { useServerLibrary } from "@/lib/serverLibrary";
 import {
   Dialog,
   DialogBody,
@@ -133,6 +134,10 @@ function ImageSize({ url, prefix = "" }: { url: string; prefix?: string }) {
 /** The "Covers…" context-menu entry, everywhere one exists. The dialog opens
  *  at once (skeleton tiles until the covers land), so this is a plain item. */
 export function CoversMenuItem({ onOpen }: { onOpen: () => void }) {
+  // A server library shows the server's cover; choosing another is not
+  // offered there yet.
+  const server = useServerLibrary();
+  if (server) return null;
   return (
     <ContextMenuItem onClick={onOpen}>
       <ImageIcon size={14} />

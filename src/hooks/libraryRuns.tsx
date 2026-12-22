@@ -13,7 +13,7 @@ import { listen } from "@tauri-apps/api/event";
 import { toast } from "@/lib/toast";
 import { runBulkMatch, type BulkRunConfig } from "@/components/tmdbMatchEngine";
 import { latestEnrichProgress } from "@/hooks/enrichProgress";
-import type { Library } from "@/types";
+import { isServerLibrary, type Library } from "@/types";
 
 /** Library runs — the scan → (match?) lifecycle, owned in one place.
  *
@@ -41,6 +41,11 @@ export interface ScanRun {
   format: string;
   /** First-time creation (Exit cancels and leaves the library resumable). */
   isCreate: boolean;
+  /** The library has never had a whole scan: this is its creation, or a
+   *  creation that was stopped (or lost to an app restart) being finished.
+   *  It is worded as the first scan either way (their ask, 2026-12-21: a
+   *  resumed first scan read "Rescanning"). */
+  firstScan: boolean;
   /** The library carries a setup row — finish it when the run ends. */
   setup: boolean;
   folder: string | null;
@@ -105,8 +110,14 @@ export interface LibraryRunsApi {
     name: string;
     paths: { path: string; kind: string }[];
     format: string;
-    source: string;
     onlineMetadata: boolean;
+    /** A server library: the saved server and which of its own libraries
+     *  feed this one. It has no folders. Absent = a local library. */
+    server?: { serverId: string; viewIds: string[] };
+    /** An Audio library that holds sounds only (Library.sounds): local, its
+     *  folders are all sounds folders; from a server, its music libraries
+     *  are read as sounds. Never matched online. */
+    sounds?: boolean;
   }) => Promise<void>;
   rescan: (library: Library) => Promise<void>;
   stopScan: (libraryId: string) => Promise<void>;
@@ -121,8 +132,9 @@ export interface LibraryRunsApi {
 export interface RunsCallbacks {
   /** Library list changed (created / setup completed). */
   onLibrariesChanged: () => void | Promise<void>;
-  /** A scan began for this library (name known from the beacon). */
-  onScanStarted: (libraryId: string, name: string, isCreate: boolean) => void;
+  /** A scan began for this library (name known from the beacon).
+   *  `firstScan` = no scan of it has ever completed (see ScanRun). */
+  onScanStarted: (libraryId: string, name: string, firstScan: boolean) => void;
   /** A scan finished (ok or not) — the library's contents changed. */
   onScanFinished: (libraryId: string, ok: boolean) => void;
   /** The whole run is over. `matched` = a pass actually ran (not declined). */
@@ -210,6 +222,24 @@ export function isCreatingLibrary(): boolean {
   return creatingGlobal;
 }
 
+/** What a server sync left out, and why (videos the server labels neither
+ *  movie nor episode, episodes repeating a number). One toast per sync,
+ *  however many notes: it stays until read. A note is one KIND of thing —
+ *  it carries its own count — so the title doesn't count the notes. */
+function showSyncNotes(libraryName: string, notes: string[]) {
+  if (notes.length === 0) return;
+  const shown = notes.slice(0, 4);
+  const more = notes.length - shown.length;
+  toast.warning(
+    `“${libraryName}”: not everything on the server was taken`,
+    {
+      description: shown.join("\n") + (more > 0 ? `\n…and ${more} more.` : ""),
+      // One note per line.
+      descriptionClassName: "whitespace-pre-line",
+    },
+  );
+}
+
 const NO_CALLBACKS: RunsCallbacks = {
   onLibrariesChanged: () => {},
   onScanStarted: () => {},
@@ -236,7 +266,7 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
   const scanEtaRef = useRef<Map<string, { phase: string; startedAt: number; startDone: number }>>(new Map());
   // Scans this controller started itself, with what it knew at launch — the
   // scan-state beacon fills the rest. `create` marks first-time imports.
-  const pendingScanRef = useRef<Map<string, { isCreate: boolean; setup: boolean; format: string }>>(new Map());
+  const pendingScanRef = useRef<Map<string, { isCreate: boolean; firstScan: boolean; setup: boolean; format: string }>>(new Map());
   const pendingCreateRef = useRef<{ format: string } | null>(null);
   // Scans picked up mid-flight from get_running_scans (no command await of
   // ours will report their end — the finished beacon does, see below).
@@ -255,7 +285,15 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
 
   const libMeta = useCallback((libraryId: string) => {
     const lib = librariesRef.current.find((l) => l.id === libraryId);
-    return lib ? { name: lib.name, format: lib.format, setup: lib.setup_stage != null } : null;
+    return lib
+      ? {
+          name: lib.name,
+          format: lib.format,
+          setup: lib.setup_stage != null,
+          // Still at the "scan" stage: no scan of it has ever completed.
+          firstScan: lib.setup_stage === "scan",
+        }
+      : null;
   }, []);
 
   // ---- ending a run -------------------------------------------------------
@@ -334,7 +372,7 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
           pendingCreateRef.current = null;
           // Claimed: the create command's own await decides what follows
           // its finished beacon, same as a rescan we started.
-          pendingScanRef.current.set(libraryId, { isCreate: true, setup: true, format: create.format });
+          pendingScanRef.current.set(libraryId, { isCreate: true, firstScan: true, setup: true, format: create.format });
         }
         const meta = libMeta(libraryId);
         const run: ScanRun = {
@@ -343,12 +381,13 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
           name: name || meta?.name || "New library",
           format: known?.format ?? create?.format ?? meta?.format ?? "music",
           isCreate: known?.isCreate ?? !!create,
+          firstScan: known?.firstScan ?? (create ? true : meta?.firstScan ?? false),
           setup: known?.setup ?? (create ? true : meta?.setup ?? false),
           folder: null, phase: null, done: null, total: null, sub: {}, etaSecs: null,
           stopRequested: false,
         };
         update(libraryId, () => run);
-        cbRef.current.onScanStarted(libraryId, run.name, run.isCreate);
+        cbRef.current.onScanStarted(libraryId, run.name, run.firstScan);
         return;
       }
       // finished / failed: for scans we started, the command's own await
@@ -397,9 +436,15 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
         return { ...r, folder, phase: phase ?? null, done: done ?? null, total: total ?? null, sub, etaSecs };
       });
     });
+    // A new server library's first sync: its notes have no caller to go
+    // back to (create returns the library), so they arrive as an event.
+    const unNotes = listen<{ libraryId: string; name: string; notes: string[] }>("server-sync-notes", (e) => {
+      showSyncNotes(e.payload.name, e.payload.notes);
+    });
     return () => {
       unState.then((fn) => fn());
       unProgress.then((fn) => fn());
+      unNotes.then((fn) => fn());
     };
   }, [afterScan, libMeta, update]);
 
@@ -426,13 +471,14 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
           name: s.name || meta?.name || "New library",
           format: s.format,
           isCreate: s.isCreate,
+          firstScan: s.isCreate || (meta?.firstScan ?? false),
           setup: s.isCreate || (meta?.setup ?? false),
           folder: null, phase: null, done: null, total: null, sub: {}, etaSecs: null,
           stopRequested: false,
         };
         rejoinedRef.current.add(s.libraryId);
         update(s.libraryId, () => run);
-        cbRef.current.onScanStarted(s.libraryId, run.name, run.isCreate);
+        cbRef.current.onScanStarted(s.libraryId, run.name, run.firstScan);
       }
     })();
     return () => {
@@ -440,7 +486,7 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
     };
   }, [libMeta, update]);
 
-  const createLibrary = useCallback<LibraryRunsApi["createLibrary"]>(async ({ name, paths, format, source, onlineMetadata }) => {
+  const createLibrary = useCallback<LibraryRunsApi["createLibrary"]>(async ({ name, paths, format, onlineMetadata, server, sounds }) => {
     if (creatingGlobal) {
       toast.info("A library is already being created");
       return;
@@ -448,16 +494,19 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
     creatingGlobal = true;
     pendingCreateRef.current = { format };
     try {
-      const library = await invoke<Library>("create_library", { name, paths, format, source });
-      pendingScanRef.current.delete(library.id);
-      // The choice is recorded explicitly, before afterScan so its opt-out
-      // check sees it. The reader's fallback (absent = on) exists for
-      // libraries created before the setting did, not for this.
-      await invoke("set_library_setting", {
-        libraryId: library.id,
-        key: "online_metadata",
-        value: onlineMetadata ? "on" : "off",
+      const library = await invoke<Library>("create_library", {
+        name,
+        paths,
+        format,
+        server: server ?? null,
+        sounds: sounds ?? false,
+        // Recorded by the backend WITH the library, before its scan: it
+        // used to be written here once the scan was over, so a creation
+        // that was stopped (or lost the app mid-scan) and finished later
+        // had no record of the choice — which reads as "on".
+        onlineMetadata: onlineMetadata && !sounds,
       });
+      pendingScanRef.current.delete(library.id);
       await cbRef.current.onLibrariesChanged();
       cbRef.current.onScanFinished(library.id, true);
       await afterScan(library.id, library.name, format, true);
@@ -466,7 +515,11 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
       const msg = String(e);
       if (msg.includes("cancelled")) {
         // The library stays, resumable: its setup row sits at "scan".
-        toast("Setup paused — the library is in the sidebar, click it to finish scanning.");
+        toast(
+          server
+            ? "Setup paused — the library is in the sidebar, click it to finish reading the server."
+            : "Setup paused — the library is in the sidebar, click it to finish scanning.",
+        );
       } else {
         toast.error(msg);
       }
@@ -497,9 +550,14 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
       return;
     }
     const setup = library.setup_stage != null;
-    pendingScanRef.current.set(library.id, { isCreate: false, setup, format: library.format });
+    // Finishing a creation that never completed its scan: still the first.
+    const firstScan = library.setup_stage === "scan";
+    pendingScanRef.current.set(library.id, { isCreate: false, firstScan, setup, format: library.format });
     try {
-      await invoke("rescan_library", { libraryId: library.id });
+      const notes = await invoke<string[]>("rescan_library", { libraryId: library.id });
+      // A server library's refresh says what it left out. (A file rescan's
+      // per-file warnings keep going where they always have.)
+      if (isServerLibrary(library)) showSyncNotes(library.name, notes ?? []);
       if (setup) {
         await invoke("set_library_setup_stage", { libraryId: library.id, stage: "match" });
       }
@@ -511,7 +569,15 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
       // later rescan won't complete (read phase writes nothing; build stops
       // between artists and never sweeps).
       if (String(e).toLowerCase().includes("cancelled")) {
-        toast("Rescan stopped — nothing lost.");
+        toast(
+          firstScan
+            ? isServerLibrary(library)
+              ? "Setup paused — the library is in the sidebar, click it to finish reading the server."
+              : "Setup paused — the library is in the sidebar, click it to finish scanning."
+            : isServerLibrary(library)
+              ? "Refresh stopped — nothing lost."
+              : "Rescan stopped — nothing lost.",
+        );
       } else {
         toast.error(String(e));
       }

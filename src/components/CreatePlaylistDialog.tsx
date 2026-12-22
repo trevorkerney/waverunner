@@ -7,6 +7,9 @@ interface CreatePlaylistDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreated: (playlistId: number) => void;
+  /** The library is a server's: the playlist is made on the server, which
+   *  keeps a name and tracks — so no cover is asked for. */
+  server?: boolean;
 }
 
 /** Create a playlist: the one name form, with its optional cover. */
@@ -15,6 +18,7 @@ export function CreatePlaylistDialog({
   open,
   onOpenChange,
   onCreated,
+  server = false,
 }: CreatePlaylistDialogProps) {
   return (
     <NameDialog
@@ -23,7 +27,7 @@ export function CreatePlaylistDialog({
       title="Create playlist"
       placeholder="Cinematic Universes"
       submitLabel="Create"
-      withCover
+      withCover={!server}
       onSubmit={async (name, coverSource) => {
         if (!libraryId) return;
         try {

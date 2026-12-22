@@ -47,6 +47,14 @@ const categories = [
   { id: "keybinds", label: "Keybinds", icon: Keyboard },
 ] as const;
 
+/** Music streaming quality for server libraries (`music_quality`; the
+ *  backend's music_quality.rs reads the same three keys). */
+const MUSIC_QUALITY_LABELS: Record<string, string> = {
+  original: "Original",
+  auto: "Auto",
+  opus128: "Opus 128",
+};
+
 export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
   // Storage: the AcoustID fingerprints (acoustid.rs) are keyed by file
   // content and belong to no library, so the only place to see and
@@ -177,6 +185,9 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
   };
   const defaultVolume = volumeSetting("default_volume");
   const musicDefaultVolume = volumeSetting("music_default_volume");
+  // Anything the backend wouldn't recognise reads as the original, as it
+  // does there (music_quality.rs).
+  const musicQuality = view["music_quality"] in MUSIC_QUALITY_LABELS ? view["music_quality"] : "original";
 
   // Subtitle styling: stage + live-preview on an active player in one step
   // (applySubtitleStyleToPlayer ignores the rejection when no player is open).
@@ -547,6 +558,35 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
                       {musicDefaultVolume}%
                     </span>
                   </div>
+                </div>
+                <div className="mt-6 flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-sm">Streaming quality</p>
+                    <p className="text-xs text-muted-foreground">
+                      For music played from a server, on this device. Original plays every file as
+                      it is. Opus 128 has the server send a smaller version of anything bigger, for
+                      a slow connection. Auto decides track by track from how the connection is
+                      doing, and switches mid-track if the original stops arriving. Takes effect
+                      from the next track.
+                    </p>
+                  </div>
+                  <Select
+                    value={musicQuality}
+                    onValueChange={(v) => stageSetting("music_quality", v ?? "original")}
+                  >
+                    <SelectTrigger className="w-36 shrink-0">
+                      <SelectValue>
+                        {(v: string) => MUSIC_QUALITY_LABELS[v] ?? MUSIC_QUALITY_LABELS.original}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {Object.entries(MUSIC_QUALITY_LABELS).map(([value, label]) => (
+                        <SelectItem key={value} value={value}>
+                          {label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
                 <div className="mt-6 flex items-center justify-between gap-4">
                   <div>

@@ -367,6 +367,7 @@ fn assemble(meta: &AlbumMeta, files: &[PreparedFile], reads: &HashMap<i64, Scann
         releases,
         default_release: meta.default_release,
         key: String::new(),
+        cover_files: None,
     };
     let mut out = crate::music::apply_artist_splits(splits, vec![album], &mut []);
     out.pop().expect("one album in, one out")

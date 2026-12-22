@@ -3,12 +3,20 @@ import { invoke } from "@tauri-apps/api/core";
 import { Heart, HeartOff } from "lucide-react";
 import { ContextMenuItem } from "../ui/context-menu";
 import { LoveLevel } from "../../types";
+import { useServerLibrary } from "@/lib/serverLibrary";
+import { toast } from "@/lib/toast";
 
 // Session-wide heart state, two tiers ('liked' = rose outline, 'loved' =
 // filled). Fetched rows carry a snapshot (`loved` on track queries); any
 // change — heart click or context-menu item — lands in this override map and
 // notifies every mounted control, so the surfaces never disagree without a
 // refetch. Optimistic: reverts (and re-notifies) on a failed write.
+//
+// A SERVER library has one tier: its heart is the account's favourite
+// (Jellyfin) or star (Subsonic) on the server, so every other app of that
+// server shows it too. A track there is only ever null or 'liked', drawn as
+// the filled heart; the write goes to the server first and can fail (server
+// off, sign-in expired), which is said in a toast.
 const overrides = new Map<number, LoveLevel>();
 const listeners = new Set<() => void>();
 
@@ -20,8 +28,10 @@ export function currentLoved(trackId: number, fallback: LoveLevel): LoveLevel {
   return overrides.has(trackId) ? overrides.get(trackId)! : fallback;
 }
 
-/** The heart's click cycle: none → liked → loved → none. */
-export function nextLevel(level: LoveLevel): LoveLevel {
+/** The heart's click cycle: none → liked → loved → none. With one tier
+ *  (`single`, a server library): none → liked → none. */
+export function nextLevel(level: LoveLevel, single = false): LoveLevel {
+  if (single) return level === null ? "liked" : null;
   return level === null ? "liked" : level === "liked" ? "loved" : null;
 }
 
@@ -30,8 +40,14 @@ export function setTrackLoved(trackId: number, level: LoveLevel): void {
   const prev = overrides.get(trackId);
   overrides.set(trackId, level);
   notify();
-  invoke("set_track_loved", { trackId, level })
-    .then(() => {
+  invoke<LoveLevel>("set_track_loved", { trackId, level })
+    .then((stored) => {
+      // What was kept can differ from what was asked (a server library
+      // keeps one tier) — show what was kept.
+      if (overrides.get(trackId) === level && stored !== level) {
+        overrides.set(trackId, stored);
+        notify();
+      }
       // The write landed — surfaces showing heart AGGREGATES (the artists
       // grid's counts and Most-loved order) refresh off this; per-track
       // hearts already update through the override store above.
@@ -39,10 +55,15 @@ export function setTrackLoved(trackId: number, level: LoveLevel): void {
         new CustomEvent("waverunner:loved-changed", { detail: { trackId } }),
       );
     })
-    .catch(() => {
-      if (hadOverride) overrides.set(trackId, prev ?? null);
-      else overrides.delete(trackId);
-      notify();
+    .catch((e) => {
+      if (overrides.get(trackId) === level) {
+        if (hadOverride) overrides.set(trackId, prev ?? null);
+        else overrides.delete(trackId);
+        notify();
+      }
+      toast.error(level === null ? "The heart wasn't removed" : "The heart wasn't saved", {
+        description: String(e),
+      });
     });
 }
 
@@ -62,8 +83,9 @@ export function useLoved(trackId: number, fallback: LoveLevel): LoveLevel {
 
 /**
  * Heart on track rows — click cycles none → liked (outline) → loved (filled)
- * → none. Rendered as a bare icon (not a <button>) so it can live inside rows
- * that are themselves buttons.
+ * → none; on a server library, none → liked (filled) → none. Rendered as a
+ * bare icon (not a <button>) so it can live inside rows that are themselves
+ * buttons.
  */
 export function LoveButton({
   trackId,
@@ -79,7 +101,10 @@ export function LoveButton({
   className?: string;
 }) {
   const level = useLoved(trackId, loved);
-  const label = level === null ? "Like" : level === "liked" ? "Love" : "Remove heart";
+  // One tier on a server library: liked, drawn filled.
+  const single = useServerLibrary();
+  const label = level === null ? "Like" : level === "liked" && !single ? "Love" : "Remove heart";
+  const filled = level === "loved" || (single && level !== null);
   return (
     <span
       role="button"
@@ -87,7 +112,7 @@ export function LoveButton({
       title={label}
       onClick={(e) => {
         e.stopPropagation();
-        setTrackLoved(trackId, nextLevel(level));
+        setTrackLoved(trackId, nextLevel(level, single));
       }}
       onDoubleClick={(e) => e.stopPropagation()}
       className={`shrink-0 cursor-pointer transition-colors ${className} ${
@@ -100,8 +125,8 @@ export function LoveButton({
           tiny hollow heart doesn't read as faint next to the filled one. */}
       <Heart
         size={10}
-        fill={level === "loved" ? "currentColor" : "none"}
-        strokeWidth={level === "liked" ? 2.5 : 2}
+        fill={filled ? "currentColor" : "none"}
+        strokeWidth={level === "liked" && !filled ? 2.5 : 2}
       />
     </span>
   );
@@ -118,9 +143,19 @@ export function LoveMenuItem({
 }: {
   resolve: () => { id: number; loved: LoveLevel } | null;
 }) {
+  const single = useServerLibrary();
   const t = resolve();
   if (!t) return null;
   const level = currentLoved(t.id, t.loved);
+  // One tier on a server library: a single item, the filled heart.
+  if (single) {
+    return (
+      <ContextMenuItem onClick={() => setTrackLoved(t.id, level === null ? "liked" : null)}>
+        {level === null ? <Heart size={14} fill="currentColor" /> : <HeartOff size={14} />}
+        {level === null ? "Like" : "Remove from Liked"}
+      </ContextMenuItem>
+    );
+  }
   return (
     <>
       <ContextMenuItem
