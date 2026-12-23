@@ -6708,6 +6708,7 @@ dependencies = [
  "dirs",
  "discord-rich-presence",
  "futures",
+ "icu_normalizer",
  "image",
  "keyring",
  "libloading 0.8.9",

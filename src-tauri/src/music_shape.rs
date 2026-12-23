@@ -19,13 +19,16 @@
 //!   artist's) sharing a title stem, or several albums in ONE album-ish
 //!   folder each tagged on a disc number of its own ("Death Magnetic" on
 //!   disc 1, "Demo Magnetic" on disc 2 — a box whose discs are titled as
-//!   their own albums). Merge.
+//!   their own albums), or — wherever they live — albums of one artist and
+//!   one title, each wholly on a disc number of its own. Merge.
 //! - `editions` — same artist, same title stem, an edition tail on at least
 //!   one ("(Mono)", "(Deluxe)", "Bad 25"), in separate folders. Separate
 //!   releases. Medium confidence by nature: this is also what two different
 //!   works with one name look like, so two members matched to DIFFERENT
 //!   MusicBrainz groups are never suggested (the So Far Gone lesson), and
-//!   same title without a tail needs the same year.
+//!   same title without a tail needs the same year. Nor are two albums
+//!   without a single song in common ("Feuerfalter Part 01" and "Part 02"),
+//!   unless title and year are both the same (see `may_be_one_album`).
 //!
 //! A hint is keyed on its MEMBER SET (sorted album ids): a dismissal ("keep
 //! apart") answers exactly that group, and a different group — one more
@@ -71,8 +74,17 @@ pub(crate) struct Fact {
     pub track_count: i64,
     /// (disc, track) of every numbered track — the merge collision test.
     pub slots: Vec<(i64, i64)>,
-    /// Effective MusicBrainz release-group id (user tier, else mb).
+    /// Its songs, as `song_key` compares them. Empty = not known.
+    pub songs: HashSet<String>,
+    /// Effective MusicBrainz release-group id (user tier, else mb). In a
+    /// server library, where nothing is matched here: the id the server
+    /// read from the tags.
     pub group: Option<String>,
+    /// A SERVER library only: the MusicBrainz release ids the server read
+    /// from the tags of this album's releases — with `group`, what rule T
+    /// goes by. Empty in a library of files, whose scanner has already
+    /// filed albums of one tagged group together.
+    pub tagged_releases: Vec<String>,
 }
 
 /// One folder an album's files live in (a release folder).
@@ -195,6 +207,14 @@ pub(crate) fn disc_split(norm: &str) -> Option<(String, u32)> {
     None
 }
 
+/// The disc a title says it is, wherever it says so: "… (Disc 2)", "… (Disc
+/// 2: The Later Years)", "… CD2 (Remastered)". `disc_split` reads only the
+/// title's end; this tries every shorter beginning of it too, longest first.
+fn named_disc(norm: &str) -> Option<i64> {
+    let toks: Vec<&str> = norm.split_whitespace().collect();
+    (1..=toks.len()).rev().find_map(|n| disc_split(&toks[..n].join(" "))).map(|(_, d)| i64::from(d))
+}
+
 /// A trailing bracketed tail — "(Mono)", "[Remastered]", "(Live Wembley
 /// July 16, 1988)" → (stem's comparison form, the tail as written). None
 /// when the tail is a disc marker (that's `disc_split`'s) or there is no
@@ -301,6 +321,16 @@ fn leading_number(leaf: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+/// The disc number a subfolder's name gives: its leading number, or the
+/// whole name when a number is all there is of it ("1", "02").
+fn folder_number(leaf: &str) -> Option<u32> {
+    leading_number(leaf).or_else(|| {
+        let t = leaf.trim();
+        let bare = t.len() <= 2 && t.chars().all(|c| c.is_ascii_digit());
+        if bare { t.parse().ok().filter(|n| *n > 0) } else { None }
+    })
+}
+
 fn is_various(name: &str) -> bool {
     matches!(norm_key(name).as_str(), "various artists" | "various" | "va" | "v a" | "various artist")
 }
@@ -373,6 +403,13 @@ fn slots_collide(members: &[&Fact], disc_map: Option<&[(i64, i64)]>) -> bool {
     false
 }
 
+/// A merge hint whose discs still land on one another with the numbers it
+/// carries: nothing about the files says which album is which disc.
+fn discs_overlap(mode: &str, members: &[&Fact], disc_map: Option<&[DiscAssignView]>) -> bool {
+    let map: Option<Vec<(i64, i64)>> = disc_map.map(|m| m.iter().map(|d| (d.album_id, d.disc_no)).collect());
+    mode == "merge" && slots_collide(members, map.as_deref())
+}
+
 /// The lowest disc a member's tracks sit on; None when none are numbered.
 fn first_disc(f: &Fact) -> Option<i64> {
     f.slots.iter().map(|(d, _)| *d).min()
@@ -406,12 +443,77 @@ fn distinct_groups(members: &[&Fact]) -> usize {
     members.iter().filter_map(|f| f.group.as_deref()).collect::<HashSet<_>>().len()
 }
 
+/// A song's title as two releases of one album are compared by: without its
+/// endings — "(Extended Mix)", "[2015 Remaster]", "- Remastered 2009" —
+/// since an edition can carry one on every track. "" for an untitled song.
+fn song_key(title: &str) -> String {
+    let cut = |t: &str| crate::music_mb::strip_trailing_qualifiers(t).unwrap_or_else(|| t.trim().to_string());
+    let mut t = cut(title);
+    if let Some((song, ending)) = t.rsplit_once(" - ") {
+        let names_a_version = norm_key(ending).split(' ').any(|w| {
+            matches!(w, "remaster" | "remastered" | "version" | "mix" | "mono" | "stereo" | "live" | "edit")
+        });
+        if names_a_version && !song.trim().is_empty() {
+            t = cut(song);
+        }
+    }
+    let key = norm_key(&t);
+    // "?" is a title too, and nothing is left of it above.
+    if key.is_empty() { title.trim().to_lowercase() } else { key }
+}
+
+/// Could these be releases of ONE album, going by their songs? Not when they
+/// have none in common (2026-12-22, their go: Battlefield 3 and its Premium
+/// Edition, two Weezers, Feuerfalter Part 01 and 02 — every pair without a
+/// song in common they had been asked about was two albums, and every one
+/// they combined shared at least four). Same title AND same year still
+/// counts: that is also a two-disc set whose files all say disc 1.
+fn may_be_one_album(a: &Fact, b: &Fact) -> bool {
+    a.songs.is_empty()
+        || b.songs.is_empty()
+        || !a.songs.is_disjoint(&b.songs)
+        || (a.year.is_some() && a.year == b.year && norm_key(&a.title) == norm_key(&b.title))
+}
+
+/// The members of an editions group that belong together by their songs,
+/// each linked to at least one other; whoever is left alone is dropped.
+fn by_songs(members: Vec<(&Fact, Option<String>)>) -> Vec<Vec<(&Fact, Option<String>)>> {
+    let mut sets: Vec<Vec<(&Fact, Option<String>)>> = Vec::new();
+    for m in members {
+        let (with, apart): (Vec<_>, Vec<_>) =
+            sets.into_iter().partition(|set| set.iter().any(|(f, _)| may_be_one_album(f, m.0)));
+        let mut joined: Vec<_> = with.into_iter().flatten().collect();
+        joined.push(m);
+        sets = apart;
+        sets.push(joined);
+    }
+    sets.retain(|set| set.len() >= 2);
+    sets
+}
+
+/// The reason with how many songs ALL of the members have. Left out where an
+/// album's songs aren't known, and where three or more share none across the
+/// board (each still shares some with another).
+fn with_song_count(reason: String, members: &[&Fact]) -> String {
+    let Some((first, rest)) = members.split_first() else { return reason };
+    if members.iter().any(|f| f.songs.is_empty()) {
+        return reason;
+    }
+    match first.songs.iter().filter(|s| rest.iter().all(|f| f.songs.contains(*s))).count() {
+        0 if members.len() > 2 => reason,
+        0 => format!("{reason} · no songs in common"),
+        n => format!("{reason} · {}", plural(n, "song in common", "songs in common")),
+    }
+}
+
 /// `discs`: an assignment that would number the members' discs, with a
 /// word for where the numbers come from. Used only when the merge would
 /// collide without it. When it collides even so, the hint still offers a
 /// merge and carries the numbers as a starting point — the combine dialog
 /// lets the person set each album's disc by hand (a box whose halves share
-/// a folder number, 2026-10-18). With no numbers at all: separate releases.
+/// a folder number, 2026-10-18), and the card and the dialog offer Match as
+/// one release, which takes the numbers from MusicBrainz (2026-12-23; see
+/// `discs_overlap`). With no numbers at all: separate releases.
 fn make_hint(
     kind: &str,
     mode: &str,
@@ -433,9 +535,7 @@ fn make_hint(
                 ("merge".to_string(), confidence.to_string(), reason)
             }
             Some((map, from)) if !map.is_empty() => {
-                let reason = format!(
-                    "{reason} · disc numbers from {from} overlap — set each album's disc in the combine dialog"
-                );
+                let reason = format!("{reason} · disc numbers from {from} overlap");
                 disc_map = Some(map);
                 ("merge".to_string(), "medium".to_string(), reason)
             }
@@ -488,6 +588,46 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
             (f.id, disc_split(n).map(|(s, _)| s).unwrap_or_else(|| n.clone()))
         })
         .collect();
+
+    // ── T. The tags' own word (a server library) ──────────────────────
+    // Albums the server keeps apart whose tags name ONE MusicBrainz release
+    // group and a DIFFERENT release each: an original and its deluxe
+    // edition, as surely as tags can say it. In a library of files the
+    // scanner files these together itself; a server's albums are the
+    // server's, so here it is a suggestion like any other. Two albums
+    // carrying the SAME release id are parts of one release (its discs,
+    // split) — not this rule's; the disc rules below read those.
+    let mut by_tagged: HashMap<&str, Vec<&Fact>> = HashMap::new();
+    for f in facts {
+        if f.tagged_releases.is_empty() {
+            continue;
+        }
+        if let Some(g) = f.group.as_deref().filter(|g| !g.is_empty()) {
+            by_tagged.entry(g).or_default().push(f);
+        }
+    }
+    let mut tagged: Vec<(&str, Vec<&Fact>)> = by_tagged.into_iter().filter(|(_, v)| v.len() >= 2).collect();
+    tagged.sort_by(|a, b| a.0.cmp(b.0));
+    for (_, members) in tagged {
+        let mut releases: HashSet<&str> = HashSet::new();
+        if !members.iter().all(|f| f.tagged_releases.iter().all(|r| releases.insert(r.as_str()))) {
+            continue;
+        }
+        let folder = parent_of(&members[0].folders[0].key).to_string();
+        for f in &members {
+            taken.insert(f.id);
+        }
+        hints.push(make_hint(
+            KIND_EDITIONS,
+            "versions",
+            "high",
+            with_song_count("Tags name one MusicBrainz release group, a different release each".to_string(), &members),
+            None,
+            None,
+            &folder,
+            &members,
+        ));
+    }
 
     // ── A. Several albums in one folder, one title ────────────────────
     // Inside ONE folder a bracketed tail folds too (one folder is one album,
@@ -556,7 +696,14 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
                 taken.insert(f.id);
                 taken_by_a.insert(f.id);
             }
-            hints.push(make_hint(KIND_SPLIT_FOLDER, "merge", "high", reason, artist, None, folder, &members));
+            // Both discs' files tagged disc 1 under "… (Disc 1)" / "… (Disc
+            // 2)" titles: the titles number them, as in B1 (2026-12-22 —
+            // these were offered as separate releases). One whose title
+            // doesn't say stays on the disc its files give.
+            let named: Vec<Option<i64>> =
+                members.iter().map(|f| named_disc(&norm_of[&f.id]).or_else(|| first_disc(f))).collect();
+            let discs_from_titles = disc_assignment(&members, &named).map(|m| (m, "the titles' disc tails"));
+            hints.push(make_hint(KIND_SPLIT_FOLDER, "merge", "high", reason, artist, discs_from_titles, folder, &members));
         }
 
         // ── A2. One folder, different titles, each album on its own disc ──
@@ -699,9 +846,9 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
         // IV" share the 4.
         let numbers: Vec<Option<i64>> = members
             .iter()
-            .map(|f| leading_number(leaf_of(&f.folder_under(&parent).raw)).map(i64::from))
+            .map(|f| folder_number(leaf_of(&f.folder_under(&parent).raw)).map(i64::from))
             .collect();
-        let numbered = numbers.iter().all(|n| n.is_some()) && {
+        let folders_numbered = numbers.iter().all(|n| n.is_some()) && {
             let by_folder: HashMap<&str, Option<i64>> = members
                 .iter()
                 .zip(&numbers)
@@ -709,6 +856,12 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
                 .collect();
             by_folder.values().collect::<HashSet<_>>().len() == by_folder.len()
         };
+        // They suggest a box by themselves only as "1 - …", "2 - …". A bare
+        // number can be an album's whole title ("19", "21", "25"), so those
+        // number the discs of a box something else points to (2026-12-22),
+        // and point to none.
+        let numbered = folders_numbered
+            && members.iter().all(|f| leading_number(leaf_of(&f.folder_under(&parent).raw)).is_some());
         let (stem, confidence, how) = if all_same {
             (Some(norms[0].clone()), "high", "one title")
         } else if colon_same {
@@ -742,7 +895,7 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
         // members' titles alone — never the box folder's name (their call,
         // 2026-10-19: a ripper's decoration, and the cleaner was a guess).
         // Numbered folders can number the discs when the files don't.
-        let discs_from_folders = if numbered {
+        let discs_from_folders = if folders_numbered {
             disc_assignment(&members, &numbers).map(|m| (m, "the folder order"))
         } else {
             None
@@ -784,33 +937,69 @@ pub(crate) fn detect(facts: &[Fact]) -> Vec<Hint> {
         if distinct_groups(&facts_only) >= 2 {
             continue;
         }
-        let tails: Vec<&str> = members.iter().filter_map(|(_, t)| t.as_deref()).collect();
-        let mut years: Vec<&str> = facts_only.iter().filter_map(|f| f.year.as_deref()).filter(|y| !y.is_empty()).collect();
-        years.sort_unstable();
-        years.dedup();
-        let same_year = years.len() == 1 && facts_only.iter().all(|f| f.year.as_deref().is_some_and(|y| !y.is_empty()));
+        let years_of = |members: &[&Fact]| -> Vec<String> {
+            let mut years: Vec<String> = members.iter().filter_map(|f| f.year.clone()).filter(|y| !y.is_empty()).collect();
+            years.sort_unstable();
+            years.dedup();
+            years
+        };
+        // The files' own word, where no folder says it (as A2 and B2 read it
+        // where one does): one title, no edition tail, and every album
+        // wholly on a disc number of its own — the discs of one set, not
+        // editions of it (2026-12-21: a server keeping a set's two disc
+        // folders as two albums, each tagged with its own disc number,
+        // was offered as separate releases). Two editions are each a whole
+        // album and both start at disc 1, so they never read this way. A
+        // one-folder box's disc (box_discs) is here for its editions
+        // elsewhere, and its disc number is its place in the box.
+        let own_disc: Vec<Option<i64>> = facts_only.iter().map(|f| single_disc(f)).collect();
+        let discs_distinct = members.iter().all(|(_, tail)| tail.is_none())
+            && !facts_only.iter().any(|f| box_discs.contains(&f.id))
+            && own_disc.iter().all(|d| d.is_some())
+            && own_disc.iter().collect::<HashSet<_>>().len() == own_disc.len();
+        if discs_distinct {
+            let mut members = facts_only;
+            members.sort_by_key(|f| single_disc(f));
+            let discs: Vec<String> = members.iter().filter_map(|f| single_disc(f)).map(|d| d.to_string()).collect();
+            // Years that disagree leave room for two works of one name.
+            let confidence = if years_of(&members).len() <= 1 { "high" } else { "medium" };
+            let reason = format!("Same title, each on a disc number of its own ({})", discs.join(", "));
+            let folder = parent_of(&members[0].folders[0].key).to_string();
+            for f in &members {
+                taken.insert(f.id);
+            }
+            hints.push(make_hint(KIND_DISCS, "merge", confidence, reason, None, None, &folder, &members));
+            continue;
+        }
         // Same tags in separate folders used to FUSE at scan time; since
         // 2026-10-19 (user's call) the scanner keeps them apart and this is
         // where they're offered — likely with one year, possible otherwise
         // (So Far Gone: 2009 and 2019 are the EP and the mixtape, two
         // albums, which only a person can say).
-        let (confidence, reason) = if !tails.is_empty() {
-            let mut shown: Vec<String> = tails.iter().map(|t| format!("“{t}”")).collect();
-            shown.sort();
-            shown.dedup();
-            ("medium", format!("Same title with edition tails {}", shown.join(", ")))
-        } else if same_year {
-            ("high", format!("Same title and year ({}) in separate folders", years[0]))
-        } else if years.is_empty() {
-            ("medium", "Same title in separate folders".to_string())
-        } else {
-            ("medium", format!("Same title in separate folders ({})", years.join(", ")))
-        };
-        let folder = parent_of(&facts_only[0].folders[0].key).to_string();
-        for f in &facts_only {
-            taken.insert(f.id);
+        for members in by_songs(members) {
+            let facts_only: Vec<&Fact> = members.iter().map(|(f, _)| *f).collect();
+            let mut tails: Vec<String> =
+                members.iter().filter_map(|(_, t)| t.as_ref()).map(|t| format!("“{t}”")).collect();
+            tails.sort();
+            tails.dedup();
+            let years = years_of(&facts_only);
+            let same_year = years.len() == 1 && facts_only.iter().all(|f| f.year.as_deref().is_some_and(|y| !y.is_empty()));
+            let (confidence, reason) = if !tails.is_empty() {
+                ("medium", format!("Same title with edition tails {}", tails.join(", ")))
+            } else if same_year {
+                ("high", format!("Same title and year ({}) in separate folders", years[0]))
+            } else if years.is_empty() {
+                ("medium", "Same title in separate folders".to_string())
+            } else {
+                ("medium", format!("Same title in separate folders ({})", years.join(", ")))
+            };
+            let reason = with_song_count(reason, &facts_only);
+            let folder = parent_of(&facts_only[0].folders[0].key).to_string();
+            for f in &facts_only {
+                taken.insert(f.id);
+            }
+            hints.push(make_hint(KIND_EDITIONS, "versions", confidence, reason, None, None, &folder, &facts_only));
         }
-        hints.push(make_hint(KIND_EDITIONS, "versions", confidence, reason, None, None, &folder, &facts_only));
     }
 
     hints
@@ -852,6 +1041,74 @@ fn subfolder_of(track_dirs: &[String], under: &str) -> Option<String> {
     common.filter(|c| !c.is_empty()).map(|c| c.join("/"))
 }
 
+/// A SERVER library: the folder the server keeps each release's files in,
+/// for the rules that read folders. An album made from a server's album
+/// has only a made-up folder here ("srv-<id>", one per server album), so
+/// those rules saw nothing: a set whose two disc folders the server keeps
+/// as two albums read as two editions, where a library of files says discs
+/// (2026-12-21). Read ONLY to say which kind of suggestion a group is —
+/// nothing on a server library is combined here, and what the files need is
+/// fixed in the files.
+///
+/// `rows` = (album, the release's made-up folder, one of its tracks' paths
+/// on the server). The answer is keyed the same way, and holds a release
+/// only when the server gave a path for every one of its tracks and they
+/// sit in one folder, or in folders side by side (their parent, then — the
+/// scanner lifts an album to the folder its files share, too). The folders
+/// are given from where the library's files start (the part of the path
+/// they all share), as a library of files gives its own from its root.
+fn server_folders(rows: &[(i64, String, Option<String>)]) -> HashMap<(i64, String), String> {
+    fn segments(path: &str) -> Vec<&str> {
+        path.split(['\\', '/']).filter(|s| !s.is_empty()).collect()
+    }
+    // Each release's track folders; None once a track has no path.
+    let mut dirs: HashMap<(i64, &str), Option<Vec<Vec<&str>>>> = HashMap::new();
+    for (album_id, folder, path) in rows {
+        let entry = dirs.entry((*album_id, folder.as_str())).or_insert_with(|| Some(Vec::new()));
+        let dir = path.as_deref().map(segments).and_then(|mut segs| {
+            segs.pop()?; // the file's own name
+            Some(segs)
+        });
+        match (entry.as_mut(), dir) {
+            (Some(list), Some(dir)) => {
+                if !list.contains(&dir) {
+                    list.push(dir);
+                }
+            }
+            _ => *entry = None,
+        }
+    }
+    let mut found: Vec<((i64, &str), Vec<&str>)> = Vec::new();
+    for (key, list) in dirs {
+        let Some(list) = list else { continue };
+        let one = match list.as_slice() {
+            [] => continue,
+            [only] => only.clone(),
+            [first, rest @ ..] => {
+                let parent = &first[..first.len().saturating_sub(1)];
+                if parent.is_empty() || rest.iter().any(|d| d.len() != first.len() || &d[..d.len() - 1] != parent) {
+                    continue;
+                }
+                parent.to_vec()
+            }
+        };
+        found.push((key, one));
+    }
+    // What every folder starts with: the library's root on the server.
+    let mut root: Option<Vec<&str>> = None;
+    for (_, dir) in &found {
+        root = Some(match root {
+            None => dir.clone(),
+            Some(r) => r.into_iter().zip(dir).take_while(|(a, b)| a == *b).map(|(a, _)| a).collect(),
+        });
+    }
+    let skip = root.map(|r| r.len()).unwrap_or(0);
+    found
+        .into_iter()
+        .map(|((album_id, folder), dir)| ((album_id, folder.to_string()), dir[skip..].join("/")))
+        .collect()
+}
+
 pub(crate) async fn load_facts(pool: &SqlitePool, library_id: &str) -> Result<Vec<Fact>, String> {
     let rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
         "SELECT al.id, al.title, al.folder_path, al.release_date FROM album al
@@ -877,8 +1134,8 @@ pub(crate) async fn load_facts(pool: &SqlitePool, library_id: &str) -> Result<Ve
     for (id, name) in credit_rows {
         credits.entry(id).or_default().push(name);
     }
-    let track_rows: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT me.parent_id, t.disc_number, t.track_number FROM track t
+    let track_rows: Vec<(i64, Option<i64>, Option<i64>, String)> = sqlx::query_as(
+        "SELECT me.parent_id, t.disc_number, t.track_number, t.title FROM track t
          JOIN media_entry me ON me.id = t.id
          WHERE me.library_id = ? AND me.parent_id IS NOT NULL",
     )
@@ -888,8 +1145,13 @@ pub(crate) async fn load_facts(pool: &SqlitePool, library_id: &str) -> Result<Ve
     .map_err(|e| e.to_string())?;
     let mut counts: HashMap<i64, i64> = HashMap::new();
     let mut slots: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
-    for (album_id, disc, track) in track_rows {
+    let mut songs: HashMap<i64, HashSet<String>> = HashMap::new();
+    for (album_id, disc, track, title) in track_rows {
         *counts.entry(album_id).or_insert(0) += 1;
+        let song = song_key(&title);
+        if !song.is_empty() {
+            songs.entry(album_id).or_default().insert(song);
+        }
         if let Some(n) = track {
             slots.entry(album_id).or_default().push((disc.unwrap_or(1), n));
         }
@@ -929,15 +1191,69 @@ pub(crate) async fn load_facts(pool: &SqlitePool, library_id: &str) -> Result<Ve
     for (id, path) in release_rows {
         release_folders.entry(id).or_default().push(path);
     }
+    // A server library is matched to nothing here, and its albums are the
+    // server's: what its tags say about MusicBrainz is all there is to go
+    // by (rule T, and the "these are different albums" block).
+    let mut tagged_groups: HashMap<i64, String> = HashMap::new();
+    let mut tagged_releases: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut server_dirs: HashMap<(i64, String), String> = HashMap::new();
+    let remote = crate::remote::is_remote(pool, library_id).await;
+    if remote {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT al.id, al.mb_release_group_id FROM album al
+             JOIN media_entry me ON me.id = al.id
+             WHERE me.library_id = ? AND al.mb_release_group_id IS NOT NULL AND al.mb_release_group_id <> ''",
+        )
+        .bind(library_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        tagged_groups = rows.into_iter().map(|(id, g)| (id, g.to_lowercase())).collect();
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT DISTINCT ar.album_id, lower(ar.mb_release_id) FROM album_release ar
+             JOIN media_entry me ON me.id = ar.album_id
+             WHERE me.library_id = ? AND ar.mb_release_id IS NOT NULL AND ar.mb_release_id <> ''
+             ORDER BY 1, 2",
+        )
+        .bind(library_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        for (id, release) in rows {
+            tagged_releases.entry(id).or_default().push(release);
+        }
+        // Where the server keeps each release's files (see server_folders).
+        let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT ar.album_id, ar.folder_path, r.path FROM album_release ar
+             JOIN track_release tr ON tr.release_id = ar.id
+             LEFT JOIN remote_track r ON r.track_id = tr.track_id
+             JOIN media_entry me ON me.id = ar.album_id
+             WHERE me.library_id = ?",
+        )
+        .bind(library_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        server_dirs = server_folders(&rows);
+    }
+    // A release's folder as the rules read it: on a server library, the
+    // server's own where it is known. Where it isn't, the made-up one still
+    // keeps the album apart from every other, and there is no folder name
+    // to show for it.
+    let folder_of = |album_id: i64, path: &str| match server_dirs.get(&(album_id, path.to_string())) {
+        Some(dir) => Folder::new(dir),
+        None if remote => Folder { key: folder_key(path), raw: String::new() },
+        None => Folder::new(path),
+    };
     Ok(rows
         .into_iter()
         .map(|(id, title, folder_path, release_date)| {
             // The default release's folder first, then the others in order.
-            let mut folders = vec![Folder::new(&folder_path)];
+            let mut folders = vec![folder_of(id, &folder_path)];
             let mut more = release_folders.remove(&id).unwrap_or_default();
             more.sort();
             for path in more {
-                let d = Folder::new(&path);
+                let d = folder_of(id, &path);
                 if !folders.iter().any(|x| x.key == d.key) {
                     folders.push(d);
                 }
@@ -950,18 +1266,52 @@ pub(crate) async fn load_facts(pool: &SqlitePool, library_id: &str) -> Result<Ve
                 credits: credits.remove(&id).unwrap_or_default(),
                 track_count: counts.get(&id).copied().unwrap_or(0),
                 slots: slots.remove(&id).unwrap_or_default(),
-                group: groups.remove(&id).map(|(_, v)| v),
+                songs: songs.remove(&id).unwrap_or_default(),
+                group: groups.remove(&id).map(|(_, v)| v).or_else(|| tagged_groups.remove(&id)),
+                tagged_releases: tagged_releases.remove(&id).unwrap_or_default(),
             }
         })
         .collect())
 }
 
-/// Recompute the library's hints and bring the stored set in step: rows
-/// whose member set is gone leave, new ones arrive, changed ones update in
-/// place (their created_at stays). Runs at the end of every scan.
+/// Do all of these albums already sit in ONE release group of the server's
+/// plugin (`linked`: album id → the groups it is in)?
+fn already_linked(members: &[i64], linked: &HashMap<i64, HashSet<String>>) -> bool {
+    let Some(first) = members.first().and_then(|id| linked.get(id)) else { return false };
+    first.iter().any(|group| members.iter().all(|id| linked.get(id).is_some_and(|g| g.contains(group))))
+}
+
+/// Are this library's hints shown at all? A library of files: always. A
+/// server library: only where accepting one has somewhere to go — the
+/// server's plugin holds release groups and this account may change them.
+async fn hints_shown(pool: &SqlitePool, library_id: &str) -> bool {
+    if !crate::remote::is_remote(pool, library_id).await {
+        return true;
+    }
+    let plugin = crate::remote::plugin_state(pool, library_id).await;
+    plugin.release_groups && plugin.can_edit
+}
+
+/// Recompute the library's hints. Runs at the end of every scan, and after
+/// anything else that changes what the detector reads.
 pub(crate) async fn refresh_hints(pool: &SqlitePool, library_id: &str) -> Result<usize, String> {
+    let found = recompute(pool, library_id).await?;
+    // The last open one may just have gone, with a queued pass waiting for it.
+    crate::pass_gate::check_queued();
+    Ok(found)
+}
+
+/// Run the detector and bring the stored set in step: rows whose member set
+/// is gone leave, new ones arrive, changed ones update in place (their
+/// created_at stays).
+async fn recompute(pool: &SqlitePool, library_id: &str) -> Result<usize, String> {
     let facts = load_facts(pool, library_id).await?;
-    let hints = detect(&facts);
+    let mut hints = detect(&facts);
+    // A server library: albums already linked as releases of one album in
+    // the server's plugin, and not yet built as one here (the library's
+    // next refresh does that), are not suggested again.
+    let linked = crate::remote::album_groups(pool, library_id).await?;
+    hints.retain(|h| !already_linked(&h.member_ids, &linked));
     let keep: HashSet<&str> = hints.iter().map(|h| h.key.as_str()).collect();
     let stored: Vec<(String,)> = sqlx::query_as("SELECT key FROM album_shape_hint WHERE library_id = ?")
         .bind(library_id)
@@ -1071,7 +1421,7 @@ pub struct ShapeHintLite {
 /// hints were computed by the old rules, and the next read recomputes them
 /// instead of showing stale cards until a scan happens to run (seen
 /// 2026-10-18: a rule change left the old two-member Bad 25 card up).
-pub const DETECTOR_VERSION: i64 = 9;
+pub const DETECTOR_VERSION: i64 = 14;
 
 /// Hint rows are computed at scan end; a library scanned before the
 /// detector existed (or before its current rules) has none, or stale ones.
@@ -1089,7 +1439,7 @@ async fn ensure_computed(pool: &SqlitePool, library_id: &str) -> Result<(), Stri
     if done.is_some_and(|(v,)| v == want) {
         return Ok(());
     }
-    refresh_hints(pool, library_id).await?;
+    recompute(pool, library_id).await?;
     sqlx::query(
         "INSERT INTO library_setting (library_id, key, value) VALUES (?, 'shape_hints_computed', ?)
          ON CONFLICT(library_id, key) DO UPDATE SET value = excluded.value",
@@ -1113,6 +1463,9 @@ fn parse_disc_map(s: Option<String>) -> Option<Vec<DiscAssignView>> {
 /// The library's open hints, members as ids only. Likely first, then the
 /// smaller group (the card pill shows the first hint an album is in).
 pub(crate) async fn lite_hints(pool: &SqlitePool, library_id: &str) -> Result<Vec<ShapeHintLite>, String> {
+    if !hints_shown(pool, library_id).await {
+        return Ok(Vec::new());
+    }
     ensure_computed(pool, library_id).await?;
     let rows: Vec<(String, String, String, String, String, Option<String>, Option<String>, String)> =
         sqlx::query_as(
@@ -1149,6 +1502,31 @@ pub(crate) async fn lite_hints(pool: &SqlitePool, library_id: &str) -> Result<Ve
     Ok(out)
 }
 
+/// How many suggestions still want an answer — what the matching pass waits
+/// for (pass_gate.rs). Exactly the ones the combines page lists: a hint down
+/// to one living album has nothing left to answer and no card to answer it
+/// on, so it can't be what holds a pass up.
+pub(crate) async fn open_count(pool: &SqlitePool, library_id: &str) -> Result<i64, String> {
+    let open = lite_hints(pool, library_id).await?;
+    if open.is_empty() {
+        return Ok(0);
+    }
+    let albums: HashSet<i64> = sqlx::query_scalar(
+        "SELECT al.id FROM album al JOIN media_entry me ON me.id = al.id
+         WHERE me.library_id = ?
+           AND NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = al.id)
+           AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = al.id)",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?
+    .into_iter()
+    .collect();
+    let living = |h: &&ShapeHintLite| h.member_ids.iter().filter(|id| albums.contains(id)).count() >= 2;
+    Ok(open.iter().filter(living).count() as i64)
+}
+
 #[derive(Serialize)]
 pub struct ShapeHintView {
     pub key: String,
@@ -1160,6 +1538,10 @@ pub struct ShapeHintView {
     /// mode 'merge': disc numbers the members' tracks take with the
     /// combine (see Hint::disc_map). None = the discs as tagged.
     pub disc_map: Option<Vec<DiscAssignView>>,
+    /// The discs land on one another even with those numbers: the card
+    /// leads with Match as one release. Read off the albums as they are
+    /// now, not stored with the hint.
+    pub overlap: bool,
     /// Folder leaf the hint is about.
     pub folder: String,
     pub member_ids: Vec<i64>,
@@ -1177,6 +1559,9 @@ pub struct ShapeHints {
 #[tauri::command]
 pub async fn get_album_shape_hints(state: State<'_, AppState>, library_id: String) -> Result<ShapeHints, String> {
     let pool = &state.app_db;
+    if !hints_shown(pool, &library_id).await {
+        return Ok(ShapeHints { hints: Vec::new(), dismissed: 0 });
+    }
     ensure_computed(pool, &library_id).await?;
     let rows: Vec<(String, String, String, String, String, Option<String>, Option<String>, String, String)> = sqlx::query_as(
         "SELECT h.key, h.kind, h.mode, h.confidence, h.reason, h.album_artist, h.disc_map, h.folder, h.member_ids
@@ -1253,6 +1638,8 @@ pub async fn get_album_shape_hints(state: State<'_, AppState>, library_id: Strin
     for (key, kind, mode, confidence, reason, album_artist, disc_map, folder, member_ids) in rows {
         let ids: Vec<i64> = serde_json::from_str(&member_ids).unwrap_or_default();
         let disc_map = parse_disc_map(disc_map);
+        let member_facts: Vec<&Fact> = ids.iter().filter_map(|id| by_id.get(id).copied()).collect();
+        let overlap = discs_overlap(&mode, &member_facts, disc_map.as_deref());
         let mut members: Vec<ShapeMember> = ids
             .iter()
             .filter_map(|id| by_id.get(id))
@@ -1293,6 +1680,7 @@ pub async fn get_album_shape_hints(state: State<'_, AppState>, library_id: Strin
             reason,
             album_artist,
             disc_map,
+            overlap,
             folder: leaf_of(&folder).to_string(),
             member_ids: ids,
             members,
@@ -1323,6 +1711,8 @@ pub async fn dismiss_album_shape_hint(state: State<'_, AppState>, library_id: St
     .execute(&state.app_db)
     .await
     .map_err(|e| e.to_string())?;
+    // It may have been the last one a queued pass was waiting for.
+    crate::pass_gate::check_queued();
     Ok(())
 }
 
@@ -1361,8 +1751,81 @@ mod tests {
             credits: credits.iter().map(|c| c.to_string()).collect(),
             track_count: slots.len() as i64,
             slots: slots.to_vec(),
+            songs: HashSet::new(),
             group: None,
+            tagged_releases: Vec::new(),
         }
+    }
+
+    /// The same album as a SERVER library's: what its tags say about
+    /// MusicBrainz — one release group, and a release id per release.
+    fn tagged(mut f: Fact, group: &str, releases: &[&str]) -> Fact {
+        f.group = Some(group.to_string());
+        f.tagged_releases = releases.iter().map(|r| r.to_string()).collect();
+        f
+    }
+
+    #[test]
+    fn tags_naming_one_group_suggest_releases_on_a_server_library() {
+        // Nothing else pairs these: different titles, years and folders.
+        let facts = vec![
+            tagged(fact(1, "First Light", "srv-a", "2001", &["Aurora Vale"], &slots(1, 1, 5)), "rg-1", &["rel-1"]),
+            tagged(fact(2, "First Light: The Sessions", "srv-b", "2011", &["Aurora Vale"], &slots(1, 1, 7)), "rg-1", &["rel-2"]),
+            tagged(fact(3, "Collected", "srv-c", "2015", &["Aurora Vale"], &slots(1, 1, 5)), "rg-2", &["rel-3"]),
+        ];
+        let hints = detect(&facts);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        let h = &hints[0];
+        assert_eq!((h.kind.as_str(), h.mode.as_str(), h.confidence.as_str()), (KIND_EDITIONS, "versions", "high"));
+        assert_eq!(h.member_ids, vec![1, 2]);
+        assert!(h.reason.contains("MusicBrainz release group"), "{}", h.reason);
+    }
+
+    #[test]
+    fn one_tagged_release_in_two_albums_is_not_two_releases() {
+        // The same release id on both: its discs, split by the server —
+        // not for the tags rule, whatever the disc rules make of it.
+        let facts = vec![
+            tagged(fact(1, "Box", "srv-a", "2001", &["Aurora Vale"], &slots(1, 1, 5)), "rg-1", &["rel-1"]),
+            tagged(fact(2, "Box", "srv-b", "2001", &["Aurora Vale"], &slots(2, 1, 5)), "rg-1", &["rel-1"]),
+        ];
+        assert!(detect(&facts).iter().all(|h| !h.reason.contains("MusicBrainz release group")));
+    }
+
+    #[test]
+    fn tags_naming_different_groups_block_a_suggestion() {
+        // Same title and artist would pair as editions; the tags say they
+        // are different albums.
+        let plain = vec![
+            fact(1, "Greatest Hits", "srv-a", "1990", &["Brass Lantern"], &slots(1, 1, 5)),
+            fact(2, "Greatest Hits", "srv-b", "2004", &["Brass Lantern"], &slots(1, 1, 5)),
+        ];
+        assert_eq!(detect(&plain).len(), 1);
+        let told: Vec<Fact> = plain
+            .into_iter()
+            .map(|f| {
+                let (group, release) = (format!("rg-{}", f.id), format!("rel-{}", f.id));
+                tagged(f, &group, &[release.as_str()])
+            })
+            .collect();
+        assert!(detect(&told).is_empty());
+    }
+
+    #[test]
+    fn albums_linked_in_one_group_are_not_suggested_again() {
+        let linked: HashMap<i64, HashSet<String>> = [
+            (1, HashSet::from(["g1".to_string()])),
+            (2, HashSet::from(["g1".to_string(), "g2".to_string()])),
+            (3, HashSet::from(["g2".to_string()])),
+        ]
+        .into_iter()
+        .collect();
+        assert!(already_linked(&[1, 2], &linked));
+        assert!(already_linked(&[2, 3], &linked));
+        // No one group holds all three; and album 4 is in none.
+        assert!(!already_linked(&[1, 2, 3], &linked));
+        assert!(!already_linked(&[1, 4], &linked));
+        assert!(!already_linked(&[], &linked));
     }
 
     fn slots(disc: i64, from: i64, to: i64) -> Vec<(i64, i64)> {
@@ -1573,6 +2036,68 @@ mod tests {
     }
 
     #[test]
+    fn disc_titles_in_one_folder_number_the_discs() {
+        // Both discs' files say disc 1; only the titles tell them apart.
+        let p = "Jack Wall/Jack Wall - 2012 - Call of Duty Black Ops 2 OST [FLAC]";
+        let a = &["Jack Wall"];
+        let mut facts = vec![
+            fact(1, "Call of Duty: Black Ops 2 (Disc 1)", p, "2012", a, &slots(1, 1, 25)),
+            fact(2, "Call of Duty: Black Ops 2 (Disc 2)", p, "2012", a, &slots(1, 1, 24)),
+        ];
+        let only = |facts: &[Fact]| {
+            let mut hints = detect(facts);
+            assert_eq!(hints.len(), 1, "{hints:?}");
+            hints.remove(0)
+        };
+        let h = only(&facts);
+        assert_eq!((h.kind.as_str(), h.mode.as_str(), h.confidence.as_str()), (KIND_SPLIT_FOLDER, "merge", "high"));
+        assert_eq!(h.disc_map.as_deref(), Some(&[(2, 2)][..]));
+        assert!(h.reason.ends_with("discs numbered from the titles' disc tails"), "{}", h.reason);
+
+        // Said by the second disc alone: the first keeps its files' number.
+        facts[0].title = "Call of Duty: Black Ops 2".to_string();
+        let h = only(&facts);
+        assert_eq!((h.mode.as_str(), h.disc_map.as_deref()), ("merge", Some(&[(2, 2)][..])));
+
+        // Said by neither: nothing to number them by.
+        facts[1].title = "Call of Duty: Black Ops 2 (Extras)".to_string();
+        let h = only(&facts);
+        assert_eq!((h.mode.as_str(), h.disc_map), ("versions", None));
+    }
+
+    #[test]
+    fn a_title_names_its_disc_wherever_it_says_it() {
+        let named = |title: &str| named_disc(&norm_key(title));
+        assert_eq!(named("I am... Sasha Fierce (Disc 2)"), Some(2));
+        assert_eq!(named("The Lady Sings (Disc 3: The Later Years)"), Some(3));
+        assert_eq!(named("All Eyez On Me CD1 (Remastered)"), Some(1));
+        assert_eq!(named("Call of Duty: Black Ops 2"), None);
+        assert_eq!(named(""), None);
+    }
+
+    #[test]
+    fn a_bare_number_for_a_folder_numbers_a_box_but_suggests_none() {
+        let p = "Xzibit/Xzibit - Man vs Machine (2002) [FLAC]";
+        let hints = detect(&[
+            fact(1, "Man vs Machine", &format!("{p}/1"), "2002", &["Xzibit"], &slots(1, 1, 16)),
+            fact(2, "Man vs Machine", &format!("{p}/2"), "2002", &["Xzibit"], &slots(1, 1, 3)),
+        ]);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        let h = &hints[0];
+        assert_eq!((h.kind.as_str(), h.mode.as_str(), h.confidence.as_str()), (KIND_DISCS, "merge", "high"));
+        assert_eq!(h.disc_map.as_deref(), Some(&[(2, 2)][..]));
+        assert!(h.reason.ends_with("discs numbered from the folder order"), "{}", h.reason);
+
+        // Three albums whose titles happen to be numbers.
+        let hints = detect(&[
+            fact(1, "19", "Pop/Studio Albums/19", "2008", &["Adele"], &slots(1, 1, 12)),
+            fact(2, "21", "Pop/Studio Albums/21", "2011", &["Adele"], &slots(1, 1, 11)),
+            fact(3, "25", "Pop/Studio Albums/25", "2015", &["Adele"], &slots(1, 1, 11)),
+        ]);
+        assert!(hints.is_empty(), "{hints:?}");
+    }
+
+    #[test]
     fn colon_subtitles_under_one_album_folder_are_discs() {
         let p = "Billie Holiday/The Lady Sings";
         let facts = vec![
@@ -1633,6 +2158,17 @@ mod tests {
         // Disc 1 stays as it is; the others move.
         assert_eq!(h.disc_map.as_deref(), Some(&[(2, 2), (3, 3)][..]));
         assert!(h.reason.contains("folder order"), "{}", h.reason);
+        assert!(!overlaps(h, &facts));
+    }
+
+    /// What the suggestions page works out for a hint's card.
+    fn overlaps(h: &Hint, facts: &[Fact]) -> bool {
+        let members: Vec<&Fact> = facts.iter().filter(|f| h.member_ids.contains(&f.id)).collect();
+        let map: Option<Vec<DiscAssignView>> = h
+            .disc_map
+            .as_ref()
+            .map(|m| m.iter().map(|&(album_id, disc_no)| DiscAssignView { album_id, disc_no }).collect());
+        discs_overlap(&h.mode, &members, map.as_deref())
     }
 
     #[test]
@@ -1660,6 +2196,9 @@ mod tests {
         let map = bx_hint.disc_map.as_ref().expect("folder numbers carried");
         assert!(map.contains(&(4, 4)), "{map:?}"); // side 2 (disc 2) → 4
         assert!(map.contains(&(5, 7)), "{map:?}"); // bonus (disc 11) → 7
+        // The card leads with Match as one release for the box, not the pair.
+        assert!(overlaps(bx_hint, &facts));
+        assert!(!overlaps(pair, &facts));
     }
 
     #[test]
@@ -1691,6 +2230,63 @@ mod tests {
         assert!(hints[0].reason.contains("2009, 2019"), "{}", hints[0].reason);
     }
 
+    /// An album with these songs, in a folder of its own.
+    fn album_of(id: i64, title: &str, year: &str, songs: &[&str]) -> Fact {
+        let mut f = fact(id, title, &format!("Band/{id}"), year, &["Band"], &slots(1, 1, songs.len() as i64));
+        f.songs = songs.iter().map(|s| song_key(s)).collect();
+        f
+    }
+
+    #[test]
+    fn albums_without_a_song_in_common_are_not_editions() {
+        let parts = [
+            album_of(1, "Feuerfalter Part 01", "2013", &["Everybody Wants to Go", "Hashtag"]),
+            album_of(2, "Feuerfalter Part 02", "2014", &["Tempelhof", "Purple Noise"]),
+        ];
+        assert!(detect(&parts).is_empty(), "{:?}", detect(&parts));
+
+        // The blue one is an album of its own; the green one has an edition.
+        let hints = detect(&[
+            album_of(1, "Weezer", "1994", &["My Name Is Jonas", "Say It Ain't So"]),
+            album_of(2, "Weezer (The Green Album)", "2001", &["Hash Pipe", "Island in the Sun", "Photograph"]),
+            album_of(3, "Weezer (Deluxe Edition)", "2001", &["Hash Pipe", "Island in the Sun (Live)", "Sugar Booger"]),
+        ]);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].member_ids, vec![2, 3]);
+        assert_eq!(
+            hints[0].reason,
+            "Same title with edition tails “Deluxe Edition”, “The Green Album” · 2 songs in common"
+        );
+    }
+
+    #[test]
+    fn one_title_and_year_stays_suggested_without_a_song_in_common() {
+        // It may be a set with both discs tagged disc 1.
+        let hints = detect(&[
+            album_of(1, "The Set", "2003", &["One", "Two"]),
+            album_of(2, "The Set", "2003", &["Three", "Four"]),
+        ]);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].reason, "Same title and year (2003) in separate folders · no songs in common");
+        // Another year, and nothing says they belong together.
+        let hints = detect(&[
+            album_of(1, "The Set", "2003", &["One", "Two"]),
+            album_of(2, "The Set", "2011", &["Three", "Four"]),
+        ]);
+        assert!(hints.is_empty(), "{hints:?}");
+    }
+
+    #[test]
+    fn songs_compare_without_their_endings() {
+        for title in ["Strobe", "Strobe (Extended Mix)", "STROBE [Live] (2015 Remaster)", "Strobe - Remastered 2009"] {
+            assert_eq!(song_key(title), "strobe", "{title}");
+        }
+        assert_eq!(song_key("Part One - The Beginning"), norm_key("Part One - The Beginning"));
+        assert_eq!(song_key("(Intro)"), "intro");
+        assert_eq!(song_key("?"), "?");
+        assert_eq!(song_key(" "), "");
+    }
+
     #[test]
     fn same_title_and_year_in_separate_folders_is_likely() {
         let facts = vec![
@@ -1701,6 +2297,86 @@ mod tests {
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].confidence, "high");
         assert_eq!(hints[0].mode, "versions");
+    }
+
+    #[test]
+    fn same_title_on_disc_numbers_of_their_own_is_one_set() {
+        // A server library's albums, no folder known for either: one title,
+        // one artist, a year — and the tags put each wholly on its own disc.
+        let a = &["Alexandre Desplat"];
+        let set = || {
+            vec![
+                fact(1, "The Hallows", "srv-a", "2010", a, &slots(2, 1, 6)),
+                fact(2, "The Hallows", "srv-b", "2010", a, &slots(1, 1, 26)),
+            ]
+        };
+        let hints = detect(&set());
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        let h = &hints[0];
+        assert_eq!((h.kind.as_str(), h.mode.as_str(), h.confidence.as_str()), (KIND_DISCS, "merge", "high"));
+        assert_eq!(h.member_ids, vec![1, 2]);
+        assert!(h.reason.contains("disc number of its own (1, 2)"), "{}", h.reason);
+
+        // Years that disagree: still discs by the tags, but only possible.
+        let mut facts = set();
+        facts[0].year = Some("2011".to_string());
+        let hints = detect(&facts);
+        assert_eq!((hints[0].kind.as_str(), hints[0].confidence.as_str()), (KIND_DISCS, "medium"));
+
+        // An edition tail says editions, whatever the discs.
+        let mut facts = set();
+        facts[0].title = "The Hallows (Deluxe)".to_string();
+        let hints = detect(&facts);
+        assert_eq!(hints[0].kind, KIND_EDITIONS);
+
+        // One of them spread over two discs is a whole album of its own.
+        let mut facts = set();
+        facts[1].slots.extend(slots(2, 1, 3));
+        let hints = detect(&facts);
+        assert_eq!(hints[0].kind, KIND_EDITIONS);
+    }
+
+    #[test]
+    fn a_servers_folders_are_read_from_its_track_paths() {
+        let row = |album: i64, folder: &str, path: Option<&str>| (album, folder.to_string(), path.map(str::to_string));
+        let rows = vec![
+            // Two disc folders of one set, kept as two albums.
+            row(1, "srv-a", Some("/media/music/John Williams/Hallows (2010)/CD 1/01 Obliviate.flac")),
+            row(1, "srv-a", Some("/media/music/John Williams/Hallows (2010)/CD 1/02 Snape.flac")),
+            row(2, "srv-b", Some("/media/music/John Williams/Hallows (2010)/CD 2/01 Voldemort.flac")),
+            // One album over two disc folders: the folder they share.
+            row(3, "srv-c", Some("/media/music/2Pac/All Eyez On Me/CD1/01.flac")),
+            row(3, "srv-c", Some("/media/music/2Pac/All Eyez On Me/CD2/01.flac")),
+            // A Windows server's path.
+            row(4, "srv-d", Some("\\media\\music\\Radiohead\\Kid A\\01.flac")),
+            // A track with no path: nothing is said for its release.
+            row(5, "srv-e", Some("/media/music/Drake/So Far Gone/01.flac")),
+            row(5, "srv-e", None),
+            // Files in folders that aren't side by side: nothing either.
+            row(6, "srv-f", Some("/media/music/Mix/A/01.flac")),
+            row(6, "srv-f", Some("/media/music/Other/Deep/B/01.flac")),
+        ];
+        let dirs = server_folders(&rows);
+        let at = |album: i64, folder: &str| dirs.get(&(album, folder.to_string())).map(String::as_str);
+        // From where the library's files start ("/media/music").
+        assert_eq!(at(1, "srv-a"), Some("John Williams/Hallows (2010)/CD 1"));
+        assert_eq!(at(2, "srv-b"), Some("John Williams/Hallows (2010)/CD 2"));
+        assert_eq!(at(3, "srv-c"), Some("2Pac/All Eyez On Me"));
+        assert_eq!(at(4, "srv-d"), Some("Radiohead/Kid A"));
+        assert_eq!(at(5, "srv-e"), None);
+        assert_eq!(at(6, "srv-f"), None);
+
+        // Read as folders, the two disc folders are what a library of files
+        // would say of them: subfolders of one album folder.
+        let a = &["Alexandre Desplat"];
+        let facts = vec![
+            fact(1, "The Hallows", at(1, "srv-a").unwrap(), "2010", a, &slots(1, 1, 26)),
+            fact(2, "The Hallows", at(2, "srv-b").unwrap(), "2010", a, &slots(2, 1, 6)),
+        ];
+        let hints = detect(&facts);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!((hints[0].kind.as_str(), hints[0].mode.as_str(), hints[0].confidence.as_str()), (KIND_DISCS, "merge", "high"));
+        assert!(hints[0].reason.contains("inside one album folder"), "{}", hints[0].reason);
     }
 
     #[test]

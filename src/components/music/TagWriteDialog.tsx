@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "@/lib/toast";
 import { ChevronDown, ChevronRight, HardDriveDownload } from "lucide-react";
@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Skeleton, useHandoff } from "@/components/ui/skeleton";
 import { MATCH_LOCK_TITLE, useMatchLock } from "@/hooks/libraryRuns";
+import { WindowedList } from "./WindowedList";
 
 /** "Write to files" — the preview-then-commit dialog for pushing waverunner's
  *  resolved values (edits, else MusicBrainz, else tags) into the audio files.
@@ -22,10 +23,11 @@ import { MATCH_LOCK_TITLE, useMatchLock } from "@/hooks/libraryRuns";
  *  changes are written. Refused files (stacked ID3 tags, read-only) stay
  *  listed with the reason so the count is never a surprise. */
 
-export interface TagWriteScope {
-  kind: "album" | "track" | "artist";
-  id: number;
-}
+export type TagWriteScope =
+  | { kind: "album" | "track" | "artist"; id: number }
+  /** Tracks picked by a list (the Sources page): previewed from the last
+   *  scan instead of the files, and written as a background job. */
+  | { kind: "listed"; libraryId: string; ids: number[] };
 
 interface TagChange {
   field: string;
@@ -51,12 +53,53 @@ interface TagWritePlan {
   refused: number;
 }
 
-interface TagWriteOutcome {
+export interface TagWriteOutcome {
   written: number;
   unchanged: number;
   failed: string[];
   mismatched: string[];
   edits_dropped: number;
+}
+
+/** How a write went, as the toast's one line and its detail. */
+export function describeOutcome(r: TagWriteOutcome): { line: string; detail: string | undefined } {
+  const line = [
+    `${r.written} ${r.written === 1 ? "file" : "files"} written`,
+    r.failed.length > 0 && `${r.failed.length} failed`,
+    r.mismatched.length > 0 && `${r.mismatched.length} read back differently`,
+    r.edits_dropped > 0 && `${r.edits_dropped} ${r.edits_dropped === 1 ? "edit" : "edits"} now in the files`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const all = [...r.failed, ...r.mismatched];
+  const shown = all.slice(0, 4);
+  if (all.length > shown.length) shown.push(`and ${all.length - shown.length} more`);
+  return { line, detail: shown.join("\n") || undefined };
+}
+
+type PlanLine = { key: string; folder: string } | { key: string; file: TagFilePlan };
+
+/** The plan as one flat list: files under their folder's heading, when there
+ *  is more than one folder. A listed plan spans the library, where two
+ *  albums' folders can share a name, so there each run gets its own. */
+function planLines(plan: TagWritePlan, listed: boolean): PlanLine[] {
+  const groups: { folder: string; files: TagFilePlan[] }[] = [];
+  const byName = new Map<string, TagFilePlan[]>();
+  for (const f of plan.files) {
+    const last = groups[groups.length - 1];
+    const files = listed ? (last?.folder === f.folder ? last.files : undefined) : byName.get(f.folder);
+    if (files) {
+      files.push(f);
+    } else {
+      const fresh = [f];
+      byName.set(f.folder, fresh);
+      groups.push({ folder: f.folder, files: fresh });
+    }
+  }
+  return groups.flatMap((g, i) => [
+    ...(groups.length > 1 ? [{ key: `folder-${i}`, folder: g.folder }] : []),
+    ...g.files.map((file) => ({ key: `file-${file.track_id}`, file })),
+  ]);
 }
 
 export function TagWriteDialog({
@@ -95,7 +138,10 @@ export function TagWriteDialog({
     let cancelled = false;
     (async () => {
       try {
-        const p = await invoke<TagWritePlan>("get_tag_write_plan", { scope: scope.kind, id: scope.id });
+        const p =
+          scope.kind === "listed"
+            ? await invoke<TagWritePlan>("get_listed_write_plan", { libraryId: scope.libraryId, trackIds: scope.ids })
+            : await invoke<TagWritePlan>("get_tag_write_plan", { scope: scope.kind, id: scope.id });
         if (cancelled) return;
         setPlan(p);
         // Small plans open every file's diff; big ones start folded.
@@ -122,18 +168,22 @@ export function TagWriteDialog({
     if (!scope || !plan) return;
     setBusy(true);
     try {
+      if (scope.kind === "listed") {
+        // Exactly the files previewed. The job has its line in the sidebar;
+        // how it went is a toast from App (`tags-written`).
+        await invoke("start_tag_write", {
+          libraryId: scope.libraryId,
+          trackIds: plan.files.map((f) => f.track_id),
+        });
+        onOpenChange(false);
+        return;
+      }
       const r = await invoke<TagWriteOutcome>("apply_tag_write", { scope: scope.kind, id: scope.id });
-      const parts = [
-        `${r.written} ${r.written === 1 ? "file" : "files"} written`,
-        r.failed.length > 0 && `${r.failed.length} failed`,
-        r.mismatched.length > 0 && `${r.mismatched.length} read back differently`,
-        r.edits_dropped > 0 && `${r.edits_dropped} ${r.edits_dropped === 1 ? "edit" : "edits"} now in the files`,
-      ].filter(Boolean);
-      const detail = [...r.failed, ...r.mismatched].slice(0, 4).join("\n");
+      const { line, detail } = describeOutcome(r);
       if (r.failed.length > 0) {
-        toast.warning(parts.join(" · "), { description: detail || undefined });
+        toast.warning(line, { description: detail });
       } else {
-        toast.success(parts.join(" · "), { description: detail || undefined });
+        toast.success(line, { description: detail });
       }
       if (r.written > 0) onDone?.();
       onOpenChange(false);
@@ -144,9 +194,46 @@ export function TagWriteDialog({
     }
   };
 
-  // Group by release folder when there's more than one.
-  const folders = plan ? Array.from(new Set(plan.files.map((f) => f.folder))) : [];
-  const grouped = folders.length > 1;
+  const listed = scope?.kind === "listed";
+  const lines = useMemo(() => (plan ? planLines(plan, listed) : []), [plan, listed]);
+
+  const fileLine = (f: TagFilePlan) => {
+    const dim = f.refused !== null || f.changes.length === 0;
+    const expandable = f.changes.length > 0;
+    const isOpen = open.has(f.track_id);
+    return (
+      <div className="rounded-md pb-0.5">
+        <button
+          type="button"
+          disabled={!expandable}
+          onClick={() => toggle(f.track_id)}
+          className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-sm ${
+            expandable ? "hover:bg-accent" : "cursor-default"
+          } ${dim ? "text-muted-foreground" : ""}`}
+        >
+          <span className="w-3.5 shrink-0 text-muted-foreground">
+            {expandable && (isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}
+          </span>
+          <span className="min-w-0 flex-1 truncate">{f.file_name}</span>
+          <span className="shrink-0 text-[11px] text-muted-foreground">
+            {f.refused !== null
+              ? "won't write"
+              : f.changes.length === 0
+                ? "unchanged"
+                : `${f.changes.length} ${f.changes.length === 1 ? "field" : "fields"}`}
+          </span>
+        </button>
+        {f.refused !== null && <p className="px-7 pb-1.5 text-xs text-muted-foreground">{f.refused}</p>}
+        {expandable && isOpen && (
+          <div className="mb-1 ml-5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-border/60 bg-muted/30 px-2.5 py-1.5 text-xs">
+            {f.changes.map((c) => (
+              <ChangeRow key={c.field} change={c} />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <Dialog open={scope !== null} onOpenChange={(o) => { if (!o && !busy) onOpenChange(false); }}>
@@ -206,6 +293,8 @@ export function TagWriteDialog({
               {plan.refused > 0 && ` · ${plan.refused} can't be written`}
               . Tags are rewritten in place; edits the files then carry are cleared unless
               MusicBrainz says otherwise.
+              {listed &&
+                " This is as of the last scan: each file is checked again first, and one whose tags changed since is left alone. It runs in the background."}
             </p>
             {plan.notes.length > 0 && (
               <ul className="flex shrink-0 flex-col gap-1 text-xs text-muted-foreground">
@@ -218,59 +307,25 @@ export function TagWriteDialog({
               </ul>
             )}
             <DialogBody className="-mx-1 px-1">
-              <div className="flex flex-col gap-0.5">
-                {folders.map((folder) => (
-                  <div key={folder} className="flex flex-col gap-0.5">
-                    {grouped && (
-                      <p className="mt-2 truncate px-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground first:mt-0">
-                        {folder}
-                      </p>
-                    )}
-                    {plan.files
-                      .filter((f) => f.folder === folder)
-                      .map((f) => {
-                        const dim = f.refused !== null || f.changes.length === 0;
-                        const expandable = f.changes.length > 0;
-                        const isOpen = open.has(f.track_id);
-                        return (
-                          <div key={f.track_id} className="rounded-md">
-                            <button
-                              type="button"
-                              disabled={!expandable}
-                              onClick={() => toggle(f.track_id)}
-                              className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-sm ${
-                                expandable ? "hover:bg-accent" : "cursor-default"
-                              } ${dim ? "text-muted-foreground" : ""}`}
-                            >
-                              <span className="w-3.5 shrink-0 text-muted-foreground">
-                                {expandable &&
-                                  (isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}
-                              </span>
-                              <span className="min-w-0 flex-1 truncate">{f.file_name}</span>
-                              <span className="shrink-0 text-[11px] text-muted-foreground">
-                                {f.refused !== null
-                                  ? "won't write"
-                                  : f.changes.length === 0
-                                    ? "unchanged"
-                                    : `${f.changes.length} ${f.changes.length === 1 ? "field" : "fields"}`}
-                              </span>
-                            </button>
-                            {f.refused !== null && (
-                              <p className="px-7 pb-1.5 text-xs text-muted-foreground">{f.refused}</p>
-                            )}
-                            {expandable && isOpen && (
-                              <div className="mb-1 ml-5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-border/60 bg-muted/30 px-2.5 py-1.5 text-xs">
-                                {f.changes.map((c) => (
-                                  <ChangeRow key={c.field} change={c} />
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                  </div>
-                ))}
-              </div>
+              <WindowedList
+                items={lines}
+                keyOf={(l) => l.key}
+                estimateRowHeight={30}
+                resetKey={`tag-write|${plan.title}|${lines.length}`}
+                renderRow={(l, i) =>
+                  "folder" in l ? (
+                    <p
+                      className={`truncate px-1 pb-0.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground ${
+                        i > 0 ? "pt-2" : ""
+                      }`}
+                    >
+                      {l.folder}
+                    </p>
+                  ) : (
+                    fileLine(l.file)
+                  )
+                }
+              />
             </DialogBody>
           </div>
         )}

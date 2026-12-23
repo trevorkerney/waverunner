@@ -648,7 +648,7 @@ export function AlbumEditDialog({ albumId, libraryId, open, onOpenChange, onSave
         const picks: PickedArtist[] = v.artist_credits.map((name, i) => {
           const c = choices[i];
           return c
-            ? { name: c.name, id: c.id, image: c.image, releaseCount: c.release_count }
+            ? { name: c.name, creditedAs: name, id: c.id, image: c.image, releaseCount: c.release_count }
             : { name, isNew: true };
         });
         setView(v);
@@ -679,8 +679,10 @@ export function AlbumEditDialog({ albumId, libraryId, open, onOpenChange, onSave
       .map((s) => s.trim())
       .filter(Boolean);
     if (JSON.stringify(genres) !== JSON.stringify(view.genres)) fields.genres = genres;
+    // A row left alone keeps the name it is credited by: saving some other
+    // field must not respell the credit to the artist page's title.
     const artists = artistPicks.flatMap((p) => {
-      const name = p?.name.trim() ?? "";
+      const name = p?.creditedAs ?? p?.name.trim() ?? "";
       return name ? [name] : [];
     });
     if (JSON.stringify(artists) !== JSON.stringify(view.artist_credits)) {

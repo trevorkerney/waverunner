@@ -107,13 +107,13 @@ export function Titlebar() {
         <MenubarMenu>
           <MenubarTrigger className="text-xs px-2 py-0">Edit</MenubarTrigger>
           <MenubarContent>
-            <MenubarItem disabled>Coming soon</MenubarItem>
+            <MenubarItem disabled>Coming soon™&#xFE0E;</MenubarItem>
           </MenubarContent>
         </MenubarMenu>
         <MenubarMenu>
           <MenubarTrigger className="text-xs px-2 py-0">View</MenubarTrigger>
           <MenubarContent>
-            <MenubarItem disabled>Coming soon</MenubarItem>
+            <MenubarItem disabled>Coming soon™&#xFE0E;</MenubarItem>
           </MenubarContent>
         </MenubarMenu>
       </Menubar>

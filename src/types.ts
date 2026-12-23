@@ -69,8 +69,20 @@ export interface ServerSummary {
   is_admin: boolean;
   /** False = the saved sign-in is gone from the password store. */
   signed_in: boolean;
+  /** It had the waverunner plugin the last time it was asked (the stored
+   *  answer; `server_plugin_ask` asks it now). */
+  plugin: boolean;
   /** The waverunner libraries made from it. */
   libraries: { id: string; name: string; format: string }[];
+}
+
+/** The waverunner plugin on a Jellyfin server, as the server answered just
+ *  now (remote.rs, PluginSeen). */
+export interface ServerPluginSeen {
+  version: string;
+  /** Can this app work with it? "ok"; "newer" = the plugin is made for a
+   *  newer app than this one; "older" = this app needs a newer plugin. */
+  fit: "ok" | "newer" | "older";
 }
 
 /** One of a server's own libraries, as a picker shows it. */
@@ -106,6 +118,19 @@ export interface EntriesResponse {
 export interface ShapeDiscAssign {
   album_id: number;
   disc_no: number;
+}
+
+/** What a library's server offers through the waverunner plugin for
+ *  Jellyfin, as last heard (remote.rs, PluginState). All false for a
+ *  library of files, a Subsonic library, and a Jellyfin server without the
+ *  plugin. */
+export interface ServerPluginState {
+  /** The plugin is there and holds release groups: albums the server
+   *  keeps apart, linked as releases of one album. */
+  release_groups: boolean;
+  /** The signed-in account may change what the plugin holds (it is an
+   *  administrator of the server). */
+  can_edit: boolean;
 }
 
 /** A shape hint (albums that look like one album, music_shape.rs) with its
@@ -256,6 +281,10 @@ export type ViewSpec =
   | { kind: "tracks";             libraryId: string }
   | { kind: "loose-tracks";       libraryId: string }
   | { kind: "music-issues";       libraryId: string }
+  /** Suggested combines: albums that look like one album (ShapeHints.tsx).
+   *  A page, so it has a place in the history: an album opened from a
+   *  suggestion goes Back to the suggestions. */
+  | { kind: "combines";           libraryId: string }
   /** The metadata center as a page (music: MusicBrainz review, with Sources
    *  as its first tab; video: TMDB match report). */
   | { kind: "metadata";           libraryId: string };

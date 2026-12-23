@@ -185,7 +185,7 @@ export function LibraryRunBanner({ run, library }: { run: PromptRun; library: Li
   return <VideoPrompt run={run} library={library} />;
 }
 
-/** The running pass's detail — stage bar, ETA, sweep, Skip remaining — at
+/** The running pass's detail — stage bar, sweep, Skip remaining — at
  *  the top of the library's Metadata page (where the sidebar line leads). */
 export function MatchRunStrip({ libraryId, className }: { libraryId: string; className?: string }) {
   const { runFor } = useLibraryRuns();
@@ -429,7 +429,7 @@ function MatchRunning({ run, className = "" }: { run: MatchRun; className?: stri
           <p className="truncate text-sm font-medium">
             {headline}
             {p ? ` — ${Math.min(p.done + 1, p.total)}/${p.total}` : "…"}
-            {music && (
+            {music && run.sweep != null && (
               <span className="ml-2 text-xs font-normal text-muted-foreground">
                 sweep {run.sweep} of up to 3
               </span>

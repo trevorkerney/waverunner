@@ -16,9 +16,9 @@ import type { CenterFocus } from "@/components/music/MetadataCenter";
 import { collectPageState, requestPageRestore, type MetadataPageState } from "@/lib/pageState";
 import { Toaster } from "@/components/ui/sonner";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { PassGateDialog, type PassGate } from "@/components/music/PassGateDialog";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/lib/toast";
+import { describeOutcome, type TagWriteOutcome } from "@/components/music/TagWriteDialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { isServerLibrary, libraryHasPlaylists, libraryRootLabel, hasServerPlaylists, PlaylistSync, Library, MediaEntry, EntriesResponse, BreadcrumbItem, ViewSpec, PersonInfo, PersonSummary, PersonRole, PlaylistSummary, PlaylistsResponse, PlaylistContents, SortPreset, LibraryCounts, GenreSummary, EntryWatchFlags, MusicQueueItem, ShapeHintLite } from "@/types";
@@ -136,9 +136,6 @@ function App() {
   // from the registry. The sidebar draws a line per job; the waveform preload
   // also has a progress window the user can minimize and reattach to.
   const backgroundJobs = useBackgroundJobs();
-  // The pass gate: a matching pass asked for while the library still owes
-  // fingerprints (see PassGateDialog). Set by the open-match handler.
-  const [passGate, setPassGate] = useState<PassGate | null>(null);
   const wavePreloadJob = backgroundJobs.find((j) => j.kind === "waveform-preload") ?? null;
   const [wavePreloadOpen, setWavePreloadOpen] = useState(false);
   useEffect(() => {
@@ -950,7 +947,7 @@ function App() {
       // (HomePage / MusicIssuesPage / TracksPage) — just clear grid state.
       // Scroll restores like any grid (the restore waits out the self-fetch);
       // Home is libraryless and keys under a fixed "home" prefix.
-      if (view.kind === "home" || view.kind === "music-issues" || view.kind === "tracks" || view.kind === "loose-tracks" || view.kind === "metadata") {
+      if (view.kind === "home" || view.kind === "music-issues" || view.kind === "tracks" || view.kind === "loose-tracks" || view.kind === "combines" || view.kind === "metadata") {
         setEntries([]);
         setPeople(null);
         setPlaylists(null);
@@ -1568,28 +1565,9 @@ function App() {
       if (lib) void runs.rescan(lib);
     };
     const onOpenMatch = (e: Event) => {
-      const detail = (e as CustomEvent).detail as { libraryId?: string; force?: boolean } | undefined;
-      const lib = libraries.find((l) => l.id === detail?.libraryId);
-      if (!lib) return;
-      // `force` = the gate's own "Run now" (or the queued line's): no
-      // second asking.
-      if (detail?.force) {
-        void runs.startMatch(lib);
-        return;
-      }
-      // The pass gate (their call, 2026-10-20): owed fingerprints ask
-      // first, the job running or stopped alike. The estimate is one
-      // query; an error just lets the pass through.
-      void invoke<{ to_fingerprint: number; to_look_up: number; running: boolean }>(
-        "acoustid_estimate",
-        { libraryId: lib.id },
-      )
-        .then((est) => {
-          const owed = est.to_fingerprint + est.to_look_up;
-          if (owed > 0 || est.running) setPassGate({ library: lib, owed });
-          else void runs.startMatch(lib);
-        })
-        .catch(() => void runs.startMatch(lib));
+      const libraryId = (e as CustomEvent).detail?.libraryId as string | undefined;
+      const lib = libraries.find((l) => l.id === libraryId);
+      if (lib) void runs.startMatch(lib);
     };
     window.addEventListener("waverunner:open-rescan", onOpenRescan);
     window.addEventListener("waverunner:open-match", onOpenMatch);
@@ -1974,6 +1952,34 @@ function App() {
     [activeView, breadcrumbs, loadView, saveScrollPosition]
   );
 
+  // Suggested-combines page (the Albums banner's Review, a card's pill, the
+  // Metadata guide's Go): appended to the current chain like Loose tracks.
+  // A PAGE and not the dialog it was (their call, 2026-12-22) so that an
+  // album opened from a suggestion goes Back to the suggestions. A pill
+  // passes its hint's key: the page lands on that card, once (the nonce —
+  // coming Back to the page restores the scroll instead).
+  const [combinesFocus, setCombinesFocus] = useState<{ key: string; nonce: number } | null>(null);
+  const openCombines = useCallback(
+    (libraryId: string, focusKey?: string) => {
+      setCombinesFocus(focusKey ? { key: focusKey, nonce: Date.now() } : null);
+      if (activeView?.kind === "combines" && activeView.libraryId === libraryId) {
+        return; // already there
+      }
+      saveScrollPosition();
+      const view: ViewSpec = { kind: "combines", libraryId };
+      const newBreadcrumbs: BreadcrumbItem[] = [
+        ...breadcrumbs,
+        { id: null, title: "Suggested combines", view },
+      ];
+      setActiveView(view);
+      setSelectedEntry(null);
+      setSearch("");
+      pushHistory();
+      loadView(view, null, newBreadcrumbs, false);
+    },
+    [activeView, breadcrumbs, loadView, saveScrollPosition]
+  );
+
   // Loving a track changes the artists grid's loved AGGREGATES ("N loved"
   // subtitles, Most-loved order) which are baked into the cached grid.
   // Debounced refetch straight into the cache (and the live grid when the
@@ -2099,7 +2105,7 @@ function App() {
         // at the library root so the detail page actually renders.
         if (
           activeView &&
-          ["people-list", "people-all", "genres", "playlists", "tracks", "loose-tracks", "music-issues", "metadata"].includes(
+          ["people-list", "people-all", "genres", "playlists", "tracks", "loose-tracks", "music-issues", "combines", "metadata"].includes(
             activeView.kind,
           )
         ) {
@@ -2332,9 +2338,30 @@ function App() {
       const lib = librariesRef.current.find((l) => l.id === event.payload.libraryId);
       if (lib) afterLibraryChangedRef.current(lib);
     });
+    // Tags written from the Sources page's list. Whatever was written
+    // stands, however the job ended.
+    const unWritten = listen<{
+      libraryId: string;
+      outcome: TagWriteOutcome;
+      cancelled: boolean;
+      stopped: string | null;
+    }>("tags-written", (event) => {
+      const { libraryId, outcome, cancelled, stopped } = event.payload;
+      const { line, detail } = describeOutcome(outcome);
+      if (stopped) {
+        toast.error(`Writing tags stopped: ${stopped}`, { description: [line, detail].filter(Boolean).join("\n") });
+      } else if (outcome.failed.length > 0 || outcome.mismatched.length > 0) {
+        toast.warning(cancelled ? `Writing tags cancelled · ${line}` : line, { description: detail });
+      } else {
+        toast.success(cancelled ? `Writing tags cancelled · ${line}` : line);
+      }
+      const lib = librariesRef.current.find((l) => l.id === libraryId);
+      if (lib) afterLibraryChangedRef.current(lib);
+    });
     return () => {
       unDone.then((fn) => fn());
       unFailed.then((fn) => fn());
+      unWritten.then((fn) => fn());
     };
   }, []);
 
@@ -3379,7 +3406,8 @@ function App() {
             musicPlaying={musicState.isActive && musicState.isPlaying}
             metadataFocus={mbReviewFocus}
             onOpenMusicAlbumFromMetadata={openMusicAlbumFromCenter}
-            onOpenMusicAlbumsFromMetadata={(libraryId) => selectView({ kind: "albums", libraryId })}
+            onOpenCombines={openCombines}
+            combinesFocus={combinesFocus}
             hasLibraries={libraries.length > 0}
             onMetadataChanged={(libraryId) => {
               // A match/undo landed on the page — same recipe as a rescan:
@@ -3460,20 +3488,6 @@ function App() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      {/* The pass gate — see PassGateDialog; opened by the open-match
-          handler when the library still owes fingerprints. */}
-      <PassGateDialog
-        gate={passGate}
-        job={
-          passGate
-            ? backgroundJobs.find(
-                (j) => j.kind === "acoustid-fingerprint" && j.library_id === passGate.library.id,
-              ) ?? null
-            : null
-        }
-        onClose={() => setPassGate(null)}
-        onRunNow={(lib) => void runs.startMatch(lib)}
-      />
       <Toaster position="top-center" />
     </div>
   );

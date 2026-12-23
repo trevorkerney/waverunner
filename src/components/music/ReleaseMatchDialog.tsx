@@ -190,6 +190,31 @@ function effectivePlan(plan: ReleasePlan, manual: Manual, rejected: Set<number>)
   return { albums, unplaced, ok, media, free, slots, forced };
 }
 
+/** The combine-info read, as far as this dialog needs it. */
+interface PickInfo {
+  id: number;
+  artist: string | null;
+  track_count: number;
+  editions: { discs: { disc_no: number; tracks: { track_no: number | null }[] }[] }[];
+}
+
+/** How many discs the picks really are. Files that claim one place (every
+ *  film of a box tagged disc 1) are different discs; files that share a disc
+ *  number and fill different places (one disc split into several albums by
+ *  its tags) are the same one. So: for each disc number, the most times any
+ *  one of its track numbers is taken. */
+function countDiscs(info: PickInfo[]): number {
+  const takenBy = new Map<number, Map<number | null, number>>();
+  for (const edition of info.flatMap((a) => a.editions)) {
+    for (const d of edition.discs) {
+      const taken = takenBy.get(d.disc_no) ?? new Map<number | null, number>();
+      for (const n of new Set(d.tracks.map((t) => t.track_no))) taken.set(n, (taken.get(n) ?? 0) + 1);
+      takenBy.set(d.disc_no, taken);
+    }
+  }
+  return [...takenBy.values()].reduce((n, taken) => n + Math.max(1, ...taken.values()), 0);
+}
+
 export function ReleaseMatchDialog({
   open,
   libraryId,
@@ -222,10 +247,10 @@ export function ReleaseMatchDialog({
   const [manual, setManual] = useState<Manual>({});
   const [rejected, setRejected] = useState<Set<number>>(() => new Set());
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
-  // What the picks hold, to set against the releases' track counts
-  // (user's ask, 2026-10-19): the sum over the albums, from the same
+  // What the picks hold, to set against the releases' own counts (user's
+  // ask, 2026-10-19; discs instead of albums 2026-12-23): from the same
   // combine-info read that seeds the artist.
-  const [ourTracks, setOurTracks] = useState<number | null>(null);
+  const [ours, setOurs] = useState<{ discs: number; tracks: number } | null>(null);
   const mbBusy = useMbBusy();
   const { shown, visible } = useContentSwap(step);
   const busy = searching || planning || applying;
@@ -267,17 +292,17 @@ export function ReleaseMatchDialog({
     setManual({});
     setRejected(new Set());
     setExpanded(new Set());
-    setOurTracks(null);
+    setOurs(null);
     setQuery("");
     setArtist("");
     void (async () => {
       let a = "";
-      let total: number | null = null;
+      let held: { discs: number; tracks: number } | null = null;
       try {
-        const info = await invoke<{ id: number; artist: string | null; track_count: number }[]>("get_combine_info", {
+        const info = await invoke<PickInfo[]>("get_combine_info", {
           albumIds: picked.map((p) => p.id),
         });
-        total = info.reduce((n, x) => n + x.track_count, 0);
+        held = { discs: countDiscs(info), tracks: info.reduce((n, x) => n + x.track_count, 0) };
         const counts = new Map<string, { name: string; n: number }>();
         for (const x of info) {
           const name = x.artist?.trim();
@@ -292,7 +317,7 @@ export function ReleaseMatchDialog({
       }
       if (gen !== openGen.current) return;
       setArtist(a);
-      setOurTracks(total);
+      setOurs(held);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
@@ -420,20 +445,24 @@ export function ReleaseMatchDialog({
   const fade = `transition-opacity duration-200 ${visible ? "opacity-100" : "opacity-0"}`;
   // The picks' own size leads the picker steps, so a release's track count
   // can be read against it (a box with a DVD runs a few past it).
-  const hold = ourTracks != null ? `Your ${picked.length} albums hold ${ourTracks} tracks. ` : "";
+  // One line for the step at hand and nothing about the next one (their go,
+  // 2026-12-23); the title is the button's own words.
+  const hold = ours
+    ? `${ours.discs} ${ours.discs === 1 ? "disc" : "discs"}, ${ours.tracks} ${ours.tracks === 1 ? "track" : "tracks"}. `
+    : "";
   const description =
     shown === "groups"
-      ? `${hold}Find the album on MusicBrainz, then pick the release your files are. A pasted release-group or release id or URL goes straight there.`
+      ? `${hold}Search for the album they all belong to.`
       : shown === "releases"
-        ? `${hold}Releases of “${group?.title ?? ""}” on MusicBrainz — pick the one your files are. Every track is then placed on its media by title and length, and you see the result before anything is written.`
-        : "Where each album's tracks land on the release. Open an album for its track-by-track mapping; a track the release didn't take by title and length can be placed on a free slot by hand. Confirming combines the albums with these numbers and matches the release.";
+        ? `${hold}Pick the release of “${group?.title ?? ""}” that you have.`
+        : "Where your tracks land on the release. Open an album to see its tracks, or to place any that didn’t fit. Nothing changes until you confirm.";
 
   return (
     <Dialog open={open} onOpenChange={(o) => !busy && onOpenChange(o)}>
       {/* Static (modal rule): the lists and the plan scroll in the body. */}
       <DialogContent size="2xl" height="xl">
         <DialogHeader>
-          <DialogTitle>Match {picked.length} albums as one release</DialogTitle>
+          <DialogTitle>Match as one release</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         {/* -ml-1 / pl-1 and -mt-1 / pt-1: the scroll region clips on every
@@ -455,7 +484,7 @@ export function ReleaseMatchDialog({
                 <Input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Album title, or a MusicBrainz id / URL"
+                  placeholder="Album title or a MusicBrainz id / URL"
                   className="h-8 text-sm"
                   disabled={busy}
                 />

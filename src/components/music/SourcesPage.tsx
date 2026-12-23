@@ -1,17 +1,24 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronRight, Disc3, Music2, Users } from "lucide-react";
+import { ChevronRight, Disc3, HardDriveDownload, Music2, Users } from "lucide-react";
 import { Spinner } from "../ui/spinner";
 import { Input } from "../ui/input";
+import { Button } from "../ui/button";
 import { useGridWindow } from "@/hooks/useGridWindow";
+import { MATCH_LOCK_TITLE, useMatchLock } from "@/hooks/libraryRuns";
+import { useBackgroundJobs } from "@/lib/backgroundJobs";
+import { useTagWriting } from "@/lib/tagWriting";
+import { trackDisplayTitle } from "./musicQueue";
+import { TagWriteDialog, type TagWriteScope } from "./TagWriteDialog";
 
 /** Where each value came from. Every album and loose track, grouped by
  *  artist, against the three tiers the library resolves from: what the
  *  files' tags say, what MusicBrainz said when matched, and what the user
  *  changed by hand. The column furthest right with a value is the one the
  *  library shows — except an edit made BEFORE the match (prematch), which
- *  sits in the Edits column but yields to MusicBrainz's value. Read-only —
- *  a picture of the tiered store, nothing more. */
+ *  sits in the Edits column but yields to MusicBrainz's value. The values
+ *  are read-only here; what the page can do is list the files that don't
+ *  carry what the library shows, and write them. */
 
 interface TierValue {
   tag: string | null;
@@ -24,6 +31,8 @@ interface TierValue {
 interface TierTrack {
   id: number;
   title: string;
+  /** Its file, only when it has no title. */
+  file_path: string | null;
   disc: number;
   number: number | null;
   /** Matched to a MusicBrainz recording. */
@@ -44,6 +53,8 @@ interface TierRow {
   id: number;
   kind: "album" | "track";
   title: string;
+  /** A track's file, only when it has no title. */
+  file_path: string | null;
   matched: boolean;
   pinned_releases: number;
   fields: Record<string, TierValue>;
@@ -111,17 +122,6 @@ function identityRows(id: ArtistIdentity): { key: string; label: string; cells: 
     rows.push({ key: "kept", label: "Kept separate from", cells });
   }
   return rows;
-}
-
-/** Any identity fact the user wrote (the "Only edited" filter's test). */
-function identityEdited(id: ArtistIdentity): boolean {
-  return (
-    id.aliases.some((a) => a.source === "user") ||
-    id.persona_of != null ||
-    id.personas.length > 0 ||
-    id.splits.length > 0 ||
-    id.kept_separate.length > 0
-  );
 }
 
 function identityEmpty(id: ArtistIdentity): boolean {
@@ -226,6 +226,55 @@ function disagrees(v: TierValue): boolean {
   return new Set(vals).size > 1;
 }
 
+/** What a row goes by: its title, or its file's name when it has none. */
+function rowName(r: { title: string; file_path: string | null }): string {
+  return r.title.trim() || !r.file_path ? r.title : trackDisplayTitle(r.title, r.file_path);
+}
+
+/** The fields each track's file is behind on (track id → field keys). */
+type Unwritten = Map<number, string[]>;
+
+/** FIELD_LABEL is cut to fit the grid's narrow label column; in a sentence
+ *  these read in full ("album" alone sounds like the album itself). */
+const FIELD_IN_WORDS: Record<string, string> = {
+  title: "title",
+  credits: "artists",
+  album_artists: "album artists",
+  album: "album title",
+  date: "date",
+  genres: "genres",
+  track_number: "track number",
+  disc_number: "disc number",
+  disc_subtitle: "disc name",
+  composer: "composer",
+  label: "label",
+  catalog_number: "catalog number",
+  bpm: "BPM",
+  comment: "comment",
+  lyrics: "lyrics",
+  mb_recording_id: "MusicBrainz recording",
+  mb_release_id: "MusicBrainz release",
+  mb_release_group_id: "MusicBrainz release group",
+};
+
+/** "album title, disc name" — a pending track's fields, in the grid's order. */
+function pendingLabel(fields: string[]): string {
+  const rank = (f: string) => {
+    const i = FIELD_ORDER.indexOf(f);
+    return i < 0 ? FIELD_ORDER.length : i;
+  };
+  return [...fields]
+    .sort((a, b) => rank(a) - rank(b))
+    .map((f) => FIELD_IN_WORDS[f] ?? f)
+    .join(", ");
+}
+
+/** The album title is the one album-level value its row shows that goes in
+ *  the files, as each track's album field. */
+function albumPending(tracks: TierTrack[], pending: Unwritten): string[] {
+  return tracks.some((t) => pending.get(t.id)?.includes("album")) ? ["title"] : [];
+}
+
 function rowDisagrees(fields: Record<string, TierValue>): boolean {
   return Object.values(fields).some(disagrees);
 }
@@ -289,15 +338,23 @@ function TierCell({
 }
 
 /** The row's field lines: every field any tier holds, in display order,
- *  narrowed to disagreements when that filter is on. */
-function rowEntries(fields: Record<string, TierValue>, onlyDisagreeing: boolean): [string, TierValue][] {
-  return fieldsInOrder(fields).filter(([, v]) => !onlyDisagreeing || disagrees(v));
+ *  narrowed to disagreements when that filter is on, and to `only` (the
+ *  fields not in the files yet) when that one is. */
+function rowEntries(
+  fields: Record<string, TierValue>,
+  onlyDisagreeing: boolean,
+  only?: string[] | null,
+): [string, TierValue][] {
+  return fieldsInOrder(fields).filter(
+    ([f, v]) => (!onlyDisagreeing || disagrees(v)) && (!only || only.includes(f)),
+  );
 }
 
 /** The matrix per library, kept after the tab unmounts: opening Sources
  *  again paints the last picture at once and refetches behind it (the
  *  fetch walks every stored value in the library). */
 const matrixCache = new Map<string, TierMatrix>();
+const unwrittenCache = new Map<string, Unwritten>();
 
 /** One line of the flattened grid — what the window slices. Nesting
  *  (artist → album → release → tracks) is flattened so every visible line
@@ -307,7 +364,17 @@ type FlatRow =
   | { key: string; kind: "identity"; g: TierGroup; row: ReturnType<typeof identityRows>[number] }
   | { key: string; kind: "row"; r: TierRow }
   | { key: string; kind: "release"; rel: TierRelease; album: TierRow }
-  | { key: string; kind: "tracks"; rel: TierRelease; nested: boolean; shown: TierTrack[]; open: boolean }
+  // `narrowed`: the filters picked the tracks in `shown`; otherwise it's the
+  // whole release, opened and closed by hand.
+  | {
+      key: string;
+      kind: "tracks";
+      rel: TierRelease;
+      nested: boolean;
+      shown: TierTrack[];
+      open: boolean;
+      narrowed: boolean;
+    }
   | { key: string; kind: "track"; t: TierTrack; nested: boolean };
 
 /** What the lines render against — the tier columns, the grid template,
@@ -316,12 +383,28 @@ interface LineCtx {
   tiers: { key: Tier; label: string; hint: string }[];
   cols: string;
   onlyDisagreeing: boolean;
-  filtering: boolean;
+  /** Set while "Not in the files yet" is on: lines narrow to those fields. */
+  pending: Unwritten | null;
   toggleTracks: (releaseId: number) => void;
 }
 
+function TagsToUpdate({ fields }: { fields: string[] }) {
+  const text = `tags to update: ${pendingLabel(fields)}`;
+  return (
+    <p className="truncate text-[10px] text-muted-foreground" title={text}>
+      {text}
+    </p>
+  );
+}
+
 function lineRow(r: TierRow, ctx: LineCtx) {
-  const entries = rowEntries(r.fields, ctx.onlyDisagreeing);
+  const pending =
+    ctx.pending &&
+    (r.kind === "track"
+      ? (ctx.pending.get(r.id) ?? [])
+      : albumPending(r.releases.flatMap((rel) => rel.tracks), ctx.pending));
+  const entries = rowEntries(r.fields, ctx.onlyDisagreeing, pending);
+  const name = rowName(r);
   return (
     <div
       className="grid items-start border-t border-border/60 hover:bg-accent/30"
@@ -334,8 +417,8 @@ function lineRow(r: TierRow, ctx: LineCtx) {
           <Music2 size={14} className="mt-0.5 shrink-0 text-muted-foreground" />
         )}
         <div className="min-w-0">
-          <p className="truncate text-sm" title={r.title}>
-            {r.title}
+          <p className="truncate text-sm" title={name}>
+            {name}
           </p>
           <p className="text-[10px] text-muted-foreground">
             {r.kind === "album" ? "album" : "loose track"}
@@ -343,6 +426,7 @@ function lineRow(r: TierRow, ctx: LineCtx) {
             {r.pinned_releases > 0 &&
               ` · ${r.pinned_releases} release${r.pinned_releases === 1 ? "" : "s"} pinned`}
           </p>
+          {r.kind === "track" && pending && <TagsToUpdate fields={pending} />}
           {/* A merged album is one album everywhere else; here, where every
               value's origin is on record, so is its making. Undo lives in
               Edit album. */}
@@ -368,7 +452,7 @@ function lineRow(r: TierRow, ctx: LineCtx) {
 // pinned, and the label rename. Single-release albums say it all in the
 // album row already.
 function lineRelease(rel: TierRelease, album: TierRow, ctx: LineCtx) {
-  const entries = rowEntries(rel.fields, ctx.onlyDisagreeing);
+  const entries = rowEntries(rel.fields, ctx.onlyDisagreeing, ctx.pending && []);
   return (
     <div
       className="grid items-start border-t border-border/40 bg-muted/10 hover:bg-accent/30"
@@ -394,12 +478,23 @@ function lineRelease(rel: TierRelease, album: TierRow, ctx: LineCtx) {
 }
 
 // A release's tracks: a toggle row ("12 tracks"), then one row per track
-// with title, credits, disc and track number across the tiers. Under a
-// filter only the matching tracks show, and the release opens itself (the
+// with title, credits, disc and track number across the tiers. Narrowed by
+// a filter only the matching tracks show, and the release opens itself (the
 // flattening decides that — see flatRows).
 function lineTracksToggle(row: Extract<FlatRow, { kind: "tracks" }>, ctx: LineCtx) {
-  const { rel, nested, shown, open } = row;
+  const { rel, nested, shown, open, narrowed } = row;
   const pad = nested ? "pl-14" : "pl-9";
+  // Narrowed, there is nothing to open or close: the tracks that answer the
+  // filter are shown, and the rest aren't. Just the count, then.
+  if (narrowed) {
+    return (
+      <p className={`border-t border-border/40 py-1 pr-3 text-[11px] text-muted-foreground ${pad}`}>
+        {shown.length !== rel.tracks.length
+          ? `${shown.length} of ${rel.tracks.length} tracks`
+          : `${rel.tracks.length} ${rel.tracks.length === 1 ? "track" : "tracks"}`}
+      </p>
+    );
+  }
   return (
     <button
       type="button"
@@ -407,16 +502,16 @@ function lineTracksToggle(row: Extract<FlatRow, { kind: "tracks" }>, ctx: LineCt
       className={`flex w-full items-center gap-1.5 border-t border-border/40 py-1 pr-3 text-left text-[11px] text-muted-foreground hover:bg-accent/30 hover:text-foreground ${pad}`}
     >
       <ChevronRight size={12} className={`transition-transform ${open ? "rotate-90" : ""}`} />
-      {ctx.filtering && shown.length !== rel.tracks.length
-        ? `${shown.length} of ${rel.tracks.length} tracks`
-        : `${rel.tracks.length} ${rel.tracks.length === 1 ? "track" : "tracks"}`}
+      {`${rel.tracks.length} ${rel.tracks.length === 1 ? "track" : "tracks"}`}
     </button>
   );
 }
 
 function lineTrack(t: TierTrack, nested: boolean, ctx: LineCtx) {
-  const entries = rowEntries(t.fields, ctx.onlyDisagreeing);
+  const pending = ctx.pending && (ctx.pending.get(t.id) ?? []);
+  const entries = rowEntries(t.fields, ctx.onlyDisagreeing, pending);
   const pad = nested ? "pl-14" : "pl-9";
+  const name = rowName(t);
   return (
     <div
       className="grid items-start border-t border-border/40 hover:bg-accent/30"
@@ -428,12 +523,13 @@ function lineTrack(t: TierTrack, nested: boolean, ctx: LineCtx) {
           {t.number ?? "–"}
         </span>
         <div className="min-w-0">
-          <p className="truncate text-xs" title={t.title}>
-            {t.title}
+          <p className="truncate text-xs" title={name}>
+            {name}
           </p>
           <p className="text-[10px] text-muted-foreground">
             track{t.matched && " · matched"}
           </p>
+          {pending && <TagsToUpdate fields={pending} />}
         </div>
       </div>
       {ctx.tiers.map((tier) => (
@@ -444,7 +540,7 @@ function lineTrack(t: TierTrack, nested: boolean, ctx: LineCtx) {
 }
 
 function lineArtist(g: TierGroup, ctx: LineCtx) {
-  const entries = rowEntries(g.artist_fields, ctx.onlyDisagreeing);
+  const entries = rowEntries(g.artist_fields, ctx.onlyDisagreeing, ctx.pending && []);
   return (
     <div
       className="grid items-start border-t bg-muted/30"
@@ -526,15 +622,65 @@ const SourceLine = memo(function SourceLine({ row, ctx }: { row: FlatRow; ctx: L
   }
 });
 
+/** "Write N files…": opens the preview for the listed files. On its own so
+ *  the running jobs' progress ticks re-render a button and not the page. */
+function WriteListedButton({
+  libraryId,
+  ids,
+  onOpen,
+}: {
+  libraryId: string;
+  ids: number[];
+  onOpen: () => void;
+}) {
+  const locked = useMatchLock(libraryId);
+  const writing = useBackgroundJobs().some((j) => j.kind === "tag-write" && j.library_id === libraryId);
+  return (
+    <Button
+      variant="outline"
+      size="sm"
+      className="h-8 gap-1.5"
+      disabled={ids.length === 0 || locked || writing}
+      title={
+        locked
+          ? MATCH_LOCK_TITLE
+          : writing
+            ? "Tags are already being written in this library"
+            : ids.length === 0
+              ? "Every file listed already says what the library shows"
+              : "Preview the changes, then write them to the files listed here"
+      }
+      onClick={onOpen}
+    >
+      <HardDriveDownload size={14} />
+      {ids.length === 0 ? "Write to files…" : `Write ${ids.length} ${ids.length === 1 ? "file" : "files"}…`}
+    </Button>
+  );
+}
+
 export function SourcesPage({ libraryId }: { libraryId: string }) {
   const [matrix, setMatrix] = useState<TierMatrix | null>(() => matrixCache.get(libraryId) ?? null);
   const [reloadKey, setReloadKey] = useState(0);
   const [filter, setFilter] = useState("");
   const [onlyDisagreeing, setOnlyDisagreeing] = useState(false);
-  const [onlyEdited, setOnlyEdited] = useState(false);
+  const [onlyUnwritten, setOnlyUnwritten] = useState(false);
+  const [unwritten, setUnwritten] = useState<Unwritten | null>(() => unwrittenCache.get(libraryId) ?? null);
+  const canWrite = useTagWriting(libraryId);
+  const [writeScope, setWriteScope] = useState<TagWriteScope | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    if (reloadKey === 0 && !unwrittenCache.has(libraryId)) setUnwritten(null);
+    invoke<Record<string, string[]>>("get_unwritten_fields", { libraryId })
+      .then((r) => {
+        const map: Unwritten = new Map(Object.entries(r).map(([id, fields]) => [Number(id), fields]));
+        unwrittenCache.set(libraryId, map);
+        if (!cancelled) setUnwritten(map);
+      })
+      .catch((e) => {
+        console.error("Failed to work out what isn't in the files:", e);
+        if (!cancelled) setUnwritten(new Map());
+      });
     // Only a first visit with nothing cached shows the spinner; a cached
     // arrival and later keys refetch silently behind the rows.
     if (reloadKey === 0 && !matrixCache.has(libraryId)) setMatrix(null);
@@ -573,61 +719,110 @@ export function SourcesPage({ libraryId }: { libraryId: string }) {
       }),
     [],
   );
-  const filtering = filter.trim() !== "" || onlyDisagreeing || onlyEdited;
   const q = filter.trim().toLowerCase();
-  const fieldsKeep = (title: string, fields: Record<string, TierValue>) =>
-    (!q || title.toLowerCase().includes(q)) &&
-    (!onlyDisagreeing || rowDisagrees(fields)) &&
-    (!onlyEdited || Object.values(fields).some((v) => personValue(v) != null));
-  const trackKeep = (t: TierTrack) => fieldsKeep(t.title, t.fields);
+  const hit = useCallback((name: string) => !q || name.toLowerCase().includes(q), [q]);
+  // The search finds an album by its own name or its artist's, and then it
+  // means all of the album: its tracks don't have to say the word too
+  // (their call, 2026-12-23: "ultimate" found the Star Wars box with "0 of
+  // 124 tracks"). Otherwise a track answers for itself.
+  const albumHit = useCallback(
+    (g: TierGroup, r: TierRow) => hit(g.artist_title ?? "") || hit(rowName(r)),
+    [hit],
+  );
+  // The files that are behind and answer the filters: what "Not in the
+  // files yet" lists and what the button writes, so the two never differ. A
+  // track answers for itself or through its album or artist (filtering for
+  // an album means all of it).
+  const listed = useMemo(() => {
+    const out = new Set<number>();
+    if (!matrix || !unwritten || unwritten.size === 0) return out;
+    for (const g of matrix.groups) {
+      for (const r of g.loose_tracks) {
+        if (unwritten.has(r.id) && albumHit(g, r) && (!onlyDisagreeing || rowDisagrees(r.fields))) {
+          out.add(r.id);
+        }
+      }
+      for (const r of g.albums) {
+        const named = albumHit(g, r);
+        const disagreeing = !onlyDisagreeing || rowDisagrees(r.fields);
+        for (const t of r.releases.flatMap((rel) => rel.tracks)) {
+          if (
+            unwritten.has(t.id) &&
+            (named || hit(rowName(t))) &&
+            (disagreeing || rowDisagrees(t.fields))
+          ) {
+            out.add(t.id);
+          }
+        }
+      }
+    }
+    return out;
+  }, [matrix, unwritten, hit, albumHit, onlyDisagreeing]);
+  const listedIds = useMemo(() => [...listed], [listed]);
+
+  /** `named`: the search already found the track's album (albumHit). */
+  const trackKeep = useCallback(
+    (t: TierTrack, named: boolean) =>
+      onlyUnwritten
+        ? listed.has(t.id)
+        : (named || hit(rowName(t))) && (!onlyDisagreeing || rowDisagrees(t.fields)),
+    [onlyUnwritten, onlyDisagreeing, listed, hit],
+  );
 
   const groups = useMemo(() => {
     if (!matrix) return [];
-    const keep = (r: TierRow) =>
-      fieldsKeep(r.title, r.fields) ||
-      // An album stays when any of its tracks answers the filter — the
-      // track rows are what it opens onto.
-      r.releases.some((rel) => rel.tracks.some(trackKeep));
-    return matrix.groups
-      .map((g) => {
-        const artistHit = !!q && (g.artist_title ?? "").toLowerCase().includes(q);
-        return {
+    if (onlyUnwritten) {
+      return matrix.groups
+        .map((g) => ({
           ...g,
-          albums: artistHit && !onlyDisagreeing && !onlyEdited ? g.albums : g.albums.filter(keep),
-          loose_tracks:
-            artistHit && !onlyDisagreeing && !onlyEdited ? g.loose_tracks : g.loose_tracks.filter(keep),
-        };
-      })
+          albums: g.albums.filter((r) => r.releases.some((rel) => rel.tracks.some((t) => listed.has(t.id)))),
+          loose_tracks: g.loose_tracks.filter((r) => listed.has(r.id)),
+        }))
+        .filter((g) => g.albums.length > 0 || g.loose_tracks.length > 0);
+    }
+    const keep = (g: TierGroup, r: TierRow) => {
+      const named = albumHit(g, r);
+      return (
+        (named && (!onlyDisagreeing || rowDisagrees(r.fields))) ||
+        // An album stays when any of its tracks answers the filter — the
+        // track rows are what it opens onto.
+        r.releases.some((rel) => rel.tracks.some((t) => trackKeep(t, named)))
+      );
+    };
+    return matrix.groups
+      .map((g) => ({
+        ...g,
+        albums: g.albums.filter((r) => keep(g, r)),
+        loose_tracks: g.loose_tracks.filter((r) => keep(g, r)),
+      }))
       .filter(
         (g) =>
           g.albums.length > 0 ||
           g.loose_tracks.length > 0 ||
           // An artist-only group (identity facts, or a name beyond the tag's)
           // answers the filters on its own header row.
-          ((!q || (g.artist_title ?? "").toLowerCase().includes(q)) &&
-            (!onlyDisagreeing || rowDisagrees(g.artist_fields)) &&
-            (!onlyEdited ||
-              identityEdited(g.identity) ||
-              Object.values(g.artist_fields).some((v) => personValue(v) != null))),
+          (hit(g.artist_title ?? "") && (!onlyDisagreeing || rowDisagrees(g.artist_fields))),
       );
-    // fieldsKeep/trackKeep derive from the same three inputs.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [matrix, filter, onlyDisagreeing, onlyEdited]);
+  }, [matrix, hit, albumHit, trackKeep, onlyDisagreeing, onlyUnwritten, listed]);
 
   // The grid as one flat list of lines (see FlatRow), in display order.
   const flatRows = useMemo<FlatRow[]>(() => {
     const out: FlatRow[] = [];
-    const pushTracks = (rel: TierRelease, nested: boolean) => {
+    // An album the search found by name is all there, opened by hand as
+    // without a search; found through its tracks, or with a checkbox on, it
+    // shows the tracks that answer.
+    const pushTracks = (rel: TierRelease, nested: boolean, named: boolean) => {
       if (rel.tracks.length === 0) return;
-      const shown = filtering ? rel.tracks.filter(trackKeep) : rel.tracks;
-      const forcedOpen = filtering && shown.length > 0;
-      const open = forcedOpen || openTracks.has(rel.id);
-      out.push({ key: `tracks-${rel.id}`, kind: "tracks", rel, nested, shown, open });
+      const narrowed = !named || onlyDisagreeing || onlyUnwritten;
+      const shown = narrowed ? rel.tracks.filter((t) => trackKeep(t, named)) : rel.tracks;
+      const open = narrowed || openTracks.has(rel.id);
+      out.push({ key: `tracks-${rel.id}`, kind: "tracks", rel, nested, shown, open, narrowed });
       if (open) for (const t of shown) out.push({ key: `track-${t.id}`, kind: "track", t, nested });
     };
     for (const g of groups) {
       out.push({ key: `artist-${g.artist_id ?? "none"}`, kind: "artist", g });
       if (
+        !onlyUnwritten && // who an artist is never goes in a file
         !identityEmpty(g.identity) &&
         !(onlyDisagreeing && !identityRows(g.identity).some((r) => r.cells.mb.length > 0 && r.cells.user.length > 0))
       ) {
@@ -638,20 +833,20 @@ export function SourcesPage({ libraryId }: { libraryId: string }) {
       for (const r of g.loose_tracks) out.push({ key: `${r.kind}-${r.id}`, kind: "row", r });
       for (const r of g.albums) {
         out.push({ key: `${r.kind}-${r.id}`, kind: "row", r });
+        const named = albumHit(g, r);
         if (r.releases.length > 1) {
           for (const rel of r.releases) {
+            if (onlyUnwritten && !rel.tracks.some((t) => trackKeep(t, named))) continue;
             out.push({ key: `rel-${rel.id}`, kind: "release", rel, album: r });
-            pushTracks(rel, true);
+            pushTracks(rel, true, named);
           }
         } else if (r.releases[0]) {
-          pushTracks(r.releases[0], false);
+          pushTracks(r.releases[0], false, named);
         }
       }
     }
     return out;
-    // trackKeep derives from filter/onlyDisagreeing/onlyEdited, all of which groups already keys on.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [groups, openTracks, filtering, onlyDisagreeing]);
+  }, [groups, openTracks, albumHit, trackKeep, onlyDisagreeing, onlyUnwritten]);
 
   // Windowed: the matrix runs to thousands of lines; only those near the
   // viewport mount. Lines differ in height by kind, so each is measured as
@@ -680,10 +875,10 @@ export function SourcesPage({ libraryId }: { libraryId: string }) {
       tiers,
       cols: `minmax(16rem,1.1fr) repeat(${tiers.length}, minmax(0,1fr))`,
       onlyDisagreeing,
-      filtering,
+      pending: onlyUnwritten ? unwritten : null,
       toggleTracks,
     };
-  }, [mbEnabled, onlyDisagreeing, filtering, toggleTracks]);
+  }, [mbEnabled, onlyDisagreeing, onlyUnwritten, unwritten, toggleTracks]);
 
   if (matrix === null) {
     return (
@@ -709,7 +904,7 @@ export function SourcesPage({ libraryId }: { libraryId: string }) {
           {total === 1 ? "item" : "items"}
         </h3>
         <span className="text-xs leading-none text-muted-foreground">
-          the column furthest right with a value is what the library shows
+          the rightmost column with a value is what waverunner displays
         </span>
         <div className="ml-auto flex flex-wrap items-center gap-3">
           <label className="flex items-center gap-1.5 text-xs leading-none text-muted-foreground">
@@ -721,14 +916,17 @@ export function SourcesPage({ libraryId }: { libraryId: string }) {
             />
             Only where tiers disagree
           </label>
-          <label className="flex items-center gap-1.5 text-xs leading-none text-muted-foreground">
+          <label
+            className="flex items-center gap-1.5 text-xs leading-none text-muted-foreground"
+            title="Files whose tags don't say what the library shows, as of the last scan"
+          >
             <input
               type="checkbox"
               className="align-middle"
-              checked={onlyEdited}
-              onChange={(e) => setOnlyEdited(e.target.checked)}
+              checked={onlyUnwritten}
+              onChange={(e) => setOnlyUnwritten(e.target.checked)}
             />
-            Only edited
+            Not in the files yet
           </label>
           <Input
             value={filter}
@@ -736,6 +934,13 @@ export function SourcesPage({ libraryId }: { libraryId: string }) {
             placeholder="Filter by artist or title…"
             className="h-8 w-56 text-sm"
           />
+          {canWrite && (
+            <WriteListedButton
+              libraryId={libraryId}
+              ids={listedIds}
+              onOpen={() => setWriteScope({ kind: "listed", libraryId, ids: listedIds })}
+            />
+          )}
         </div>
       </div>
 
@@ -743,7 +948,11 @@ export function SourcesPage({ libraryId }: { libraryId: string }) {
         <p className="py-16 text-center text-sm text-muted-foreground">
           {total === 0
             ? "Nothing stored yet — the tiers fill in on the next rescan and matching pass."
-            : "Nothing matches the filter."}
+            : onlyUnwritten && unwritten === null
+              ? "Checking…"
+              : onlyUnwritten && unwritten?.size === 0
+                ? "Every file already says what the library shows."
+                : "Nothing matches the filter."}
         </p>
       ) : (
         // No overflow wrapper: one would become the header's scroll context
@@ -769,18 +978,22 @@ export function SourcesPage({ libraryId }: { libraryId: string }) {
             ))}
           </div>
 
-          {/* The lines, windowed: the container pads itself for the ones
-              that aren't mounted (see flatRows / listWindow). */}
-          <div
-            ref={listRef}
-            style={{ paddingTop: listWindow.padTop, paddingBottom: listWindow.padBottom }}
-          >
+          {/* The lines, windowed: two spacers in the container stand in for
+              the ones that aren't mounted (see flatRows / listWindow). */}
+          <div ref={listRef} className="window-pad" style={listWindow.padStyle}>
             {flatRows.slice(listWindow.start, listWindow.end).map((row) => (
               <SourceLine key={row.key} row={row} ctx={ctx} />
             ))}
           </div>
         </div>
       )}
+      <TagWriteDialog
+        scope={writeScope}
+        libraryId={libraryId}
+        onOpenChange={(open) => {
+          if (!open) setWriteScope(null);
+        }}
+      />
     </div>
   );
 }

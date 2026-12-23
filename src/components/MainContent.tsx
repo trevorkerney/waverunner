@@ -119,10 +119,14 @@ import { useHeldAlbums } from "@/lib/backgroundJobs";
 import {
   ShapeHintPill,
   ShapeHintsBanner,
-  ShapeHintsDialog,
+  ShapeHintsPage,
   type ShapeHint,
 } from "@/components/music/ShapeHints";
-import type { ShapeHintLite } from "@/types";
+import { isServerLibrary, type ServerPluginState, type ShapeHintLite } from "@/types";
+
+/** Server libraries whose server has been asked about the waverunner plugin
+ *  in this run of the app (see the effect beside `shapeLibraryId`). */
+const pluginChecked = new Set<string>();
 
 /** What the combine dialog holds while no selection is in progress. */
 const EMPTY_ALBUM_SELECTION: AlbumSelection = {
@@ -302,8 +306,12 @@ interface MainContentProps {
   onMetadataChanged?: (libraryId: string) => void;
   /** Metadata page album links: open the album, switched onto a release. */
   onOpenMusicAlbumFromMetadata?: (albumId: number, title: string, releaseId: number | null, trackId?: number) => void;
-  /** Metadata page's "Fix the library's shape" Go: the library's Albums page. */
-  onOpenMusicAlbumsFromMetadata?: (libraryId: string) => void;
+  /** Open a music library's suggested-combines page — the Albums banner's
+   *  Review, a card's pill (with its hint's key, to land on that card) and
+   *  the Metadata guide's "Fix the library's shape" Go. */
+  onOpenCombines?: (libraryId: string, focusKey?: string) => void;
+  /** Suggested-combines page: the one-shot card to land on. */
+  combinesFocus?: { key: string; nonce: number } | null;
   /** Any library exists — Home shows the "create one" landing otherwise. */
   hasLibraries: boolean;
 }
@@ -383,7 +391,8 @@ export function MainContent({
   metadataFocus,
   onMetadataChanged,
   onOpenMusicAlbumFromMetadata,
-  onOpenMusicAlbumsFromMetadata,
+  onOpenCombines,
+  combinesFocus,
   hasLibraries,
 }: MainContentProps) {
   // Album SELECTION MODE — entered from a card's context menu, exited with
@@ -401,39 +410,50 @@ export function MainContent({
   // Shape hints — albums that look like one album (see ShapeHints.tsx).
   // They ride the grid payload (`shapeHints` prop, null while it loads), so
   // the banner and the card pills render in the grid's own commit and the
-  // page never shifts under a late arrival; the review list hydrates the
-  // members itself when opened.
-  const [shapeReviewOpen, setShapeReviewOpen] = useState(false);
-  // A card's pill opens the review list AT its hint (user's call,
-  // 2026-10-18 — it used to open the combine dialog straight away): the
-  // hint's key, which the list scrolls to and outlines; cleared on close.
-  const [shapeReviewFocus, setShapeReviewFocus] = useState<string | null>(null);
-  const openHintReview = useCallback((hint: ShapeHintLite) => {
-    setShapeReviewFocus(hint.key);
-    setShapeReviewOpen(true);
-  }, []);
-  // The Metadata guide's "Fix the library's shape" Go lands here and asks
-  // for the review list: remembered until this page IS that library's
-  // Albums page with its hints loaded, then opened once.
-  const [shapeReviewRequest, setShapeReviewRequest] = useState<string | null>(null);
-  useEffect(() => {
-    const on = (e: Event) => {
-      const id = (e as CustomEvent<{ libraryId: string }>).detail?.libraryId;
-      if (id) setShapeReviewRequest(id);
-    };
-    window.addEventListener("waverunner:open-shape-review", on);
-    return () => window.removeEventListener("waverunner:open-shape-review", on);
-  }, []);
+  // page never shifts under a late arrival; the suggestions page (a view
+  // of its own, "combines") hydrates the members itself.
+  // A card's pill opens that page AT its hint (user's call, 2026-10-18 —
+  // it used to open the combine dialog straight away): the hint's key,
+  // which the page scrolls to and outlines.
+  const selectedLibraryId = selectedLibrary?.id ?? null;
+  const openHintReview = useCallback(
+    (hint: ShapeHintLite) => {
+      if (selectedLibraryId) onOpenCombines?.(selectedLibraryId, hint.key);
+    },
+    [selectedLibraryId, onOpenCombines],
+  );
+  // The library whose shape hints this page deals in: its Albums page (the
+  // banner and the pills) or its suggestions page.
   const shapeLibraryId =
-    selectedLibrary?.format === "music" && activeView?.kind === "albums" && !selectedEntry
+    selectedLibrary?.format === "music" &&
+    ((activeView?.kind === "albums" && !selectedEntry) || activeView?.kind === "combines")
       ? selectedLibrary.id
       : null;
+  // A server library's hints are shown only where its server has the
+  // waverunner plugin and the account may change what it holds — which the
+  // app otherwise learns at a refresh. So the first time a server library's
+  // Albums page is opened in a run, the server is asked, and the page
+  // reloads if the answer changed (the plugin was installed or removed, or
+  // the account's rights changed, since the last refresh). Quiet either
+  // way: a server that can't be reached leaves things as they were.
+  const shapeLibraryOnServer = isServerLibrary(selectedLibrary);
   useEffect(() => {
-    if (shapeReviewRequest && shapeLibraryId === shapeReviewRequest && shapeHints != null) {
-      setShapeReviewRequest(null);
-      setShapeReviewOpen(true);
-    }
-  }, [shapeReviewRequest, shapeLibraryId, shapeHints]);
+    if (!shapeLibraryId || !shapeLibraryOnServer || pluginChecked.has(shapeLibraryId)) return;
+    const libraryId = shapeLibraryId;
+    pluginChecked.add(libraryId);
+    void (async () => {
+      try {
+        const before = await invoke<ServerPluginState>("server_plugin_state", { libraryId });
+        const now = await invoke<ServerPluginState>("server_plugin_check", { libraryId });
+        if (before.release_groups !== now.release_groups || before.can_edit !== now.can_edit) {
+          onMetadataChanged?.(libraryId);
+        }
+      } catch {
+        // Not reached: asked again the next time the app runs.
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shapeLibraryId, shapeLibraryOnServer]);
   // An album can sit in two hints (a split pair inside a box): the pill
   // shows the first — the list comes likely-first, then smaller groups.
   const hintByAlbum = useMemo(() => {
@@ -445,23 +465,22 @@ export function MainContent({
   }, [shapeHints]);
   // A hint's Combine: selection mode with the group picked, the mode and the
   // suggested artist set, and NO keeper chosen (user's call, 2026-10-17: a
-  // suggestion doesn't preselect one) — the dialog opens at once. The
-  // review list is NOT closed here: the combine dialog opens on top of it
-  // (the shell hides the one beneath) and the list comes back when the
-  // combine lands or is cancelled. Closing it first left a frame with no
-  // dialog open while the combine's info loaded — the shell played its
-  // exit and then its enter, a flash (2026-10-18).
-  const openHintCombine = useCallback(
-    (hint: ShapeHint) => {
+  // suggestion doesn't preselect one) — the dialog opens at once, over the
+  // suggestions page, which is still there when the combine lands or is
+  // cancelled. `as` "release": the group goes to Match as one release
+  // instead, straight from its card (their go, 2026-12-23).
+  const openHint = useCallback(
+    (hint: ShapeHint, as: "combine" | "release") => {
       if (!shapeLibraryId) return;
       const picked = hint.members.map((m) => ({ id: m.album_id, title: m.title }));
+      setReleaseMatchOpen(as === "release");
       setAlbumSelect({
         libraryId: shapeLibraryId,
         picked,
         keeperId: null,
         mode: hint.mode,
         busy: false,
-        configuring: true,
+        configuring: as === "combine",
         suggestedArtist: hint.album_artist,
         discBySource: hint.disc_map
           ? Object.fromEntries(hint.disc_map.map((d) => [d.album_id, d.disc_no]))
@@ -1650,6 +1669,81 @@ export function MainContent({
     );
   }
 
+  // The combine dialog and Match as one release: the Albums grid's (a
+  // hand-made selection) and the suggestions page's (a suggestion's group).
+  // Always mounted on both (a closed selection is an empty, non-configuring
+  // one) so the shell can play its exit when the combine lands and the
+  // selection clears. Match as one release opens on its own, or over the
+  // combine dialog, which is back when it is cancelled.
+  const combineDialogs = (
+    <>
+      <CombineSelectedDialog
+        selection={albumSelect ?? EMPTY_ALBUM_SELECTION}
+        onKeeper={(id) => setAlbumSelect((s) => (s ? { ...s, keeperId: id } : s))}
+        onMode={(mode) => setAlbumSelect((s) => (s ? { ...s, mode } : s))}
+        // Cancelling a combine that a shape hint opened drops the whole
+        // selection (nothing was picked by hand); a hand-made selection
+        // keeps its picks and returns to the grid's selection mode.
+        onOpenChange={(o) =>
+          setAlbumSelect((s) =>
+            s ? (o ? { ...s, configuring: true } : s.hintReason != null ? null : { ...s, configuring: false }) : s,
+          )
+        }
+        onMatchRelease={() => setReleaseMatchOpen(true)}
+        onConfirm={(targetReleaseFolder, title, discs, albumArtist, discStarts) =>
+          void combineSelected(targetReleaseFolder, title, discs, albumArtist, discStarts)
+        }
+      />
+      <ReleaseMatchDialog
+        open={releaseMatchOpen && !!albumSelect}
+        libraryId={albumSelect?.libraryId ?? null}
+        picked={albumSelect?.picked ?? []}
+        onOpenChange={(o) => {
+          if (o) return;
+          setReleaseMatchOpen(false);
+          // Opened from a suggestion's card: nothing was picked by hand.
+          setAlbumSelect((s) => (s && s.hintReason != null && !s.configuring ? null : s));
+        }}
+        onDone={() => {
+          // The job is queued; music-job-done refreshes the grid when it
+          // lands, so there's nothing to refresh yet.
+          setReleaseMatchOpen(false);
+          setAlbumSelect(null);
+        }}
+      />
+    </>
+  );
+
+  if (activeView?.kind === "combines") {
+    const libraryId = activeView.libraryId;
+    return (
+      <main className="flex flex-1 flex-col overflow-hidden bg-background">
+        {/* p-4 matches the generic detail container the album/collection
+            pages render in, so this page sits identically in the frame. */}
+        <div ref={scrollContainerRef} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
+          <ShapeHintsPage
+            libraryId={libraryId}
+            focus={combinesFocus ?? null}
+            onCombine={(hint) => openHint(hint, "combine")}
+            onMatchRelease={(hint) => openHint(hint, "release")}
+            // A dismiss / restore / recompute changes what the Albums grid's
+            // payload carries — the same refresh a metadata change gets.
+            onChanged={() => onMetadataChanged?.(libraryId)}
+            // A server library: albums linked as releases become one album
+            // at its next refresh from the server (the scan view takes the
+            // library's page meanwhile).
+            onRefreshLibrary={(id) =>
+              window.dispatchEvent(new CustomEvent("waverunner:open-rescan", { detail: { libraryId: id } }))
+            }
+            onOpenAlbum={(id, title) => onOpenMusicAlbum?.(id, title)}
+            onOpenArtist={(id, name) => onOpenMusicArtist?.(id, name)}
+          />
+        </div>
+        {combineDialogs}
+      </main>
+    );
+  }
+
   if (activeView?.kind === "music-issues") {
     return (
       <main className="flex flex-1 flex-col overflow-hidden bg-background">
@@ -1676,7 +1770,7 @@ export function MainContent({
               onOpenMusicAlbumFromMetadata?.(albumId, title, releaseId, trackId)
             }
             onOpenArtist={(artistId, name) => onOpenMusicArtist?.(artistId, name)}
-            onOpenAlbums={() => onOpenMusicAlbumsFromMetadata?.(activeView.libraryId)}
+            onOpenCombines={() => onOpenCombines?.(activeView.libraryId)}
           />
         </div>
       </main>
@@ -2296,7 +2390,7 @@ export function MainContent({
             scan. A count and a way in; the pills on the cards are the
             other way in. */}
         {shapeLibraryId && !searchResults && (shapeHints?.length ?? 0) > 0 && (
-          <ShapeHintsBanner count={shapeHints!.length} onReview={() => setShapeReviewOpen(true)} />
+          <ShapeHintsBanner count={shapeHints!.length} onReview={() => onOpenCombines?.(shapeLibraryId)} />
         )}
         {activeView?.kind === "albums" && !searchResults && selectedLibrary && (
           <LooseTracksSection
@@ -2537,64 +2631,7 @@ export function MainContent({
         onSave={onSavePreset}
       />
 
-      {/* Always mounted (a closed selection is an empty, non-configuring
-          one) so the shell can play its exit when the combine lands and
-          the selection clears. */}
-      <ShapeHintsDialog
-        open={shapeReviewOpen}
-        onOpenChange={(o) => {
-          setShapeReviewOpen(o);
-          if (!o) setShapeReviewFocus(null);
-        }}
-        libraryId={shapeLibraryId}
-        focusKey={shapeReviewFocus}
-        onCombine={openHintCombine}
-        // A dismiss / restore / recompute changes what the grid payload
-        // carries — the same refresh a metadata change gets.
-        onChanged={() => shapeLibraryId && onMetadataChanged?.(shapeLibraryId)}
-        onOpenAlbum={(id, title) => {
-          setShapeReviewOpen(false);
-          setShapeReviewFocus(null);
-          onOpenMusicAlbum?.(id, title);
-        }}
-        onOpenArtist={(id, name) => {
-          setShapeReviewOpen(false);
-          setShapeReviewFocus(null);
-          onOpenMusicArtist?.(id, name);
-        }}
-      />
-
-      <CombineSelectedDialog
-        selection={albumSelect ?? EMPTY_ALBUM_SELECTION}
-        onKeeper={(id) => setAlbumSelect((s) => (s ? { ...s, keeperId: id } : s))}
-        onMode={(mode) => setAlbumSelect((s) => (s ? { ...s, mode } : s))}
-        // Cancelling a combine that a shape hint opened drops the whole
-        // selection (nothing was picked by hand); a hand-made selection
-        // keeps its picks and returns to the grid's selection mode.
-        onOpenChange={(o) =>
-          setAlbumSelect((s) =>
-            s ? (o ? { ...s, configuring: true } : s.hintReason != null ? null : { ...s, configuring: false }) : s,
-          )
-        }
-        onConfirm={(targetReleaseFolder, title, discs, albumArtist, discStarts) =>
-          void combineSelected(targetReleaseFolder, title, discs, albumArtist, discStarts)
-        }
-      />
-
-      <ReleaseMatchDialog
-        open={releaseMatchOpen && !!albumSelect}
-        libraryId={albumSelect?.libraryId ?? null}
-        picked={albumSelect?.picked ?? []}
-        onOpenChange={(o) => {
-          if (!o) setReleaseMatchOpen(false);
-        }}
-        onDone={() => {
-          // The job is queued; music-job-done refreshes the grid when it
-          // lands, so there's nothing to refresh yet.
-          setReleaseMatchOpen(false);
-          setAlbumSelect(null);
-        }}
-      />
+      {combineDialogs}
 
       <EditCharacterNameDialog
         open={characterEdit !== null}

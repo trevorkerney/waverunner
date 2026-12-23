@@ -297,8 +297,13 @@ pub(crate) async fn tier_values(
     entity_id: i64,
     tier: &str,
 ) -> Result<HashMap<String, String>, String> {
+    // `+tier`: the tier is matched, but kept out of the choice of index.
+    // With a plain `tier = ?` SQLite went in through idx_field_override_tier
+    // — every row of that tier in the database (452,000 at the tag tier),
+    // filtered down to this entity's five: 277 ms a call, once or twice per
+    // album of a rescan. This way it goes in by entity (the primary key).
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT field, value FROM field_override WHERE entity_id = ? AND tier = ?",
+        "SELECT field, value FROM field_override WHERE entity_id = ? AND +tier = ?",
     )
     .bind(entity_id)
     .bind(tier)
@@ -853,7 +858,80 @@ pub async fn reveal_track_file(state: State<'_, AppState>, track_id: i64) -> Res
     let pool = &state.app_db;
     let (library_id, rel) = track_context(pool, track_id).await?;
     let abs = resolve_abs(pool, &library_id, &rel).await?;
-    tauri_plugin_opener::reveal_item_in_dir(&abs).map_err(|e| e.to_string())
+    reveal_file(abs).await
+}
+
+/// The file manager, open on this file's folder with the file picked out.
+///
+/// On Windows this is NOT the opener plugin's reveal. That one resolves the
+/// path first, and a file on a network share — reached by a mapped drive
+/// letter or by `\\server\share` alike — resolves to `\\?\UNC\server\share\…`,
+/// a form the shell can't take: "Failed to convert path … to ITEMIDLIST"
+/// (2026-12-22, a library on a mapped drive). The shell is asked here with
+/// the path as the library has it, so Explorer also opens on the drive
+/// letter the person knows the folder by.
+async fn reveal_file(abs: PathBuf) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            reveal_in_explorer(&abs).or_else(|e| {
+                // The folder at least, with nothing picked out in it.
+                let Some(folder) = abs.parent() else { return Err(e) };
+                tauri_plugin_opener::open_path(shell_path(folder), None::<String>).map_err(|_| e)
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        tauri_plugin_opener::reveal_item_in_dir(&abs).map_err(|e| e.to_string())
+    }
+}
+
+/// A path as Explorer's shell functions take one: backslashes only, and
+/// nothing of the `\\?\` form in front (`\\?\UNC\server\share\x` is
+/// `\\server\share\x` to them, `\\?\C:\x` is `C:\x`).
+#[cfg(any(windows, test))]
+fn shell_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
+    }
+}
+
+#[cfg(windows)]
+fn reveal_in_explorer(abs: &Path) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+    let folder = abs.parent().map(shell_path).ok_or_else(|| "The file has no folder".to_string())?;
+    let file = shell_path(abs);
+    // SAFETY: both id lists are made here from strings that outlive the
+    // calls, used only while they live, and freed once (ILFree takes a
+    // null); COM is left as it was found on this thread.
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let folder_id: *const ITEMIDLIST = ILCreateFromPathW(&HSTRING::from(folder.as_str()));
+        let file_id: *const ITEMIDLIST = ILCreateFromPathW(&HSTRING::from(file.as_str()));
+        let shown = if folder_id.is_null() || file_id.is_null() {
+            Err(format!("Explorer couldn't find {file}"))
+        } else {
+            SHOpenFolderAndSelectItems(folder_id, Some(&[file_id]), 0).map_err(|e| e.to_string())
+        };
+        ILFree(Some(folder_id));
+        ILFree(Some(file_id));
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        shown
+    }
 }
 
 /// Open a release's source folder in Explorer.
@@ -1109,7 +1187,7 @@ pub(crate) async fn split_artist_inner(
     if members.len() < 2 {
         return Err("A split needs at least two artists".to_string());
     }
-    if members.iter().any(|m| m.eq_ignore_ascii_case(&source_name)) {
+    if members.iter().any(|m| crate::music::same_name(m, &source_name)) {
         return Err("A split member can't be the artist being split".to_string());
     }
 
@@ -1126,7 +1204,7 @@ pub(crate) async fn split_artist_inner(
     .into_iter()
     .map(|(n,)| n)
     .collect();
-    if !source_names.iter().any(|n| n.eq_ignore_ascii_case(&source_name)) {
+    if !source_names.iter().any(|n| crate::music::same_name(n, &source_name)) {
         source_names.push(source_name.clone());
     }
     // Everything the joint page holds or is credited on regroups.
@@ -1156,7 +1234,7 @@ pub(crate) async fn split_artist_inner(
     let mut written: Vec<String> = Vec::new();
     let mut previous: Vec<(String, Option<String>)> = Vec::new();
     for name in &source_names {
-        if members.iter().any(|m| m.eq_ignore_ascii_case(name)) {
+        if members.iter().any(|m| crate::music::same_name(m, name)) {
             continue; // never map a member's own name onto the split
         }
         let old: Option<(String,)> = sqlx::query_as(
@@ -1263,45 +1341,40 @@ pub(crate) async fn undo_artist_split(
     rescan_albums(pool, library_id, &albums, crate::music::RescanReport::Silent).await
 }
 
-/// Existing-artist suggestions scoped by an ARTIST's library (the split
-/// dialog's member rows). Excludes the artist being split.
-#[tauri::command]
-pub async fn search_artist_options(
-    state: State<'_, AppState>,
-    artist_id: i64,
-    query: String,
-) -> Result<Vec<String>, String> {
-    let pool = &state.app_db;
-    let library_id: Option<(String,)> =
-        sqlx::query_as("SELECT library_id FROM media_entry WHERE id = ?")
-            .bind(artist_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    let (library_id,) = library_id.ok_or("Artist not found")?;
-    let q = query.trim();
-    if q.is_empty() {
+/// The artists whose names hold what was typed into a picker, those starting
+/// with it first. Capitals, accents and typographic marks don't count: no
+/// keyboard has the hyphen of "Jay‐Z" on it.
+async fn artists_typed(
+    pool: &SqlitePool,
+    library_id: &str,
+    typed: &str,
+    except: Option<i64>,
+    limit: Option<i64>,
+) -> Result<Vec<(i64, String)>, String> {
+    let read = |s: &str| crate::commands::fold_for_sort(&crate::music::same_name_key(s));
+    let typed = read(typed.trim());
+    if typed.is_empty() {
         return Ok(Vec::new());
     }
-    let escaped = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    let substr = format!("%{escaped}%");
-    let prefix = format!("{escaped}%");
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT a.title FROM artist a \
-         JOIN media_entry me ON me.id = a.id \
-         WHERE me.library_id = ?1 AND a.id != ?2 AND a.title LIKE ?3 ESCAPE '\\' \
-         ORDER BY CASE WHEN a.title LIKE ?4 ESCAPE '\\' THEN 0 ELSE 1 END, \
-                  a.title COLLATE NOCASE \
-         LIMIT 8",
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT a.id, a.title FROM artist a JOIN media_entry me ON me.id = a.id
+         WHERE me.library_id = ?",
     )
-    .bind(&library_id)
-    .bind(artist_id)
-    .bind(&substr)
-    .bind(&prefix)
+    .bind(library_id)
     .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
-    Ok(rows.into_iter().map(|(t,)| t).collect())
+    let mut hits: Vec<(bool, String, i64, String)> = rows
+        .into_iter()
+        .filter(|(id, _)| Some(*id) != except)
+        .filter_map(|(id, title)| {
+            let name = read(&title);
+            name.contains(&typed).then(|| (!name.starts_with(&typed), name, id, title))
+        })
+        .collect();
+    hits.sort();
+    hits.truncate(limit.unwrap_or(8).clamp(1, 25) as usize);
+    Ok(hits.into_iter().map(|(_, _, id, title)| (id, title)).collect())
 }
 
 /// One pickable artist, with enough to draw a profile row.
@@ -1313,6 +1386,47 @@ pub struct ArtistChoice {
     /// the chosen cover if it's still there, else the first available.
     pub image: Option<String>,
     pub release_count: i64,
+}
+
+/// An artist as a picker row; None once the page is gone.
+async fn artist_choice(
+    pool: &SqlitePool,
+    library_id: &str,
+    id: i64,
+) -> Result<Option<ArtistChoice>, String> {
+    let row: Option<(String, Option<String>, String, i64)> = sqlx::query_as(
+        "SELECT a.title, a.selected_cover, a.folder_path,
+                (SELECT COUNT(*) FROM album_artist_credit c WHERE c.artist_id = a.id)
+         FROM artist a WHERE a.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((name, selected, folder, release_count)) = row else { return Ok(None) };
+    let mut covers = covers_for_folder(pool, library_id, &folder).await?;
+    covers.extend(
+        covers_for_folder(pool, library_id, &crate::music_art::artist_fetch_rel(id)).await?,
+    );
+    let image = selected
+        .filter(|s| covers.iter().any(|c| c == s))
+        .or_else(|| covers.into_iter().next());
+    Ok(Some(ArtistChoice { id, name, image, release_count }))
+}
+
+/// What a picker shows for what was typed, each hit drawn as a profile.
+async fn choices_typed(
+    pool: &SqlitePool,
+    library_id: &str,
+    typed: &str,
+    except: Option<i64>,
+    limit: Option<i64>,
+) -> Result<Vec<ArtistChoice>, String> {
+    let mut out = Vec::new();
+    for (id, _) in artists_typed(pool, library_id, typed, except, limit).await? {
+        out.extend(artist_choice(pool, library_id, id).await?);
+    }
+    Ok(out)
 }
 
 /// Artist picker options for the split dialog — richer than the plain-name
@@ -1332,44 +1446,7 @@ pub async fn search_artist_choices(
             .await
             .map_err(|e| e.to_string())?
             .ok_or("Artist not found")?;
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok(Vec::new());
-    }
-    let escaped = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    let substr = format!("%{escaped}%");
-    let prefix = format!("{escaped}%");
-    let rows: Vec<(i64, String, Option<String>, String, i64)> = sqlx::query_as(
-        "SELECT a.id, a.title, a.selected_cover, a.folder_path,
-                (SELECT COUNT(*) FROM album_artist_credit c WHERE c.artist_id = a.id)
-         FROM artist a
-         JOIN media_entry me ON me.id = a.id
-         WHERE me.library_id = ?1 AND a.id != ?2 AND a.title LIKE ?3 ESCAPE '\\'
-         ORDER BY CASE WHEN a.title LIKE ?4 ESCAPE '\\' THEN 0 ELSE 1 END,
-                  a.title COLLATE NOCASE
-         LIMIT ?5",
-    )
-    .bind(&library_id)
-    .bind(artist_id)
-    .bind(&substr)
-    .bind(&prefix)
-    .bind(limit.unwrap_or(8).clamp(1, 25))
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for (id, name, selected, folder, release_count) in rows {
-        let mut covers = covers_for_folder(pool, &library_id, &folder).await?;
-        covers.extend(
-            covers_for_folder(pool, &library_id, &crate::music_art::artist_fetch_rel(id)).await?,
-        );
-        let image = selected
-            .filter(|s| covers.iter().any(|c| c == s))
-            .or_else(|| covers.into_iter().next());
-        out.push(ArtistChoice { id, name, image, release_count });
-    }
-    Ok(out)
+    choices_typed(pool, &library_id, &query, Some(artist_id), limit).await
 }
 
 /// Resolve exact names to existing artists, in the order given.
@@ -1393,6 +1470,7 @@ pub async fn resolve_artist_choices(
             .map_err(|e| e.to_string())?
             .ok_or("Artist not found")?;
 
+    let pages = crate::music::ArtistPages::load(pool, &library_id).await?;
     let mut out = Vec::with_capacity(names.len());
     for name in names {
         let trimmed = name.trim();
@@ -1409,111 +1487,34 @@ pub async fn resolve_artist_choices(
         // Cash & Kris Kristofferson"), and re-resolving that string by title
         // found nothing and offered to create it (2026-09-27). An artist
         // context (the split dialog) has no credit rows under its id.
-        let mut row: Option<(i64, String, Option<String>, String, i64)> = sqlx::query_as(
-            "SELECT a.id, a.title, a.selected_cover, a.folder_path,
-                    (SELECT COUNT(*) FROM album_artist_credit c2 WHERE c2.artist_id = a.id)
-             FROM album_artist_credit c
-             JOIN artist a ON a.id = c.artist_id
-             WHERE c.album_id = ?1 AND c.name = ?2 COLLATE NOCASE
-             LIMIT 1",
+        let credited: Option<(i64,)> = sqlx::query_as(
+            "SELECT a.id FROM album_artist_credit c JOIN artist a ON a.id = c.artist_id
+             WHERE c.album_id = ? AND c.name = ? COLLATE NOCASE LIMIT 1",
         )
         .bind(artist_id)
         .bind(trimmed)
         .fetch_optional(pool)
         .await
         .map_err(|e| e.to_string())?;
-        // Then a name the library records as an alias of exactly ONE artist
-        // (merges and credited-as names both leave one); two claimants is
-        // an ambiguity, not an answer.
-        if row.is_none() {
-            let aliased: Vec<(i64, String, Option<String>, String, i64)> = sqlx::query_as(
-                "SELECT a.id, a.title, a.selected_cover, a.folder_path,
-                        (SELECT COUNT(*) FROM album_artist_credit c WHERE c.artist_id = a.id)
-                 FROM artist_alias aa
-                 JOIN artist a ON a.id = aa.artist_id
-                 JOIN media_entry me ON me.id = a.id
-                 WHERE me.library_id = ?1 AND a.id != ?2 AND aa.name = ?3 COLLATE NOCASE
-                 LIMIT 2",
-            )
-            .bind(&library_id)
-            .bind(artist_id)
-            .bind(trimmed)
-            .fetch_all(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-            if aliased.len() == 1 {
-                row = aliased.into_iter().next();
-            }
-        }
-        // Exact title next; else a punctuation-blind key match — the same
-        // identity rule the lookalike/cluster machinery uses, so a tag's
-        // straight-apostrophe "O'Donnell" finds the MB-canonical curly
-        // "O’Donnell" page instead of offering to create a duplicate. Key
-        // hits count only when UNIQUE: a split member is a specific artist,
-        // and an ambiguous fuzzy hit would silently attach albums to the
-        // wrong page.
-        if row.is_none() {
-            row = sqlx::query_as(
-                "SELECT a.id, a.title, a.selected_cover, a.folder_path,
-                        (SELECT COUNT(*) FROM album_artist_credit c WHERE c.artist_id = a.id)
-                 FROM artist a
-                 JOIN media_entry me ON me.id = a.id
-                 WHERE me.library_id = ?1 AND a.id != ?2 AND a.title = ?3 COLLATE NOCASE
-                 LIMIT 1",
-            )
-            .bind(&library_id)
-            .bind(artist_id)
-            .bind(trimmed)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        }
-        if row.is_none() {
-            let key = crate::music::credit_name_key(trimmed);
-            if !key.is_empty() {
-                let all: Vec<(i64, String, Option<String>, String, i64)> = sqlx::query_as(
-                    "SELECT a.id, a.title, a.selected_cover, a.folder_path,
-                            (SELECT COUNT(*) FROM album_artist_credit c WHERE c.artist_id = a.id)
-                     FROM artist a
-                     JOIN media_entry me ON me.id = a.id
-                     WHERE me.library_id = ?1 AND a.id != ?2",
-                )
-                .bind(&library_id)
-                .bind(artist_id)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| e.to_string())?;
-                let mut hits = all
-                    .into_iter()
-                    .filter(|(_, title, _, _, _)| crate::music::credit_name_key(title) == key);
-                let first = hits.next();
-                if hits.next().is_none() {
-                    row = first;
-                }
-            }
-        }
-
-        match row {
-            Some((id, title, selected, folder, release_count)) => {
-                let mut covers = covers_for_folder(pool, &library_id, &folder).await?;
-                covers.extend(
-                    covers_for_folder(pool, &library_id, &crate::music_art::artist_fetch_rel(id))
-                        .await?,
-                );
-                let image = selected
-                    .filter(|s| covers.iter().any(|c| c == s))
-                    .or_else(|| covers.into_iter().next());
-                out.push(Some(ArtistChoice { id, name: title, image, release_count }));
-            }
-            None => out.push(None),
-        }
+        // Then the page the name means — where a credit saved with it would
+        // link. Last, the one page spelled like it but for the punctuation,
+        // so a tag's "J Cole" finds "J. Cole" instead of offering to create
+        // a duplicate; only when there IS just one: a split member is a
+        // specific artist, and the dialog shouldn't choose between two.
+        let id = credited
+            .map(|(id,)| id)
+            .or_else(|| pages.of(trimmed).filter(|id| *id != artist_id))
+            .or_else(|| pages.only_look_alike(trimmed, artist_id));
+        out.push(match id {
+            Some(id) => artist_choice(pool, &library_id, id).await?,
+            None => None,
+        });
     }
     Ok(out)
 }
 
-/// Artist picker options scoped by LIBRARY — for surfaces acting on a bare
-/// credit name, where there's no artist entity to anchor the search on (the
-/// unlinked-credits list). Same rows as search_artist_choices.
+/// Artist picker options scoped by LIBRARY — the link and persona dialogs.
+/// Same rows as search_artist_choices.
 #[tauri::command]
 pub async fn search_credit_link_choices(
     state: State<'_, AppState>,
@@ -1522,59 +1523,22 @@ pub async fn search_credit_link_choices(
     limit: Option<i64>,
     exclude_artist_id: Option<i64>,
 ) -> Result<Vec<ArtistChoice>, String> {
-    let pool = &state.app_db;
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok(Vec::new());
-    }
-    let escaped = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    let substr = format!("%{escaped}%");
-    let prefix = format!("{escaped}%");
-    let rows: Vec<(i64, String, Option<String>, String, i64)> = sqlx::query_as(
-        "SELECT a.id, a.title, a.selected_cover, a.folder_path,
-                (SELECT COUNT(*) FROM album_artist_credit c WHERE c.artist_id = a.id)
-         FROM artist a
-         JOIN media_entry me ON me.id = a.id
-         WHERE me.library_id = ?1 AND a.id != ?2 AND a.title LIKE ?3 ESCAPE '\\'
-         ORDER BY CASE WHEN a.title LIKE ?4 ESCAPE '\\' THEN 0 ELSE 1 END,
-                  a.title COLLATE NOCASE
-         LIMIT ?5",
-    )
-    .bind(&library_id)
-    .bind(exclude_artist_id.unwrap_or(-1))
-    .bind(&substr)
-    .bind(&prefix)
-    .bind(limit.unwrap_or(8).clamp(1, 25))
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for (id, name, selected, folder, release_count) in rows {
-        let mut covers = covers_for_folder(pool, &library_id, &folder).await?;
-        covers.extend(
-            covers_for_folder(pool, &library_id, &crate::music_art::artist_fetch_rel(id)).await?,
-        );
-        let image = selected
-            .filter(|s| covers.iter().any(|c| c == s))
-            .or_else(|| covers.into_iter().next());
-        out.push(ArtistChoice { id, name, image, release_count });
-    }
-    Ok(out)
+    choices_typed(&state.app_db, &library_id, &query, exclude_artist_id, limit).await
 }
 
-/// "This credit name is really that artist" — the manual identity decision
+/// "This artist is really that one" — the manual identity decision
 /// (\u{201c}God\u{201d} on Yeezus → Kanye West). Implemented as a merge, because that IS
-/// the shipped machinery for exactly this: the name (and its auto-created
-/// page, when the scan spawned one — albums included) folds into the chosen
-/// artist, the name becomes a redirect, every credit row stamped with it
-/// re-points, the action lands in the change log undoable, and rescans keep
-/// honouring it because artist grouping resolves through redirects.
+/// the shipped machinery for exactly this: the page (albums included) folds
+/// into the chosen artist, its name becomes a redirect, every credit row
+/// stamped with it re-points, the action lands in the change log undoable,
+/// and rescans keep honouring it because artist grouping resolves through
+/// redirects.
 #[tauri::command]
 pub async fn link_credit_name(
     state: State<'_, AppState>,
     library_id: String,
     name: String,
+    artist_id: i64,
     target_artist_id: i64,
 ) -> Result<(), String> {
     crate::music_mb::ensure_not_matching(&state.app_db, &library_id).await?;
@@ -1594,18 +1558,15 @@ pub async fn link_credit_name(
     .map_err(|e| e.to_string())?;
     let (target_title,) = target.ok_or("Target artist not found")?;
 
-    // The name's own page, if the scan created one — merged in full.
-    let source: Option<(i64,)> = sqlx::query_as(
-        "SELECT an.artist_id FROM artist_names an
-         JOIN media_entry me ON me.id = an.artist_id
-         WHERE me.library_id = ?1 AND LOWER(an.name) = LOWER(?2) LIMIT 1",
-    )
-    .bind(&library_id)
-    .bind(&name)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    let source_id = source.map(|(id,)| id);
+    // The page that was clicked — by its id, since another can carry the same
+    // name. A pick may have waited in the apply queue: a page merged away
+    // meanwhile is found again by its name.
+    let source =
+        crate::music_mb::resolve_artist_by_hint(pool, &library_id, artist_id, &name).await?;
+    let (source_id, name) = match source {
+        Some((id, title)) => (Some(id), title),
+        None => (None, name),
+    };
     if source_id == Some(target_artist_id) {
         return Err(format!("\u{201c}{name}\u{201d} already resolves to {target_title}"));
     }
@@ -1882,28 +1843,8 @@ pub async fn search_track_artist_options(
 ) -> Result<Vec<String>, String> {
     let pool = &state.app_db;
     let (library_id, _rel) = track_context(pool, track_id).await?;
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok(Vec::new());
-    }
-    let escaped = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    let substr = format!("%{escaped}%");
-    let prefix = format!("{escaped}%");
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT a.title FROM artist a \
-         JOIN media_entry me ON me.id = a.id \
-         WHERE me.library_id = ?1 AND a.title LIKE ?2 ESCAPE '\\' \
-         ORDER BY CASE WHEN a.title LIKE ?3 ESCAPE '\\' THEN 0 ELSE 1 END, \
-                  a.title COLLATE NOCASE \
-         LIMIT 8",
-    )
-    .bind(&library_id)
-    .bind(&substr)
-    .bind(&prefix)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(rows.into_iter().map(|(t,)| t).collect())
+    let hits = artists_typed(pool, &library_id, &query, None, None).await?;
+    Ok(hits.into_iter().map(|(_, title)| title).collect())
 }
 
 /// Album titles in a library, for the bulk editor's "move to album" picker.
@@ -2009,6 +1950,8 @@ pub struct TierRelease {
 pub struct TierTrack {
     pub id: i64,
     pub title: String,
+    /// Its file, only when it has no title: the row is named after it.
+    pub file_path: Option<String>,
     pub disc: i64,
     pub number: Option<i64>,
     /// Matched to a MusicBrainz recording.
@@ -2023,6 +1966,8 @@ pub struct TierRow {
     pub kind: String,
     /// The resolved title — what the library shows right now.
     pub title: String,
+    /// A track's file, only when it has no title (see TierTrack).
+    pub file_path: Option<String>,
     /// Albums: matched to a release group. Tracks: matched to a recording.
     pub matched: bool,
     /// Albums: releases holding a pinned pressing.
@@ -2171,8 +2116,9 @@ pub async fn get_tier_matrix(
 
     // Every album track, bucketed per release in disc/track order, carrying
     // its own tiers.
-    let track_rows: Vec<(i64, i64, String, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT tr.release_id, t.id, t.title, COALESCE(t.disc_number, 1), t.track_number
+    let track_rows: Vec<(i64, i64, String, i64, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT tr.release_id, t.id, t.title, COALESCE(t.disc_number, 1), t.track_number,
+                CASE WHEN TRIM(t.title) = '' THEN t.file_path END
          FROM track t
          JOIN track_release tr ON tr.track_id = t.id
          JOIN album_release ar ON ar.id = tr.release_id
@@ -2192,7 +2138,7 @@ pub async fn get_tier_matrix(
     let mut tracks_by_release: HashMap<i64, Vec<TierTrack>> = HashMap::new();
     // The album tags the files carry, per release — for combined_from.
     let mut file_albums_by_release: HashMap<i64, Vec<String>> = HashMap::new();
-    for (release_id, id, title, disc, number) in track_rows {
+    for (release_id, id, title, disc, number, file_path) in track_rows {
         let fields = by_entity.remove(&id).unwrap_or_default();
         if let Some(tag_album) = fields.get("album").and_then(|v| v.tag.clone()) {
             let list = file_albums_by_release.entry(release_id).or_default();
@@ -2203,6 +2149,7 @@ pub async fn get_tier_matrix(
         tracks_by_release.entry(release_id).or_default().push(TierTrack {
             id,
             title,
+            file_path,
             disc,
             number,
             matched: recording_matched.contains(&id),
@@ -2360,21 +2307,11 @@ pub async fn get_tier_matrix(
             .await
             .map_err(|e| e.to_string())?;
     if !split_rows.is_empty() {
-        // name (lowercased) → artist id, over titles and aliases.
-        let name_rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT an.artist_id, an.name FROM artist_names an
-             JOIN media_entry me ON me.id = an.artist_id WHERE me.library_id = ?",
-        )
-        .bind(&library_id)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        let by_name: HashMap<String, i64> =
-            name_rows.into_iter().map(|(id, n)| (n.to_lowercase(), id)).collect();
+        let pages = crate::music::ArtistPages::load(pool, &library_id).await?;
         for (source, members_json) in split_rows {
             let members: Vec<String> = serde_json::from_str(&members_json).unwrap_or_default();
             let mut seen: HashSet<usize> = HashSet::new();
-            if let Some(&i) = by_name.get(&source.to_lowercase()).and_then(|id| index.get(id)) {
+            if let Some(&i) = pages.of(&source).and_then(|id| index.get(&id)) {
                 seen.insert(i);
                 groups[i].identity.splits.push(TierSplit {
                     source: source.clone(),
@@ -2383,7 +2320,7 @@ pub async fn get_tier_matrix(
                 });
             }
             for m in &members {
-                if let Some(&i) = by_name.get(&m.to_lowercase()).and_then(|id| index.get(id)) {
+                if let Some(&i) = pages.of(m).and_then(|id| index.get(&id)) {
                     if seen.insert(i) {
                         groups[i].identity.splits.push(TierSplit {
                             source: source.clone(),
@@ -2443,6 +2380,7 @@ pub async fn get_tier_matrix(
             id,
             kind: "album".to_string(),
             title,
+            file_path: None,
             matched: group_matched.contains(&id),
             pinned_releases: *pinned.get(&id).unwrap_or(&0),
             fields,
@@ -2457,8 +2395,8 @@ pub async fn get_tier_matrix(
 
     // Loose tracks: a loose container's parent is its artist (NULL at the
     // library root). Sound containers are the sounds domain's, not here.
-    let loose: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
-        "SELECT t.id, t.title, cme.parent_id
+    let loose: Vec<(i64, String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT t.id, t.title, cme.parent_id, CASE WHEN TRIM(t.title) = '' THEN t.file_path END
          FROM track t JOIN media_entry me ON me.id = t.id
          JOIN loose_album la ON la.album_id = me.parent_id
          JOIN media_entry cme ON cme.id = la.album_id
@@ -2470,11 +2408,12 @@ pub async fn get_tier_matrix(
     .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
-    for (id, title, artist_id) in loose {
+    for (id, title, artist_id, file_path) in loose {
         let row = TierRow {
             id,
             kind: "track".to_string(),
             title,
+            file_path,
             matched: recording_matched.contains(&id),
             pinned_releases: 0,
             fields: by_entity.remove(&id).unwrap_or_default(),
@@ -2772,6 +2711,11 @@ async fn album_credit_names(pool: &SqlitePool, album_id: i64) -> Result<Vec<Stri
     .into_iter()
     .map(|(n,)| n)
     .collect())
+}
+
+/// Credited to the same artists in the same order, however each was typed?
+fn same_credit(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| crate::music::same_name(a, b))
 }
 
 /// Drop an album's user edits: the album-level fields fall back to what the
@@ -3425,6 +3369,7 @@ pub async fn combine_albums_multi(
     disc_by_source: Option<Vec<DiscAssignArg>>,
     track_slots: Option<Vec<crate::music_mb::TrackSlotArg>>,
 ) -> Result<(), String> {
+    refuse_server_combine(&state.app_db, &library_id).await?;
     crate::music_mb::ensure_not_matching(&state.app_db, &library_id).await?;
     let mut all = source_ids.clone();
     all.push(target_id);
@@ -3456,7 +3401,8 @@ pub(crate) async fn combine_albums_multi_inner(
     target_release_folder: Option<String>,
     // The combined album's artist credit, when the dialog's Album-artist
     // choice differs from the keeper's own ("Various Artists" for a
-    // compilation split across one-artist albums). None = the keeper's.
+    // compilation split across one-artist albums). None = the keeper's,
+    // however many artists it names.
     album_artist: Option<String>,
     // mode 'merge': names for the merged track list's discs, written as the
     // disc_subtitle of every track landing on that disc number — the
@@ -3655,6 +3601,19 @@ pub(crate) async fn combine_albums_multi_inner(
     for id in release_track_ids(pool, keeper_release.0).await? {
         album_of.insert(id, target_id);
     }
+    // No artist picked = the keeper's credit, and it has to be written: the
+    // scanner reads an album's credit off its tracks, taking the one most
+    // of them carry, so a longer album folding in would bring its own. The
+    // keeper's tracks have it already; those of an album credited otherwise
+    // get it, every name of it (2026-12-22). A release plan stays out of
+    // this: the pin that follows brings the release's own credit, and an
+    // edit would outrank that on a pinned album's tracks.
+    let picked_artist = album_artist.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let kept_credit = if picked_artist.is_none() && overrides.is_empty() {
+        album_credit_names(pool, target_id).await?
+    } else {
+        Vec::new()
+    };
     let mut names_of_sources: Vec<String> = Vec::new();
     for src in &sources {
         names_of_sources.push(format!("\u{201c}{}\u{201d}", title_of(*src).await?));
@@ -3679,12 +3638,15 @@ pub(crate) async fn combine_albums_multi_inner(
         if mode == "merge" {
             fields.push(("release_key".to_string(), Some(keeper_folder.clone())));
         }
+        if !kept_credit.is_empty() && !same_credit(&album_credit_names(pool, *src).await?, &kept_credit) {
+            fields.push(("album_artists".to_string(), Some(tag_fields::list_to_stored(&kept_credit))));
+        }
         edits.extend(same_on_all(&ids, fields));
         // The source's note joins the keeper's (its row goes with the sweep).
         crate::notes::append_note(pool, "entry", *src, target_id).await?;
     }
     // The album-artist answer: on every track of the combined album.
-    if let Some(name) = album_artist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(name) = picked_artist {
         let value = tag_fields::list_to_stored(&[name.to_string()]);
         for e in edits.iter_mut() {
             e.1.push(("album_artists".to_string(), Some(value.clone())));
@@ -3773,6 +3735,21 @@ fn job_lock(library_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     map.entry(library_id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
 }
 
+/// A combine rewrites which album each track belongs to and then rescans —
+/// neither of which a server library has (its albums are the server's). Said
+/// before anything is written: the rescan's own refusal would come after
+/// the combine's edits were already stored. Releases of one album are
+/// LINKED there instead (remote.rs, server_link_releases).
+async fn refuse_server_combine(pool: &SqlitePool, library_id: &str) -> Result<(), String> {
+    if crate::remote::is_remote(pool, library_id).await {
+        return Err(
+            "This library comes from a media server — its albums can't be combined here. What belongs on one album's track list is fixed in the files on the server."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Queue a combine (and, with `matching`, the release match that follows
 /// it). Returns at once with the job's id; the sidebar shows the job, the
 /// grid dims the albums it holds, and `music-job-done` / `music-job-failed`
@@ -3797,6 +3774,7 @@ pub async fn enqueue_combine_job(
     label: String,
     matching: Option<CombineMatchArg>,
 ) -> Result<String, String> {
+    refuse_server_combine(&state.app_db, &library_id).await?;
     crate::music_mb::ensure_not_matching(&state.app_db, &library_id).await?;
     if source_ids.iter().all(|s| *s == target_id) {
         return Err("Pick at least two albums to combine".to_string());
@@ -3851,6 +3829,8 @@ pub async fn enqueue_combine_job(
             }
         }
         job.finish();
+        // It may have been the last combine a queued pass was waiting for.
+        crate::pass_gate::check_queued();
     });
     Ok(id)
 }
@@ -4231,4 +4211,107 @@ pub async fn dismiss_duplicate_albums(
     .await
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_paths_drop_the_long_path_form() {
+        // What a file on a share resolves to — the form Explorer refuses.
+        assert_eq!(shell_path(Path::new(r"\\?\UNC\server\share\Artist\01.flac")), r"\\server\share\Artist\01.flac");
+        assert_eq!(shell_path(Path::new(r"\\?\C:\Music\01.flac")), r"C:\Music\01.flac");
+        // As a library has them: left alone, slashes turned.
+        assert_eq!(shell_path(Path::new(r"\\server\share\Artist")), r"\\server\share\Artist");
+        assert_eq!(shell_path(Path::new("O:/Artist/Album\\01.flac")), r"O:\Artist\Album\01.flac");
+    }
+
+    #[tokio::test]
+    async fn a_picker_finds_what_a_keyboard_can_type() {
+        let (dir, pool) = crate::music::tests::names_library("picker").await;
+        let mut ids = Vec::new();
+        for title in ["Ajay-Zed", "Jay\u{2010}Z", "The O\u{2019}Jays", "Beyonc\u{e9}"] {
+            ids.push(crate::music::tests::page(&pool, title).await);
+        }
+        let found = |typed: &'static str, except: Option<i64>| {
+            let pool = pool.clone();
+            async move {
+                let hits = artists_typed(&pool, "lib1", typed, except, None).await.unwrap();
+                hits.into_iter().map(|(_, title)| title).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(found("jay-z", None).await, ["Jay\u{2010}Z", "Ajay-Zed"], "those starting with it first");
+        assert_eq!(found("jay-z", Some(ids[1])).await, ["Ajay-Zed"]);
+        assert_eq!(found("the o'", None).await, ["The O\u{2019}Jays"]);
+        assert_eq!(found("beyonce", None).await, ["Beyonc\u{e9}"]);
+        assert!(found("  ", None).await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Together" by Ann and Bob, two songs, and "Alone" by Cee, three, as
+    /// real files: scanned, "Alone" combined into "Together", and the credit
+    /// of the one album that leaves.
+    async fn combined_credit(mode: &str, picked: Option<&str>, planned: bool) -> Vec<String> {
+        use crate::music_tagwrite::tests::{rescan, song_by};
+        let test = format!("combine-{mode}-{}-{planned}", picked.is_some());
+        let (dir, pool) = crate::music::tests::names_library(&test).await;
+        let (base, cache) = (dir.join("lib"), dir.join("cache"));
+        std::fs::create_dir_all(&cache).unwrap();
+        for (album, artists, songs) in [("Together", &["Ann", "Bob"][..], 2), ("Alone", &["Cee"][..], 3)] {
+            for n in 1..=songs {
+                song_by(&base.join(album).join(format!("{n}.flac")), album, artists, n);
+            }
+        }
+        sqlx::query("INSERT INTO library_path (library_id, path, kind, sort_order) VALUES ('lib1', ?, 'music', 0)")
+            .bind(base.to_string_lossy().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        rescan(&pool, &base, &cache).await;
+        let mut albums: Vec<i64> = Vec::new();
+        for title in ["Together", "Alone"] {
+            albums.push(sqlx::query_scalar("SELECT id FROM album WHERE title = ?").bind(title).fetch_one(&pool).await.unwrap());
+        }
+        let (kept, other) = (albums[0], albums[1]);
+        assert_eq!(album_credit_names(&pool, kept).await.unwrap(), ["Ann", "Bob"]);
+        assert_eq!(album_credit_names(&pool, other).await.unwrap(), ["Cee"]);
+
+        let slots = album_track_ids(&pool, other).await.unwrap().into_iter().zip(1..);
+        let slots = slots.map(|(track_id, track_no)| crate::music_mb::TrackSlotArg { track_id, disc_no: 2, track_no });
+        let out = combine_albums_multi_inner(
+            &pool,
+            "lib1".to_string(),
+            vec![other],
+            kept,
+            mode.to_string(),
+            None,
+            picked.map(str::to_string),
+            None,
+            Some(vec![DiscAssignArg { album_id: other, disc_no: 2 }]),
+            planned.then(|| slots.collect()),
+        )
+        .await;
+        // Everything is written by then: only the regroup needs the running
+        // app, and a rescan of the library stands in for it.
+        assert_eq!(out, Err("App not running".to_string()));
+        rescan(&pool, &base, &cache).await;
+        let left: Vec<i64> = sqlx::query_scalar("SELECT id FROM album").fetch_all(&pool).await.unwrap();
+        assert_eq!(left, [kept], "one album, the kept one's row");
+        assert_eq!(album_track_ids(&pool, kept).await.unwrap().len(), 5);
+        let credit = album_credit_names(&pool, kept).await.unwrap();
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        credit
+    }
+
+    #[tokio::test]
+    async fn a_combine_keeps_the_kept_albums_credit() {
+        assert_eq!(combined_credit("merge", None, false).await, ["Ann", "Bob"]);
+        assert_eq!(combined_credit("versions", None, false).await, ["Ann", "Bob"]);
+        assert_eq!(combined_credit("merge", Some("Various Artists"), false).await, ["Various Artists"]);
+        // Planned from a MusicBrainz release, the credit is that release's
+        // to bring; until it does, it's what most of the tracks say.
+        assert_eq!(combined_credit("merge", None, true).await, ["Cee"]);
+    }
 }

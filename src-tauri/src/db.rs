@@ -872,6 +872,7 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
         "CREATE TABLE IF NOT EXISTS audio_fingerprint (
             audio_hash TEXT PRIMARY KEY,
             -- 'ok' | 'undecodable' (no decoder for the codec, or no audio)
+            -- | 'unreadable' (the file couldn't be read; tried again later)
             status TEXT NOT NULL,
             -- Chromaprint, compressed + base64 — the form AcoustID takes.
             fingerprint TEXT,
@@ -943,9 +944,10 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     // Ordered credit list per track (the effective `credits` field): main
     // artist(s) first, then features. name is the as-credited text;
     // artist_id is WHO that is — stamped by resolve_credit_ids after every
-    // pass that changes credits or artists. NULL = unresolved. Deliberately
-    // not a FOREIGN KEY: artist deletes (sweeps, merges) must not be blocked
-    // by stale stamps, which the next resolution pass heals.
+    // pass that changes credits or artists; NULL only until it has run (every
+    // name ends up on a page). Deliberately not a FOREIGN KEY: artist deletes
+    // (sweeps, merges) must not be blocked by stale stamps, which the next
+    // resolution pass heals.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS track_credit (
             track_id INTEGER NOT NULL,
@@ -1093,10 +1095,10 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
         .execute(&pool)
         .await?;
 
-    // Every name an artist answers to (title + redirects) — the lookup
-    // surface for stamping credit artist_ids at resolution time. Display
-    // paths read the stamped ids; only the raw track_meta.artist_name string
-    // still prettifies through here.
+    // Every name an artist answers to (title + redirects), letter for letter.
+    // Which page a name MEANS is ArtistPages' to say (music.rs): it reads
+    // through typographic differences and picks between namesakes, which no
+    // SQL comparison on this view does.
     sqlx::query(
         "CREATE VIEW IF NOT EXISTS artist_names AS
          SELECT id AS artist_id, title AS name FROM artist
@@ -1357,7 +1359,8 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
 
     // Per-library settings — key/value like the app-wide `settings` table,
     // scoped to one library. Keys: 'online_metadata' ("on"/"off", absent =
-    // on), 'tag_writing' ("on"/"off"), 'mb_pass_ran' ("1").
+    // on), 'tag_writing' ("on"/"off"), 'mb_pass_ran' ("1"), 'mb_pass_queued'
+    // ("1", pass_gate.rs).
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS library_setting (
             library_id TEXT NOT NULL,
@@ -1508,6 +1511,43 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
             PRIMARY KEY (library_id, view_id),
             FOREIGN KEY (library_id) REFERENCES library(id) ON DELETE CASCADE,
             FOREIGN KEY (server_id) REFERENCES server(id)
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // What a Jellyfin server's waverunner plugin last said about itself to
+    // the signed-in account (remote.rs, "The waverunner plugin"). No row =
+    // the server doesn't have the plugin, or was never asked. Read when a
+    // page decides what to offer, so no page waits on the network for it.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS server_plugin (
+            server_id TEXT PRIMARY KEY,
+            version TEXT NOT NULL,
+            api_version INTEGER NOT NULL,
+            -- JSON list of the plugin's feature names.
+            features TEXT NOT NULL,
+            -- The account may change what the plugin holds (an administrator).
+            can_edit INTEGER NOT NULL DEFAULT 0,
+            checked_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (server_id) REFERENCES server(id) ON DELETE CASCADE
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // The plugin's release groups as this library last heard them: which
+    // of the server's albums are releases of one album. The plugin is the
+    // truth; this copy is what tells a group made a moment ago (and not
+    // yet built into the library by a refresh) from one still to suggest,
+    // and which group an album on show belongs to.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS server_release_group (
+            library_id TEXT NOT NULL,
+            remote_album_id TEXT NOT NULL,
+            group_id TEXT NOT NULL,
+            PRIMARY KEY (library_id, remote_album_id),
+            FOREIGN KEY (library_id) REFERENCES library(id) ON DELETE CASCADE
         )",
     )
     .execute(&pool)

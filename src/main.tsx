@@ -16,6 +16,9 @@ polyfillCountryFlagEmojis();
 // .scrollbar-lane-4 carves it out of a scroll box's right padding).
 watchScrollbarLane();
 
+// Dev only: F9 records a scroll session for the stutter investigation.
+if (import.meta.env.DEV) void import("@/lib/scrollProbe").then((m) => m.installScrollProbe());
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     {/* One visible modal at a time (dialog.tsx) and the library run

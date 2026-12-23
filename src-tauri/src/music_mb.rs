@@ -525,19 +525,26 @@ pub(crate) async fn log_change(
 // Background pass
 // ---------------------------------------------------------------------------
 
-/// Spawn the matching pass for a library. The wizard's match step (or the
-/// metadata center's re-run) drives this — it is never auto-spawned by
-/// scans. Progress streams via `music-enrich-progress`; completion (success,
-/// skip, or error) always lands a `music-enrich-done` so the UI never hangs.
-pub fn spawn_enrich(app: AppHandle, library_id: String) {
+/// Spawn the matching pass for a library — because someone clicked Run, or
+/// because the pass they queued has nothing left to wait for; never on its
+/// own account. The callers have been through pass_gate::ensure_ready.
+/// Progress streams via `music-enrich-progress`; completion (success, skip,
+/// or error) always lands a `music-enrich-done` so the UI never hangs.
+/// False = another pass is running, and this one didn't start.
+pub(crate) fn spawn_enrich(app: AppHandle, library_id: String) -> bool {
     if RUNNING.swap(true, Ordering::SeqCst) {
-        return; // a pass is already running
+        return false;
     }
     set_pass_library(Some(&library_id));
     CANCEL.store(false, Ordering::SeqCst);
     // Fresh pass, fresh cache — see the pass-wide fetch cache block.
     clear_pass_caches();
     tauri::async_runtime::spawn(async move {
+        // However it was started, this is the pass a queued one stood for.
+        let pool = app.state::<AppState>().app_db.clone();
+        if let Err(e) = crate::pass_gate::set_queued(&pool, &library_id, false).await {
+            eprintln!("musicbrainz enrich: {e}");
+        }
         // A pass ends only when re-running it immediately would do nothing.
         // One sweep's output is the next sweep's input — matches identify
         // artists, identified artists unlock their discographies — so sweep
@@ -552,7 +559,6 @@ pub fn spawn_enrich(app: AppHandle, library_id: String) {
                 pending_review: 0,
                 skipped: false,
                 failed: 0,
-                deferred: 0,
             };
             for iteration in 1..=3u32 {
                 let _ = app.emit(
@@ -568,8 +574,6 @@ pub fn spawn_enrich(app: AppHandle, library_id: String) {
                 // Items still failing at the end — a later sweep's success
                 // took the rest off; these are exactly the rows left queued.
                 total.failed = outcome.failed;
-                // Likewise the albums still waiting on their prints.
-                total.deferred = outcome.deferred;
                 if outcome.skipped
                     || (outcome.albums_matched == 0 && outcome.artists_updated == 0)
                 {
@@ -591,7 +595,6 @@ pub fn spawn_enrich(app: AppHandle, library_id: String) {
                 // here would dangle a "run a pass" invitation the invariant
                 // promises is never needed. A skipped pass keeps the queue.
                 if !outcome.skipped {
-                    let pool = app.state::<AppState>().app_db.clone();
                     let _ = sqlx::query("DELETE FROM pending_pass WHERE library_id = ?")
                         .bind(&library_id)
                         .execute(&pool)
@@ -618,7 +621,6 @@ pub fn spawn_enrich(app: AppHandle, library_id: String) {
                         "pendingReview": outcome.pending_review,
                         "skipped": outcome.skipped,
                         "failed": outcome.failed,
-                        "deferred": outcome.deferred,
                     }),
                 );
             }
@@ -639,24 +641,25 @@ pub fn spawn_enrich(app: AppHandle, library_id: String) {
         }
         // Albums the pass just matched free their artists' cached
         // discographies.
-        let pool = app.state::<AppState>().app_db.clone();
         let _ = evict_artist_group_caches(&pool).await;
         // Artist images ride in the background from here (a skipped pass
         // too — the wizard is done either way; the library stays usable).
         let _ = crate::music_art::start_artist_images_job(&app, &pool, &library_id).await;
+        // Another library's queued pass may have been waiting for this one.
+        crate::pass_gate::check_queued();
     });
+    true
 }
 
-/// Start the matching pass (wizard match step / metadata-center re-run).
+/// Start the matching pass. Refused until everything it waits for is done
+/// (pass_gate.rs), with the refusal saying what that is.
 #[tauri::command]
 pub async fn music_match_begin(app: AppHandle, library_id: String) -> Result<(), String> {
-    // Backstop for the per-library opt-out — the UI hides every entry point,
-    // but no pass should ever reach MusicBrainz against a recorded "off".
     let pool = app.state::<AppState>().app_db.clone();
-    if !crate::commands::library_online_metadata(&pool, &library_id).await? {
-        return Err("Online metadata is turned off for this library".to_string());
+    crate::pass_gate::ensure_ready(&pool, &library_id).await?;
+    if !spawn_enrich(app, library_id) {
+        return Err("A matching pass is already running. Only one can run at a time.".to_string());
     }
-    spawn_enrich(app, library_id);
     Ok(())
 }
 
@@ -683,9 +686,6 @@ pub struct MusicMatchState {
     /// since the pass last heard them — the next pass re-examines them
     /// (acoustid.rs). A queue bucket of its own.
     pub fingerprint_albums: i64,
-    /// Unmatched albums the running fingerprint job hasn't finished — a
-    /// pass now would leave them for the next one. Zero when no job is on.
-    pub waiting_fingerprints: i64,
     /// Album versions the pass narrowed to a short list of releases
     /// (release_resolve 'equivalent' / 'narrowed'), still unpinned — step
     /// 3's "with suggestions".
@@ -808,8 +808,7 @@ pub async fn music_match_state(
             .map_err(|e| e.to_string())?;
     // Fingerprints (acoustid.rs): albums whose prints have answered since
     // the pass last heard them (the pass re-examines those — same clause as
-    // its work list), and albums the running job is still printing (the
-    // pass defers those; said, not counted as work).
+    // its work list).
     let (fingerprint_albums,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM album al
          JOIN media_entry me ON me.id = al.id
@@ -834,34 +833,6 @@ pub async fn music_match_state(
     .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let waiting_fingerprints = if crate::acoustid::is_running(&library_id) {
-        let (n,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM album al
-             JOIN media_entry me ON me.id = al.id
-             WHERE me.library_id = ?
-               AND NOT EXISTS (SELECT 1 FROM mb_credit_fetch f
-                               WHERE f.album_id = al.id AND f.status = 'matched')
-               AND NOT EXISTS (SELECT 1 FROM field_override ig
-                               WHERE ig.entity_id = al.id AND ig.field = 'mb_ignored')
-               AND NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = al.id)
-               AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = al.id)
-               AND EXISTS (SELECT 1 FROM track t
-                           JOIN media_entry tm ON tm.id = t.id
-                           LEFT JOIN audio_fingerprint p ON p.audio_hash = t.audio_hash
-                           LEFT JOIN acoustid_lookup l ON l.audio_hash = t.audio_hash
-                           WHERE tm.parent_id = al.id AND t.audio_hash IS NOT NULL
-                             AND (p.audio_hash IS NULL OR p.version < ?
-                                  OR (p.status = 'ok' AND l.audio_hash IS NULL)))",
-        )
-        .bind(&library_id)
-        .bind(crate::acoustid::FINGERPRINT_VERSION)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        n
-    } else {
-        0
-    };
     // Versions the pass narrowed to a short list of releases, still unpinned.
     let (releases_narrowed,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM release_resolve rr
@@ -881,7 +852,6 @@ pub async fn music_match_state(
         unchecked,
         retry_albums,
         fingerprint_albums,
-        waiting_fingerprints,
         releases_narrowed,
         unchecked_artists,
         pending_suggestions,
@@ -902,9 +872,6 @@ pub struct EnrichOutcome {
     /// Items whose request failed this pass and never went through after —
     /// still queued (mb_fetch_failure), said at the finish, retried next pass.
     pub failed: usize,
-    /// Albums left unexamined because their fingerprints were still being
-    /// computed (acoustid.rs) — the next pass takes them.
-    pub deferred: usize,
 }
 
 /// The full pass, in dependency order: album matching (credits/type/year gap
@@ -914,14 +881,7 @@ async fn enrich(app: &AppHandle, library_id: &str) -> Result<EnrichOutcome, Stri
     let pool = app.state::<AppState>().app_db.clone();
     let client = mb_client()?;
 
-    // The pass does NOT start the fingerprint job itself (their call,
-    // 2026-10-20): a job it started would make it defer every unprinted
-    // album, which is exactly what "Run now" on the pass gate declined.
-    // The job starts at scan end, from the guide's Start, or from the
-    // gate's "Fingerprint, then run" — and the pass only waits on a job
-    // that is already running.
-    let (albums_matched, albums_processed, albums_deferred) =
-        enrich_albums(app, &pool, &client, library_id).await?;
+    let (albums_matched, albums_processed) = enrich_albums(app, &pool, &client, library_id).await?;
     // Releases, from the prints (their call, 2026-10-20): each unpinned
     // version of a group-matched album gets the group's releases gated by
     // structure and recording ids; a certain one pins here, the rest are
@@ -975,9 +935,10 @@ async fn enrich(app: &AppHandle, library_id: &str) -> Result<EnrichOutcome, Stri
         .join(library_id);
     crate::music::sweep_orphan_artists(&pool, library_id, &cache_base).await?;
     // The sweep deletes artists whose ids may still be stamped on surviving
-    // credit rows (artist_id is a soft reference) — re-stamp so nothing
-    // dangles.
-    crate::music::resolve_credit_ids(&pool, library_id).await?;
+    // credit rows (artist_id is a soft reference), and a page that was the
+    // closest one to some other name — re-stamp so nothing dangles, with a
+    // page for any name left without one.
+    crate::music::ensure_credit_artists(&pool, library_id).await?;
     // Everything the pass matched lands on the albums now, in ONE scoped
     // rescan: adopted credits, pinned titles and numbers, and the folds of
     // albums it release-matched into one group.
@@ -1009,18 +970,16 @@ async fn enrich(app: &AppHandle, library_id: &str) -> Result<EnrichOutcome, Stri
         pending_review: pending_suggestions + unmatched,
         skipped: CANCEL.load(Ordering::SeqCst),
         failed: failures_this_pass(),
-        deferred: albums_deferred,
     })
 }
 
-/// (matched, processed, deferred) — deferred = left for the next pass
-/// because their fingerprints were still being computed.
+/// (matched, processed)
 async fn enrich_albums(
     app: &AppHandle,
     pool: &SqlitePool,
     client: &reqwest::Client,
     library_id: &str,
-) -> Result<(usize, usize, usize), String> {
+) -> Result<(usize, usize), String> {
     // Unchecked albums, plus NOT-FOUND albums whose artist has since been
     // identified: an arid-scoped search is strictly stronger evidence than
     // the name search that failed, so those earn a re-try each pass.
@@ -1090,13 +1049,12 @@ async fn enrich_albums(
     let keep: Vec<String> = albums.iter().map(|(id, ..)| id.to_string()).collect();
     prune_fetch_failures(pool, library_id, "album-search", &keep).await?;
     if albums.is_empty() {
-        return Ok((0, 0, 0));
+        return Ok((0, 0));
     }
 
     let total = albums.len();
     let mut matched = 0usize;
     let mut processed = 0usize;
-    let mut deferred = 0usize;
     for (i, (album_id, title, artist, artist_mbid, prior_stamp, arid_exhausted)) in
         albums.into_iter().enumerate()
     {
@@ -1174,11 +1132,8 @@ async fn enrich_albums(
             continue;
         }
 
-        // What the fingerprints say (acoustid.rs). While the fingerprint
-        // job is still printing this album's tracks the question waits —
-        // asked once, with everything known, rather than concluded now and
-        // re-asked when the prints land. A job that isn't running (done,
-        // cancelled, failed) never holds the pass up.
+        // What the fingerprints say (acoustid.rs) — all of them have been
+        // tried by the time a pass runs (pass_gate.rs).
         // Answers older than a month are asked again before they decide
         // anything (AcoustID and MusicBrainz move; a merged recording or a
         // corrected link only shows up by asking). A few requests on the
@@ -1193,10 +1148,6 @@ async fn enrich_albums(
             eprintln!("[acoustid] re-ask for album {album_id}: {e}");
         }
         let ev = crate::acoustid::album_evidence(pool, album_id).await?;
-        if ev.waiting > 0 && crate::acoustid::is_running(library_id) {
-            deferred += 1;
-            continue;
-        }
 
         // Otherwise identify the ALBUM only. Attempts run strongest-evidence
         // first: an identified artist scopes the search to their discography
@@ -1553,8 +1504,8 @@ async fn enrich_albums(
             }
         }
         // The prints have been heard, whatever they said — not again until
-        // they change (a print still owed leaves the key off, so the album
-        // comes back once it lands).
+        // they change. (A track that failed and is named after all takes the
+        // key back off: acoustid::unhear_albums.)
         if ev.waiting == 0 {
             sqlx::query(
                 "INSERT OR IGNORE INTO mb_derive_exhausted (entity_id, evidence_key)
@@ -1567,7 +1518,7 @@ async fn enrich_albums(
             .map_err(|e| e.to_string())?;
         }
     }
-    Ok((matched, processed, deferred))
+    Ok((matched, processed))
 }
 
 // ---------------------------------------------------------------------------
@@ -1663,6 +1614,8 @@ struct OurVersionTrack {
     number: i64,
     runtime: Option<i64>,
     hash: Option<String>,
+    /// AcoustID has named its recording.
+    named: bool,
 }
 
 /// Catalogue numbers compare as uppercase alphanumerics: "AFZ 167",
@@ -1671,14 +1624,19 @@ fn catno_key(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase()
 }
 
-/// What the verdict was reached on: the files (by content) and the
-/// group's release list. Either changing re-resolves; nothing else does.
+/// What the verdict was reached on: the files (by content, and whether
+/// AcoustID had named them) and the group's release list. Any of it changing
+/// re-resolves; nothing else does. A pin needs every track named, so a
+/// verdict reached with one missing can't outlive that track's answer.
 fn resolve_signature(ours: &[OurVersionTrack], releases: &[ReleaseCandidate]) -> String {
-    let mut hashes: Vec<&str> = ours.iter().filter_map(|t| t.hash.as_deref()).collect();
-    hashes.sort_unstable();
+    let mut files: Vec<String> = ours
+        .iter()
+        .filter_map(|t| t.hash.as_deref().map(|h| format!("{h}{}", if t.named { "+" } else { "" })))
+        .collect();
+    files.sort_unstable();
     let mut ids: Vec<&str> = releases.iter().map(|r| r.release_id.as_str()).collect();
     ids.sort_unstable();
-    let text = format!("{}|{}|{}", ours.len(), hashes.join(","), ids.join(","));
+    let text = format!("{}|{}|{}", ours.len(), files.join(","), ids.join(","));
     format!("{:016x}", xxhash_rust::xxh3::xxh3_64(text.as_bytes()))
 }
 
@@ -1829,8 +1787,9 @@ async fn judge_version(
     force: bool,
 ) -> Result<Judgement, String> {
     let key = format!("{}|{}", v.album_id, v.folder);
-    let ours: Vec<OurVersionTrack> = sqlx::query_as::<_, (i64, String, Option<i64>, Option<i64>, Option<i64>, Option<String>)>(
-        "SELECT t.id, t.title, t.disc_number, t.track_number, t.runtime, t.audio_hash
+    let ours: Vec<OurVersionTrack> = sqlx::query_as::<_, (i64, String, Option<i64>, Option<i64>, Option<i64>, Option<String>, bool)>(
+        "SELECT t.id, t.title, t.disc_number, t.track_number, t.runtime, t.audio_hash,
+                EXISTS (SELECT 1 FROM acoustid_recording r WHERE r.audio_hash = t.audio_hash)
          FROM track t JOIN track_release tr ON tr.track_id = t.id
          WHERE tr.release_id = ?",
     )
@@ -1839,13 +1798,14 @@ async fn judge_version(
     .await
     .map_err(|e| e.to_string())?
     .into_iter()
-    .map(|(id, title, disc, number, runtime, hash)| OurVersionTrack {
+    .map(|(id, title, disc, number, runtime, hash, named)| OurVersionTrack {
         id,
         title,
         disc: disc.unwrap_or(1),
         number: number.unwrap_or(0),
         runtime,
         hash,
+        named,
     })
     .collect();
     if ours.is_empty() {
@@ -2126,6 +2086,7 @@ mod release_resolve_tests {
             number,
             runtime: Some(secs),
             hash: Some(format!("a:{id:016x}")),
+            named: true,
         }
     }
     fn mb(disc: i64, position: i64, title: &str, secs: i64, rec: Option<&str>) -> MbTrack {
@@ -2208,7 +2169,7 @@ mod release_resolve_tests {
     }
 
     #[test]
-    fn the_signature_follows_the_files_and_the_list_only() {
+    fn the_signature_follows_the_files_their_names_and_the_list_only() {
         let ours = vec![our(1, "A", 1, 1, 100), our(2, "B", 1, 2, 200)];
         let cand = |id: &str| ReleaseCandidate {
             release_id: id.to_string(),
@@ -2232,6 +2193,11 @@ mod release_resolve_tests {
         assert_eq!(s1, resolve_signature(&retitled, &[cand("x"), cand("y")]), "a retitle changes nothing");
         retitled[0].hash = Some("a:changed".to_string());
         assert_ne!(s1, resolve_signature(&retitled, &[cand("x"), cand("y")]), "new audio does");
+        // A version judged with a track AcoustID hadn't named is judged
+        // again once it has.
+        let mut unnamed = vec![our(1, "A", 1, 1, 100), our(2, "B", 1, 2, 200)];
+        unnamed[1].named = false;
+        assert_ne!(s1, resolve_signature(&unnamed, &[cand("x"), cand("y")]));
     }
 }
 
@@ -3625,7 +3591,7 @@ fn group_of(g: &serde_json::Value, default_score: i64) -> Option<GroupCandidate>
 /// decoration stripper below, which removes only store/rip noise because
 /// the pass then takes an exact-title hit as proof; this feeds the DIALOG's
 /// fallback searches, where a person picks. None when nothing was cut.
-fn strip_trailing_qualifiers(title: &str) -> Option<String> {
+pub(crate) fn strip_trailing_qualifiers(title: &str) -> Option<String> {
     let mut s = title.trim();
     loop {
         let Some(open) = s.rfind(['(', '[']) else { break };
@@ -3717,6 +3683,56 @@ fn strip_title_decorations(title: &str) -> String {
     }
     out.push_str(&segment);
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod identity_cluster_tests {
+    use super::*;
+    use crate::music::tests::{names_library, rescan};
+
+    /// The cards ask about spellings, not typings: "Jay-Z" and "Jay‐Z" are
+    /// one artist without asking, "Jay Z" is the question.
+    #[tokio::test]
+    async fn the_cards_ask_about_spellings_only() {
+        let (dir, pool) = names_library("cards").await;
+        let files: &[(&str, &[&str])] = &[
+            ("A", &["Jay-Z"]),
+            ("B", &["Kanye West", "Jay\u{2010}Z"]),
+            ("C", &["Kanye West", "Jay Z"]),
+            ("D", &["Kanye West", "Jay Z"]),
+        ];
+        rescan(&pool, &dir, files).await;
+        let cards = identity_clusters(&pool, "lib1").await.unwrap();
+        assert_eq!(cards.len(), 1);
+        let members: Vec<(&str, bool, i64)> = cards[0]
+            .members
+            .iter()
+            .map(|m| (m.name.as_str(), m.artist_id.is_some(), m.tracks))
+            .collect();
+        // The page's four: its own two, and the two linked to it for lack of
+        // a page of their own — which the second row says are "Jay Z".
+        assert_eq!(members, [("Jay-Z", true, 4), ("Jay Z", false, 2)]);
+
+        // Answered "they're different artists": no card, on any later scan.
+        sqlx::query("UPDATE mb_suggestion SET status = 'rejected' WHERE target_key = 'jay z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        rescan(&pool, &dir, files).await;
+        assert!(identity_clusters(&pool, "lib1").await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A question about a name nothing is credited to any more is not asked.
+    #[tokio::test]
+    async fn a_name_retagged_away_leaves_no_card() {
+        let (dir, pool) = names_library("retagged").await;
+        rescan(&pool, &dir, &[("A", &["J. Cole"]), ("B", &["Someone", "J Cole"])]).await;
+        assert_eq!(identity_clusters(&pool, "lib1").await.unwrap().len(), 1);
+        rescan(&pool, &dir, &[("A", &["J. Cole"]), ("B", &["Someone", "J. Cole"])]).await;
+        assert!(identity_clusters(&pool, "lib1").await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -4376,43 +4392,40 @@ async fn stamp_artist_ids_from_credit(
     canonical: &HashMap<String, String>,
 ) -> Result<usize, String> {
     let mut stamped = 0usize;
+    let pages = crate::music::ArtistPages::load(pool, library_id).await?;
     for (name, mbid) in credit {
         let Some(mbid) = mbid else { continue };
         if is_placeholder_artist(mbid) {
             continue;
         }
-        // As-credited name → our artist row (title or redirect), same
-        // resolution surface the credit stamps use. Unidentified pages get
-        // the id; pages already holding THIS id still get the name step.
-        let row: Option<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT an.artist_id, a.musicbrainz_id FROM artist_names an
-             JOIN media_entry me ON me.id = an.artist_id
-             JOIN artist a ON a.id = an.artist_id
-             WHERE me.library_id = ?1 AND LOWER(an.name) = LOWER(?2)
-               AND (a.musicbrainz_id IS NULL OR a.musicbrainz_id = '' OR a.musicbrainz_id = ?3)
-             LIMIT 1",
-        )
-        .bind(library_id)
-        .bind(name)
-        .bind(mbid)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        if let Some((artist_id, current)) = row {
-            if current.as_deref().is_none_or(str::is_empty) {
-                sqlx::query("UPDATE artist SET musicbrainz_id = ? WHERE id = ?")
-                    .bind(mbid)
-                    .bind(artist_id)
-                    .execute(pool)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                set_mb_id(pool, artist_id, MB_ARTIST, mbid, TIER_MB).await?;
-                settle_artist_card_derived(pool, library_id, artist_id).await?;
-                stamped += 1;
-            }
-            if let Some(canon) = canonical.get(mbid.as_str()) {
-                adopt_mb_name(pool, library_id, artist_id, canon).await?;
-            }
+        // As-credited name → our artist page, the same answer the credit
+        // stamps get. Unidentified pages get the id; a page already holding
+        // THIS id still gets the name step; one holding another is left.
+        let Some(artist_id) = pages.of(name) else { continue };
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT musicbrainz_id FROM artist WHERE id = ?")
+                .bind(artist_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        let Some((current,)) = row else { continue };
+        let current = current.unwrap_or_default();
+        if !current.is_empty() && current != *mbid {
+            continue;
+        }
+        if current.is_empty() {
+            sqlx::query("UPDATE artist SET musicbrainz_id = ? WHERE id = ?")
+                .bind(mbid)
+                .bind(artist_id)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            set_mb_id(pool, artist_id, MB_ARTIST, mbid, TIER_MB).await?;
+            settle_artist_card_derived(pool, library_id, artist_id).await?;
+            stamped += 1;
+        }
+        if let Some(canon) = canonical.get(mbid.as_str()) {
+            adopt_mb_name(pool, library_id, artist_id, canon).await?;
         }
     }
     Ok(stamped)
@@ -6666,6 +6679,23 @@ async fn backfill_pin_tracks(
 // Identity: MBID-proven merges
 // ---------------------------------------------------------------------------
 
+/// The names (same_name_key) with a standing "no" against merging: "they're
+/// different artists" on a card, or an undone automatic merge.
+async fn kept_separate(
+    pool: &SqlitePool,
+    library_id: &str,
+) -> Result<std::collections::HashSet<String>, String> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT target_key FROM mb_suggestion
+         WHERE library_id = ? AND kind = 'artist_merge' AND status = 'rejected'",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(|(name,)| crate::music::same_name_key(&name)).collect())
+}
+
 /// Two artist rows with the SAME MusicBrainz id are provably one person —
 /// auto-merge (logged, undoable): the one with albums keeps the page, the
 /// other's names become 'mb' aliases, its albums (if any) move over. The
@@ -6694,23 +6724,14 @@ async fn merge_mbid_duplicates(pool: &SqlitePool, library_id: &str) -> Result<()
         }
         by_mbid.entry(mbid).or_default().push((id, title));
     }
+    let apart = kept_separate(pool, library_id).await?;
     for (_, group) in by_mbid {
         if group.len() < 2 {
             continue;
         }
         let (keep_id, keep_title) = group[0].clone();
         for (other_id, other_title) in group.into_iter().skip(1) {
-            // A rejected/undone merge for this name is a standing "no".
-            let veto: Option<(i64,)> = sqlx::query_as(
-                "SELECT 1 FROM mb_suggestion
-                 WHERE library_id = ? AND kind = 'artist_merge' AND target_key = ? AND status = 'rejected'",
-            )
-            .bind(library_id)
-            .bind(other_title.to_lowercase())
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-            if veto.is_some() {
+            if apart.contains(&crate::music::same_name_key(&other_title)) {
                 continue;
             }
             // The canonical name, from whichever page recorded it — read
@@ -6744,7 +6765,7 @@ async fn merge_mbid_duplicates(pool: &SqlitePool, library_id: &str) -> Result<()
 /// lookup — for resolving references that may have gone stale (the artist was
 /// merged, swept, or renamed since the reference was written). Returns the
 /// CURRENT id and title.
-async fn resolve_artist_by_hint(
+pub(crate) async fn resolve_artist_by_hint(
     pool: &SqlitePool,
     library_id: &str,
     id_hint: i64,
@@ -6762,17 +6783,8 @@ async fn resolve_artist_by_hint(
     if by_id.is_some() {
         return Ok(by_id);
     }
-    sqlx::query_as(
-        "SELECT a.id, a.title FROM artist_names an
-         JOIN artist a ON a.id = an.artist_id
-         JOIN media_entry me ON me.id = a.id
-         WHERE me.library_id = ? AND LOWER(an.name) = LOWER(?) LIMIT 1",
-    )
-    .bind(library_id)
-    .bind(name)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())
+    let pages = crate::music::ArtistPages::load(pool, library_id).await?;
+    Ok(pages.of(name).and_then(|id| Some((id, pages.title(id)?.to_string()))))
 }
 
 /// Fold `other` (an artist row and/or a bare credit spelling) into `keep`:
@@ -6937,7 +6949,7 @@ pub async fn merge_artists(
          WHERE library_id = ? AND kind = 'artist_merge' AND target_key = ? AND status = 'pending'",
     )
     .bind(library_id)
-    .bind(other_name.to_lowercase())
+    .bind(crate::music::same_name_key(other_name))
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -6993,18 +7005,11 @@ pub async fn mb_identity_clusters(
     state: State<'_, AppState>,
     library_id: String,
 ) -> Result<Vec<IdentityCluster>, String> {
-    let pool = &state.app_db;
-    let vetoed: std::collections::HashSet<String> = sqlx::query_as::<_, (String,)>(
-        "SELECT target_key FROM mb_suggestion
-         WHERE library_id = ? AND kind = 'artist_merge' AND status = 'rejected'",
-    )
-    .bind(&library_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?
-    .into_iter()
-    .map(|(k,)| k)
-    .collect();
+    identity_clusters(&state.app_db, &library_id).await
+}
+
+async fn identity_clusters(pool: &SqlitePool, library_id: &str) -> Result<Vec<IdentityCluster>, String> {
+    let vetoed = kept_separate(pool, library_id).await?;
 
     // Ignored artists have left the machinery; they cluster with nobody.
     let artists: Vec<(i64, String, Option<String>, i64, i64, i64)> = sqlx::query_as(
@@ -7026,7 +7031,7 @@ pub async fn mb_identity_clusters(
            AND NOT EXISTS (SELECT 1 FROM field_override ig
                            WHERE ig.entity_id = a.id AND ig.field = 'mb_ignored')",
     )
-    .bind(&library_id)
+    .bind(library_id)
     .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -7034,7 +7039,7 @@ pub async fn mb_identity_clusters(
     let mut by_key: std::collections::HashMap<String, Vec<ClusterMember>> =
         std::collections::HashMap::new();
     for (id, title, mbid, albums, unmatched, tracks) in artists {
-        if vetoed.contains(&title.to_lowercase()) {
+        if vetoed.contains(&crate::music::same_name_key(&title)) {
             continue;
         }
         let key = crate::music::credit_name_key(&title);
@@ -7059,44 +7064,34 @@ pub async fn mb_identity_clusters(
         "SELECT payload FROM mb_suggestion
          WHERE library_id = ? AND kind = 'artist_merge' AND status = 'pending'",
     )
-    .bind(&library_id)
+    .bind(library_id)
     .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
+    let pages = crate::music::ArtistPages::load(pool, library_id).await?;
+    // What each name is credited on, however it was typed there.
+    let mut credited: HashMap<String, (i64, i64)> = HashMap::new();
+    for (name, albums, tracks) in crate::music::credited_names(pool, library_id).await? {
+        let c = credited.entry(crate::music::same_name_key(&name)).or_default();
+        c.0 += albums as i64;
+        c.1 += tracks as i64;
+    }
     let mut unions: Vec<(String, String)> = Vec::new();
     for (payload,) in pending {
         let Ok(p) = serde_json::from_str::<serde_json::Value>(&payload) else { continue };
         let Some(other) = p["other_name"].as_str().filter(|s| !s.trim().is_empty()) else {
             continue;
         };
-        if vetoed.contains(&other.to_lowercase()) {
+        let name_key = crate::music::same_name_key(other);
+        if vetoed.contains(&name_key) {
             continue;
         }
-        let page: Option<(i64, String)> = sqlx::query_as(
-            "SELECT a.id, a.title FROM artist_names an
-             JOIN artist a ON a.id = an.artist_id
-             JOIN media_entry me ON me.id = a.id
-             WHERE me.library_id = ?1 AND LOWER(an.name) = LOWER(?2) LIMIT 1",
-        )
-        .bind(&library_id)
-        .bind(other)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        if let Some((_, other_title)) = page {
+        if let Some(other_title) = pages.of(other).and_then(|id| pages.title(id)) {
             // Both sides are pages. If their titles key apart (they pair only
             // through an alias), remember to union the two key groups.
-            let keep_page: Option<(String,)> = match p["keep_id"].as_i64() {
-                Some(keep_id) => sqlx::query_as("SELECT title FROM artist WHERE id = ?")
-                    .bind(keep_id)
-                    .fetch_optional(pool)
-                    .await
-                    .map_err(|e| e.to_string())?,
-                None => None,
-            };
-            if let Some((keep_title,)) = keep_page {
-                let ka = crate::music::credit_name_key(&keep_title);
-                let kb = crate::music::credit_name_key(&other_title);
+            if let Some(keep_title) = p["keep_id"].as_i64().and_then(|id| pages.title(id)) {
+                let ka = crate::music::credit_name_key(keep_title);
+                let kb = crate::music::credit_name_key(other_title);
                 if !ka.is_empty() && !kb.is_empty() && ka != kb {
                     unions.push((ka, kb));
                 }
@@ -7104,33 +7099,15 @@ pub async fn mb_identity_clusters(
             continue;
         }
         let key = crate::music::credit_name_key(other);
+        // A name nothing credits any more has nothing to ask about.
+        let Some(&(albums, tracks)) = credited.get(&name_key) else { continue };
         if key.is_empty() {
             continue;
         }
         let entry = by_key.entry(key).or_default();
-        if entry.iter().any(|m| m.name.eq_ignore_ascii_case(other)) {
+        if entry.iter().any(|m| crate::music::same_name(&m.name, other)) {
             continue;
         }
-        let (tracks,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM track_credit tc
-             JOIN media_entry me ON me.id = tc.track_id
-             WHERE me.library_id = ?1 AND LOWER(tc.name) = LOWER(?2)",
-        )
-        .bind(&library_id)
-        .bind(other)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        let (albums,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(DISTINCT ac.album_id) FROM album_artist_credit ac
-             JOIN media_entry me ON me.id = ac.album_id
-             WHERE me.library_id = ?1 AND LOWER(ac.name) = LOWER(?2)",
-        )
-        .bind(&library_id)
-        .bind(other)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| e.to_string())?;
         entry.push(ClusterMember {
             artist_id: None,
             name: other.to_string(),
@@ -7221,17 +7198,8 @@ pub async fn mb_resolve_cluster(
         if name.is_empty() {
             continue;
         }
-        let source: Option<(i64,)> = sqlx::query_as(
-            "SELECT an.artist_id FROM artist_names an
-             JOIN media_entry me ON me.id = an.artist_id
-             WHERE me.library_id = ?1 AND LOWER(an.name) = LOWER(?2) LIMIT 1",
-        )
-        .bind(&library_id)
-        .bind(&name)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        let source_id = source.map(|(id,)| id);
+        // Looked up fresh each time: the merges above moved names around.
+        let source_id = crate::music::ArtistPages::load(pool, &library_id).await?.of(&name);
         if source_id == Some(survivor_id) {
             continue; // already answers to the survivor
         }
@@ -7261,8 +7229,8 @@ pub async fn mb_resolve_cluster(
 /// with no page of its own (the scanner withheld one as a lookalike) GETS
 /// one here — "different artists" has to mean the spelling becomes an
 /// artist, not just that the question stops (user ruling 2026-09-20); its
-/// credits re-stamp to the new page by exact name, ahead of the
-/// punctuation-blind fallback that pointed them at the lookalike.
+/// credits re-stamp to the new page by name, off the closest page they had
+/// been given to.
 #[tauri::command]
 pub async fn mb_keep_separate(
     state: State<'_, AppState>,
@@ -7275,16 +7243,7 @@ pub async fn mb_keep_separate(
     if name.is_empty() {
         return Err("No name given".to_string());
     }
-    let existing: Option<(i64,)> = sqlx::query_as(
-        "SELECT an.artist_id FROM artist_names an
-         JOIN media_entry me ON me.id = an.artist_id
-         WHERE me.library_id = ?1 AND LOWER(an.name) = LOWER(?2) LIMIT 1",
-    )
-    .bind(&library_id)
-    .bind(&name)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let existing = crate::music::ArtistPages::load(pool, &library_id).await?.of(&name);
     let mut created_id: Option<i64> = None;
     if existing.is_none() {
         let artist = crate::music::ScannedArtist {
@@ -7306,27 +7265,28 @@ pub async fn mb_keep_separate(
     // Payload keeps other_name so an undone rejection (status back to
     // pending) re-enters the cluster build even when the sweep never wrote
     // a payload of its own for this name.
+    let target_key = crate::music::same_name_key(&name);
     sqlx::query(
         "INSERT INTO mb_suggestion (library_id, kind, target_key, payload, status)
-         VALUES (?1, 'artist_merge', LOWER(?2), ?3, 'rejected')
+         VALUES (?1, 'artist_merge', ?2, ?3, 'rejected')
          ON CONFLICT(library_id, kind, target_key) DO UPDATE SET status = 'rejected'",
     )
     .bind(&library_id)
-    .bind(&name)
+    .bind(&target_key)
     .bind(serde_json::json!({ "other_name": name }).to_string())
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
     let (suggestion_id,): (i64,) = sqlx::query_as(
         "SELECT id FROM mb_suggestion
-         WHERE library_id = ? AND kind = 'artist_merge' AND target_key = LOWER(?)",
+         WHERE library_id = ? AND kind = 'artist_merge' AND target_key = ?",
     )
     .bind(&library_id)
-    .bind(&name)
+    .bind(&target_key)
     .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let target_id = created_id.or(existing.map(|(id,)| id)).unwrap_or(0);
+    let target_id = created_id.or(existing).unwrap_or(0);
     let batch = next_batch(pool).await?;
     log_change(
         pool,
@@ -7343,8 +7303,8 @@ pub async fn mb_keep_separate(
     )
     .await?;
     if created_id.is_some() {
-        // The new page answers to its exact name now — credits carrying it
-        // move over from the lookalike the fallback had pointed them at.
+        // The new page answers to its own name now — credits carrying it
+        // move over from the closest page they had been given to.
         crate::music::resolve_credit_ids(pool, &library_id).await?;
     }
     Ok(())
@@ -8080,8 +8040,8 @@ pub async fn mb_undo_batch(
 ) -> Result<(), String> {
     ensure_not_matching(&state.app_db, &library_id).await?;
     let pool = &state.app_db;
-    let rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT id, target_id FROM mb_change_log
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT id FROM mb_change_log
          WHERE library_id = ? AND COALESCE(batch_id, id) = ? AND undone = 0
          ORDER BY id DESC",
     )
@@ -8095,53 +8055,12 @@ pub async fn mb_undo_batch(
     }
     // The rows first, the finish ONCE — what the split was for. Going
     // through mb_undo_change per row ran the regroup (a scoped rescan) and
-    // the library-wide credit walk for EVERY row: a six-row match batch on
-    // a 124-track album took minutes (2026-10-19). The scope is read before
-    // the rows are undone: a combine's undo scatters its tracks back to
-    // their albums, and all of them were touched.
-    let scope = undo_scope(pool, rows.iter().map(|(_, t)| *t)).await?;
-    for (id, _) in &rows {
+    // the credit walk for EVERY row: a six-row match batch on a 124-track
+    // album took minutes (2026-10-19).
+    for (id,) in &rows {
         undo_change_rows(pool, &library_id, *id).await?;
     }
-    finish_undo_scoped(&app, pool, &library_id, scope).await
-}
-
-/// The tracks an undo can have touched, from its rows' targets: an album's
-/// tracks, a track itself; a target that is neither (an artist, a person)
-/// means the whole library.
-enum UndoScope {
-    Tracks(Vec<i64>),
-    Whole,
-}
-
-async fn undo_scope(pool: &SqlitePool, targets: impl Iterator<Item = i64>) -> Result<UndoScope, String> {
-    let mut tracks: Vec<i64> = Vec::new();
-    for target in targets {
-        let of_album = album_track_ids(pool, target).await?;
-        if !of_album.is_empty() {
-            tracks.extend(of_album);
-            continue;
-        }
-        let is_track: Option<(i64,)> = sqlx::query_as("SELECT id FROM track WHERE id = ?")
-            .bind(target)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        match is_track {
-            Some(_) => tracks.push(target),
-            None => return Ok(UndoScope::Whole),
-        }
-    }
-    tracks.sort_unstable();
-    tracks.dedup();
-    Ok(UndoScope::Tracks(tracks))
-}
-
-async fn finish_undo_scoped(app: &AppHandle, pool: &SqlitePool, library_id: &str, scope: UndoScope) -> Result<(), String> {
-    match scope {
-        UndoScope::Whole => finish_undo(app, pool, library_id).await,
-        UndoScope::Tracks(tracks) => finish_undo_for_tracks(app, pool, library_id, &tracks).await,
-    }
+    finish_undo(&app, pool, &library_id).await
 }
 
 /// Re-compare a matched album against its release(s) — after retagging and a
@@ -8200,7 +8119,7 @@ pub async fn mb_recheck_album(
     }
     // Rewritten credit rows carry no artist stamp until the resolver runs
     // (pages for new names, then ids on every row) — without this they'd
-    // surface as "credits without an artist" for names that resolve fine.
+    // show as plain text that links nowhere.
     crate::music::ensure_credit_artists(pool, &library_id).await?;
     // New credits on a matched album are evidence the next pass can walk
     // for artist ids — the same queue row a pin or a credit edit arms.
@@ -9233,7 +9152,7 @@ pub async fn mb_apply_entity_match(
     // only then does the parent album hold new evidence worth re-checking.
     let mut track_credits_applied = false;
     // Artist matches: whether the page took a new name or alias — only then
-    // can a credit row that was unlinked now resolve to it.
+    // can a credit row that linked elsewhere now mean this page.
     let mut artist_names_changed = false;
     match kind.as_str() {
         "album" => {
@@ -9446,6 +9365,7 @@ pub async fn mb_apply_entity_match(
             .fetch_all(pool)
             .await
             .map_err(|e| e.to_string())?;
+            let pages = crate::music::ArtistPages::load(pool, &library_id).await?;
             for (sid, payload) in pending_merges {
                 let Ok(p) = serde_json::from_str::<serde_json::Value>(&payload) else { continue };
                 let (Some(keep_id), Some(other_name)) =
@@ -9460,19 +9380,13 @@ pub async fn mb_apply_entity_match(
                         .await
                         .map_err(|e| e.to_string())?;
                 let Some((Some(keep_mbid),)) = keep else { continue };
-                let other: Option<(Option<String>,)> = sqlx::query_as(
-                    "SELECT a.musicbrainz_id FROM artist_names an
-                     JOIN artist a ON a.id = an.artist_id
-                     JOIN media_entry me ON me.id = a.id
-                     WHERE me.library_id = ?1 AND LOWER(an.name) = LOWER(?2) AND a.id != ?3
-                     LIMIT 1",
-                )
-                .bind(&library_id)
-                .bind(other_name)
-                .bind(keep_id)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| e.to_string())?;
+                let Some(other_id) = pages.of(other_name).filter(|id| *id != keep_id) else { continue };
+                let other: Option<(Option<String>,)> =
+                    sqlx::query_as("SELECT musicbrainz_id FROM artist WHERE id = ?")
+                        .bind(other_id)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| e.to_string())?;
                 let Some((Some(other_mbid),)) = other else { continue };
                 if !keep_mbid.is_empty() && !other_mbid.is_empty() && keep_mbid != other_mbid {
                     sqlx::query("UPDATE mb_suggestion SET status = 'rejected' WHERE id = ?")
@@ -9583,7 +9497,7 @@ pub async fn mb_apply_entity_match(
     // Album and track matches only — an artist match writes no credit rows,
     // and the library-wide walk was most of what made the click slow. A
     // renamed/aliased artist page still gets one re-stamp pass so credits
-    // that were unlinked under the old spelling can find it.
+    // carrying its new name can find it.
     if kind != "artist" {
         crate::music::ensure_credit_artists(pool, &library_id).await?;
     } else if artist_names_changed {
@@ -9726,7 +9640,6 @@ pub async fn mb_unmatch_entity(
 
     touched |= mb_id(pool, entity_id, field).await?.is_some();
     clear_mb_id(pool, entity_id, field).await?;
-    let mut album_tracks: Option<Vec<i64>> = None;
     if kind == "album" {
         touched |= mb_id(pool, entity_id, MB_RELEASE_GROUP).await?.is_some();
         clear_mb_id(pool, entity_id, MB_RELEASE_GROUP).await?;
@@ -9750,7 +9663,6 @@ pub async fn mb_unmatch_entity(
         if touched {
             queue_regroup(&library_id, entity_id);
         }
-        album_tracks = Some(tracks);
         sqlx::query("DELETE FROM album_match_gap WHERE album_id = ?")
             .bind(entity_id)
             .execute(pool)
@@ -9786,22 +9698,18 @@ pub async fn mb_unmatch_entity(
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
-    // One walk, one event, for the whole batch of undone rows. An album's
-    // credit walk covers its own tracks only; nothing structural changed →
-    // just the event, so the page refreshes.
-    match (touched, album_tracks) {
-        (false, _) => {
-            // The shape detector's group guard read the match that just went.
-            crate::music_shape::refresh_hints(pool, &library_id).await?;
-            let _ = app.emit(
-                "music-enrich-done",
-                serde_json::json!({ "libraryId": library_id, "updated": 0, "albumsMatched": 0, "processed": 0, "pendingReview": 0 }),
-            );
-            Ok(())
-        }
-        (true, Some(tracks)) => finish_undo_for_tracks(&app, pool, &library_id, &tracks).await,
-        (true, None) => finish_undo(&app, pool, &library_id).await,
+    // One walk, one event, for the whole batch of undone rows; nothing
+    // structural changed → just the event, so the page refreshes.
+    if touched {
+        return finish_undo(&app, pool, &library_id).await;
     }
+    // The shape detector's group guard read the match that just went.
+    crate::music_shape::refresh_hints(pool, &library_id).await?;
+    let _ = app.emit(
+        "music-enrich-done",
+        serde_json::json!({ "libraryId": library_id, "updated": 0, "albumsMatched": 0, "processed": 0, "pendingReview": 0 }),
+    );
+    Ok(())
 }
 
 /// First stage of a two-stage unmatch: forget WHICH pressing a release is,
@@ -11562,18 +11470,11 @@ pub async fn mb_resolve_suggestion(
             };
             // The lookalike may exist as a row (created before suggestions) or
             // be a bare credit spelling.
-            let other_id: Option<(i64,)> = sqlx::query_as(
-                "SELECT a.id FROM artist a JOIN media_entry me ON me.id = a.id
-                 WHERE me.library_id = ? AND LOWER(a.title) = LOWER(?) AND a.id != ?",
-            )
-            .bind(&library_id)
-            .bind(other_name)
-            .bind(keep_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-            merge_artists(pool, &library_id, keep_id, &keep_title, other_id.map(|(id,)| id), other_name, "user")
-                .await?;
+            let other_id = crate::music::ArtistPages::load(pool, &library_id)
+                .await?
+                .of(other_name)
+                .filter(|id| *id != keep_id);
+            merge_artists(pool, &library_id, keep_id, &keep_title, other_id, other_name, "user").await?;
             enqueue_pass_recheck(pool, &library_id, keep_id, &keep_title, other_name, true).await?;
         }
         // album_match acceptance flows through mb_apply_album_match (the
@@ -11598,18 +11499,8 @@ pub async fn mb_undo_change(
 ) -> Result<(), String> {
     ensure_not_matching(&state.app_db, &library_id).await?;
     let pool = &state.app_db;
-    // The target before the row is undone (see mb_undo_batch).
-    let target: Option<(i64,)> = sqlx::query_as("SELECT target_id FROM mb_change_log WHERE id = ?")
-        .bind(change_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    let scope = match target {
-        Some((t,)) => undo_scope(pool, std::iter::once(t)).await?,
-        None => UndoScope::Whole,
-    };
     undo_change_rows(pool, &library_id, change_id).await?;
-    finish_undo_scoped(&app, pool, &library_id, scope).await
+    finish_undo(&app, pool, &library_id).await
 }
 
 /// The tail every undo needs ONCE: restored credits may name artists the
@@ -11621,19 +11512,6 @@ async fn finish_undo(app: &AppHandle, pool: &SqlitePool, library_id: &str) -> Re
     // Anything the undone rows changed about grouping lands now.
     flush_regroup_and_notify(pool, library_id).await?;
     crate::music::ensure_credit_artists(pool, library_id).await?;
-    let _ = app.emit(
-        "music-enrich-done",
-        serde_json::json!({ "libraryId": library_id, "updated": 0, "albumsMatched": 0, "processed": 0, "pendingReview": 0 }),
-    );
-    Ok(())
-}
-
-/// `finish_undo` for one album: the credit walk looks only at its tracks
-/// (the library-wide walk is seconds on a big library, and an album's
-/// unmatch can only have changed its own credits).
-async fn finish_undo_for_tracks(app: &AppHandle, pool: &SqlitePool, library_id: &str, tracks: &[i64]) -> Result<(), String> {
-    flush_regroup_and_notify(pool, library_id).await?;
-    crate::music::ensure_credit_artists_for(pool, library_id, tracks).await?;
     let _ = app.emit(
         "music-enrich-done",
         serde_json::json!({ "libraryId": library_id, "updated": 0, "albumsMatched": 0, "processed": 0, "pendingReview": 0 }),
@@ -11898,6 +11776,7 @@ async fn undo_change_rows(pool: &SqlitePool, library_id: &str, change_id: i64) -
             // "they're different artists" stays a decision only they make.
             if !other_title.is_empty() {
                 let automatic = before["alias_source"].as_str().unwrap_or("mb") == "mb";
+                let target_key = crate::music::same_name_key(other_title);
                 if automatic {
                     sqlx::query(
                         "INSERT INTO mb_suggestion (library_id, kind, target_key, payload, status)
@@ -11905,7 +11784,7 @@ async fn undo_change_rows(pool: &SqlitePool, library_id: &str, change_id: i64) -
                          ON CONFLICT(library_id, kind, target_key) DO UPDATE SET status = 'rejected'",
                     )
                     .bind(&library_id)
-                    .bind(other_title.to_lowercase())
+                    .bind(&target_key)
                     .execute(pool)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -11916,7 +11795,7 @@ async fn undo_change_rows(pool: &SqlitePool, library_id: &str, change_id: i64) -
                            AND status = 'accepted'",
                     )
                     .bind(&library_id)
-                    .bind(other_title.to_lowercase())
+                    .bind(&target_key)
                     .execute(pool)
                     .await
                     .map_err(|e| e.to_string())?;

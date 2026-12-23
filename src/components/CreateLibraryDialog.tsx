@@ -28,8 +28,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { useLibraryRuns } from "@/hooks/libraryRuns";
 import { ServersDialog, ServerSignInDialog } from "@/components/ServersDialog";
 import { ServerViewChecklist } from "@/components/ServerViews";
-import { serverKindLabel, suggestedLibraryName } from "@/lib/servers";
-import type { Library, ServerSummary, ServerView } from "@/types";
+import { ServerKindBadge } from "@/components/ServerKindBadge";
+import { suggestedLibraryName } from "@/lib/servers";
+import type { Library, ServerPluginSeen, ServerSummary, ServerView } from "@/types";
 import { BookOpen, FolderOpen, Film, Minus, Music, Server, HardDrive, Plus, Tv, Waves, X } from "lucide-react";
 
 /** Create a library: name, format, source — folders, or a saved media
@@ -104,9 +105,13 @@ export function CreateLibraryDialog({
   // recorded at creation. Default ON; "off" is the stored choice.
   const [onlineMetadata, setOnlineMetadata] = useState(true);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  // Counts the opens: the server-libraries change-over box is made anew for
+  // each (see where it is used).
+  const [openEpoch, setOpenEpoch] = useState(0);
 
   useEffect(() => {
     if (!isOpen) return;
+    setOpenEpoch((n) => n + 1);
     setName("");
     setMoviePaths([""]);
     setShowPaths([""]);
@@ -187,6 +192,34 @@ export function CreateLibraryDialog({
       stale = true;
     };
   }, [isOpen, serverId, viewsEpoch]);
+
+  // Which Jellyfin servers have the waverunner plugin — their badge says so.
+  // The list carries the stored answer (ServerSummary.plugin), so the badge
+  // is right from the first paint; each server is then asked when the list
+  // comes in (the open, and the way back from "manage servers…"), since the
+  // plugin can be installed or removed at any time, and what it says now
+  // goes over the stored answer.
+  const [pluginNow, setPluginNow] = useState<Map<string, boolean>>(new Map());
+  useEffect(() => {
+    if (!isOpen || !servers) return;
+    let stale = false;
+    for (const s of servers) {
+      if (s.kind !== "jellyfin" || !s.signed_in) continue;
+      invoke<ServerPluginSeen | null>("server_plugin_ask", { serverId: s.id })
+        .then((seen) => {
+          if (stale) return;
+          setPluginNow((prev) => {
+            if (prev.get(s.id) === (seen !== null)) return prev;
+            return new Map(prev).set(s.id, seen !== null);
+          });
+        })
+        // Unreachable just now: the badge stays as it was.
+        .catch(() => {});
+    }
+    return () => {
+      stale = true;
+    };
+  }, [isOpen, servers]);
 
   // Back from "manage servers…": servers may have been added, removed or
   // signed in to again, and libraries may have gone with them.
@@ -383,7 +416,7 @@ export function CreateLibraryDialog({
                         </ToggleGroupItem>
                       }
                     />
-                    <TooltipContent>Coming soon. Books and audiobooks.</TooltipContent>
+                    <TooltipContent>Coming soon™&#xFE0E;. Books and audiobooks.</TooltipContent>
                   </Tooltip>
                 </TooltipProvider>
                 <TooltipProvider>
@@ -400,7 +433,7 @@ export function CreateLibraryDialog({
                         </ToggleGroupItem>
                       }
                     />
-                    <TooltipContent>Coming soon. Live TV over IPTV.</TooltipContent>
+                    <TooltipContent>Coming soon™&#xFE0E;. Live TV over IPTV.</TooltipContent>
                   </Tooltip>
                 </TooltipProvider>
               </ToggleGroup>
@@ -487,7 +520,10 @@ export function CreateLibraryDialog({
             <DialogTransition key={format} contentKey={server ? "server" : sounds ? "local-sounds" : "local"}>
             <div className="grid gap-6">
               {server ? (
-                <div className="grid gap-6">
+                // No gap between the two: the libraries block brings its own
+                // space above (pt-6), inside the box that grows and shrinks
+                // with it — an empty box must not leave a gap behind.
+                <div className="grid">
                   <div className="grid gap-2">
                     <Label>Server</Label>
                     <div className="grid gap-1">
@@ -518,15 +554,17 @@ export function CreateLibraryDialog({
                           >
                             {/* The address, not the server's own name: that is
                                 often just its type, which the badge says. */}
-                            <span className="min-w-0 flex-1 truncate text-xs" title={s.url}>
+                            <span className="min-w-0 truncate text-xs" title={s.url}>
                               {s.url}
                             </span>
-                            <span className="min-w-0 max-w-[45%] truncate text-[11px] leading-4 text-muted-foreground">
+                            {/* The account sits right after the address (their
+                                call, 2026-12-21), a little further off than the
+                                row's own gap; the badge keeps the right edge. */}
+                            <span className="ml-1 min-w-0 max-w-[45%] truncate text-[11px] leading-4 text-muted-foreground">
                               {s.username}
                             </span>
-                            <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-                              {serverKindLabel(s.kind)}
-                            </span>
+                            <span className="flex-1" />
+                            <ServerKindBadge kind={s.kind} plugin={pluginNow.get(s.id) ?? s.plugin} />
                           </button>
                         ))
                       )}
@@ -559,8 +597,17 @@ export function CreateLibraryDialog({
                       </div>
                     </div>
                   </div>
+                  {/* The picked server's libraries change over like the rest
+                      of the form (fade, resize, fade) when another server is
+                      picked, and grow in on the first pick (their call,
+                      2026-12-21) — they used to be swapped outright.
+                      key={openEpoch}: a fresh box per open, so the only
+                      server's list, picked for the user as the dialog
+                      opens, is simply there and doesn't play a change-over
+                      of its own behind the dialog's entrance. */}
+                  <DialogTransition key={openEpoch} contentKey={serverId ?? "none"}>
                   {serverId !== null && (
-                    <div className="grid gap-2">
+                    <div className="grid gap-2 pt-6">
                       {/* A server has no "sounds" type: its sounds sit in a
                           music library, which this one reads as sounds. */}
                       <Label>{format === "video" ? "Movie and show libraries" : "Music libraries"}</Label>
@@ -580,6 +627,7 @@ export function CreateLibraryDialog({
                       )}
                     </div>
                   )}
+                  </DialogTransition>
                 </div>
               ) : sounds ? (
                 <div className="grid gap-6">

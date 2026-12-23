@@ -435,6 +435,10 @@ pub struct ServerSummary {
     pub is_admin: bool,
     /// The sign-in is still in this computer's password store.
     pub signed_in: bool,
+    /// It had the waverunner plugin the last time it was asked (the stored
+    /// answer, no request made here) — so a list can say so at once, and
+    /// ask the server again behind it.
+    pub plugin: bool,
     pub libraries: Vec<ServerLibrary>,
 }
 
@@ -448,8 +452,14 @@ async fn summary(pool: &SqlitePool, row: ServerRow) -> Result<ServerSummary, Str
     .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
+    let plugin: Option<i64> = sqlx::query_scalar("SELECT 1 FROM server_plugin WHERE server_id = ?")
+        .bind(&row.id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(ServerSummary {
         signed_in: load_secret(&row.id).is_some(),
+        plugin: plugin.is_some(),
         id: row.id,
         kind: row.kind,
         name: row.name,
@@ -958,7 +968,7 @@ fn non_empty(s: &Option<String>) -> Option<String> {
 
 fn push_name(out: &mut Vec<String>, name: &str) {
     let name = name.trim();
-    if !name.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(name)) {
+    if !name.is_empty() && !out.iter().any(|o| crate::music::same_name(o, name)) {
         out.push(name.to_string());
     }
 }
@@ -1061,6 +1071,431 @@ struct Catalogue {
     /// Songs the server files under no album at all.
     loose: Vec<ScannedTrack>,
     tracks: Vec<RemoteTrack>,
+    /// An album made of several of the server's albums (link_releases):
+    /// the covers of its OTHER releases, by the album's key. Each is cached
+    /// under its release's folder name as a prefix, which is how a release
+    /// finds its own art (music.rs, release_covers).
+    more_covers: HashMap<String, Vec<(String, Cover)>>,
+}
+
+/// Fold the server's albums that the plugin holds as releases of one album
+/// (a release group) into ONE album with a release each — the shape a
+/// combine of separate releases has in a library of files, so every page
+/// shows it the same way. Returns (the server's album id, its group's id)
+/// for every album folded.
+///
+/// The earliest release is the one the album shows first and whose row the
+/// album keeps (its key stays that album's, so the build half claims that
+/// row; the others' rows empty out and are swept). A group with fewer than
+/// two of its albums in this library changes nothing here.
+fn link_releases(catalogue: &mut Catalogue, groups: &[jellyfin::ReleaseGroup]) -> Vec<(String, String)> {
+    let mut linked: Vec<(String, String)> = Vec::new();
+    if groups.is_empty() {
+        return linked;
+    }
+    let server_id = |album: &ScannedAlbum| album.key.strip_prefix("srv:").map(id_key);
+    let mut slots: Vec<Option<(ScannedAlbum, Option<Cover>)>> =
+        std::mem::take(&mut catalogue.albums).into_iter().map(Some).collect();
+    let slot_of: HashMap<String, usize> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| slot.as_ref().and_then(|(album, _)| server_id(album)).map(|id| (id, i)))
+        .collect();
+    for group in groups {
+        let mut members: Vec<usize> = group
+            .albums
+            .iter()
+            .filter(|a| !a.missing)
+            .filter_map(|a| slot_of.get(&id_key(&a.item_id)).copied())
+            .filter(|i| slots[*i].is_some())
+            .collect();
+        members.sort_unstable();
+        members.dedup();
+        if members.len() < 2 {
+            continue;
+        }
+        let mut parts: Vec<(ScannedAlbum, Option<Cover>)> = members.iter().filter_map(|i| slots[*i].take()).collect();
+        // Earliest first; a release with no date after the dated ones.
+        parts.sort_by_cached_key(|(album, _)| {
+            let date = crate::music::album_release_date(album);
+            (date.is_none(), date, crate::music::album_title_of(album).to_lowercase(), album.key.clone())
+        });
+        for (album, _) in &parts {
+            if let Some(id) = server_id(album) {
+                linked.push((id, group.id.clone()));
+            }
+        }
+        let mut parts = parts.into_iter();
+        let Some((mut album, cover)) = parts.next() else { continue };
+        let mut more: Vec<(String, Cover)> = Vec::new();
+        for (n, (part, part_cover)) in parts.enumerate() {
+            if let Some(c) = part_cover {
+                more.push((part.folder_rel.clone(), c));
+            }
+            for mut release in part.releases {
+                // The first release is "1" by convention and stores no label.
+                release.label = Some((n + 2).to_string());
+                album.releases.push(release);
+            }
+        }
+        album.default_release = 0;
+        if !more.is_empty() {
+            catalogue.more_covers.insert(album.key.clone(), more);
+        }
+        slots[members[0]] = Some((album, cover));
+    }
+    catalogue.albums = slots.into_iter().flatten().collect();
+    catalogue
+        .albums
+        .sort_by(|(a, _), (b, _)| (crate::music::album_title_of(a).to_lowercase(), &a.key).cmp(&(crate::music::album_title_of(b).to_lowercase(), &b.key)));
+    linked
+}
+
+// ---------------------------------------------------------------------------
+// The waverunner plugin (Jellyfin) and its release groups
+// ---------------------------------------------------------------------------
+//
+// A Jellyfin server may run the waverunner plugin, which holds what the
+// server itself has no place for. Its first part: RELEASE GROUPS — albums
+// the server keeps apart that are releases of one album. They live in the
+// plugin, so no other app of the server can break them and every waverunner
+// signed in to the server sees the same; here they are only mirrored
+// (`server_release_group`), for the pages to read without asking.
+
+/// What a library's server offers through the plugin, as last heard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct PluginState {
+    /// The server has the plugin, with release groups in a form this app
+    /// speaks.
+    pub release_groups: bool,
+    /// The signed-in account may change what the plugin holds (it is an
+    /// administrator).
+    pub can_edit: bool,
+}
+
+impl PluginState {
+    fn of(info: Option<&jellyfin::PluginInfo>) -> PluginState {
+        match info {
+            Some(p) => PluginState {
+                release_groups: p.offers(jellyfin::PLUGIN_RELEASE_GROUPS),
+                can_edit: p.can_edit,
+            },
+            None => PluginState::default(),
+        }
+    }
+}
+
+/// Ask a library's server about the plugin and remember the answer (no
+/// plugin there = nothing remembered).
+async fn refresh_plugin(
+    pool: &SqlitePool,
+    library_id: &str,
+    client: &jellyfin::Client,
+) -> Result<Option<jellyfin::PluginInfo>, String> {
+    let (server_id, _) = library_server(pool, library_id).await?;
+    refresh_server_plugin(pool, &server_id, client).await
+}
+
+/// Ask a saved server about the plugin and remember the answer (no plugin
+/// there = nothing remembered).
+async fn refresh_server_plugin(
+    pool: &SqlitePool,
+    server_id: &str,
+    client: &jellyfin::Client,
+) -> Result<Option<jellyfin::PluginInfo>, String> {
+    let info = client.plugin_info().await?;
+    match &info {
+        Some(p) => {
+            let features = serde_json::to_string(&p.features).map_err(|e| e.to_string())?;
+            sqlx::query(
+                "INSERT INTO server_plugin (server_id, version, api_version, features, can_edit, checked_at)
+                 VALUES (?, ?, ?, ?, ?, datetime('now'))
+                 ON CONFLICT(server_id) DO UPDATE SET
+                   version = excluded.version, api_version = excluded.api_version,
+                   features = excluded.features, can_edit = excluded.can_edit,
+                   checked_at = excluded.checked_at",
+            )
+            .bind(server_id)
+            .bind(&p.version)
+            .bind(p.api_version)
+            .bind(&features)
+            .bind(p.can_edit)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        None => {
+            sqlx::query("DELETE FROM server_plugin WHERE server_id = ?")
+                .bind(server_id)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(info)
+}
+
+/// What the library's server offers through the plugin, from what was last
+/// heard — the server isn't asked. A library of files, a Subsonic library
+/// and a server never asked all read as "nothing".
+pub(crate) async fn plugin_state(pool: &SqlitePool, library_id: &str) -> PluginState {
+    let row: Option<(String, i64, String, bool)> = sqlx::query_as(
+        "SELECT p.version, p.api_version, p.features, p.can_edit FROM server_plugin p
+         WHERE p.server_id = (SELECT v.server_id FROM library_server_view v WHERE v.library_id = ? LIMIT 1)",
+    )
+    .bind(library_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let info = row.map(|(version, api_version, features, can_edit)| jellyfin::PluginInfo {
+        version,
+        api_version,
+        features: serde_json::from_str(&features).unwrap_or_default(),
+        can_edit,
+    });
+    PluginState::of(info.as_ref())
+}
+
+/// Replace the library's mirror of the plugin's release groups: (the
+/// server's album id, its group's id) for every album built as a release
+/// of a larger one.
+async fn save_release_groups(pool: &SqlitePool, library_id: &str, linked: &[(String, String)]) -> Result<(), String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM server_release_group WHERE library_id = ?")
+        .bind(library_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    for (album, group) in linked {
+        sqlx::query(
+            "INSERT OR REPLACE INTO server_release_group (library_id, remote_album_id, group_id) VALUES (?, ?, ?)",
+        )
+        .bind(library_id)
+        .bind(id_key(album))
+        .bind(group)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
+/// The server's album ids behind each album here (an album built from a
+/// release group has several), in the form `id_key` gives.
+async fn server_albums_of(pool: &SqlitePool, library_id: &str) -> Result<HashMap<i64, Vec<String>>, String> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT DISTINCT me.parent_id, lower(replace(rt.remote_album_id, '-', ''))
+         FROM remote_track rt
+         JOIN media_entry me ON me.id = rt.track_id
+         WHERE me.library_id = ? AND me.parent_id IS NOT NULL
+           AND rt.remote_album_id IS NOT NULL AND rt.remote_album_id <> ''
+         ORDER BY 1, 2",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+    for (album_id, remote) in rows {
+        out.entry(album_id).or_default().push(remote);
+    }
+    Ok(out)
+}
+
+/// The release groups each album here is in, by album id — only albums in
+/// one at all. Empty for a library with nothing linked (every library of
+/// files).
+pub(crate) async fn album_groups(pool: &SqlitePool, library_id: &str) -> Result<HashMap<i64, HashSet<String>>, String> {
+    let mirror: Vec<(String, String)> =
+        sqlx::query_as("SELECT remote_album_id, group_id FROM server_release_group WHERE library_id = ?")
+            .bind(library_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    if mirror.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let group_of: HashMap<String, String> = mirror.into_iter().collect();
+    let mut out: HashMap<i64, HashSet<String>> = HashMap::new();
+    for (album_id, remotes) in server_albums_of(pool, library_id).await? {
+        for remote in remotes {
+            if let Some(group) = group_of.get(&remote) {
+                out.entry(album_id).or_default().insert(group.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The Jellyfin client of a library whose server holds release groups this
+/// account may change — or why not, in words for the person.
+async fn release_group_editor(pool: &SqlitePool, library_id: &str) -> Result<Arc<Server>, String> {
+    if crate::commands::is_scanning(library_id) {
+        return Err("This library is being read from its server right now. Try again when that finishes.".to_string());
+    }
+    let (server, video) = client_for(pool, library_id).await?;
+    if video || !matches!(&*server, Server::Jellyfin(_)) {
+        return Err("Releases can only be linked in a music library from a Jellyfin server.".to_string());
+    }
+    let state = plugin_state(pool, library_id).await;
+    if !state.release_groups {
+        return Err(format!(
+            "{} doesn't have the waverunner plugin, which is where linked releases are kept.",
+            server.host()
+        ));
+    }
+    if !state.can_edit {
+        return Err("Only an administrator of the server can link or separate releases.".to_string());
+    }
+    Ok(server)
+}
+
+/// The plugin on a server, as the Servers dialog shows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PluginSeen {
+    pub version: String,
+    /// Can this app work with it? "ok"; "newer" = the plugin speaks a later
+    /// form than this app knows (the app wants updating); "older" = an
+    /// earlier one (the plugin does).
+    pub fit: &'static str,
+}
+
+impl PluginSeen {
+    fn of(info: &jellyfin::PluginInfo) -> PluginSeen {
+        let fit = match info.api_version.cmp(&jellyfin::PLUGIN_API_VERSION) {
+            std::cmp::Ordering::Equal => "ok",
+            std::cmp::Ordering::Greater => "newer",
+            std::cmp::Ordering::Less => "older",
+        };
+        PluginSeen { version: info.version.clone(), fit }
+    }
+}
+
+/// Ask a saved server, now, whether it has the plugin — for the Servers
+/// dialog, which says so on the server's row. The answer is remembered, so
+/// the server's libraries go by it without waiting for their next refresh.
+/// None = no plugin there (or not a Jellyfin server, which can't have it).
+#[tauri::command]
+pub async fn server_plugin_ask(state: tauri::State<'_, AppState>, server_id: String) -> Result<Option<PluginSeen>, String> {
+    let pool = &state.app_db;
+    let server = server_client(pool, &server_id).await?;
+    let Server::Jellyfin(client) = &*server else {
+        return Ok(None);
+    };
+    let info = refresh_server_plugin(pool, &server_id, client).await?;
+    Ok(info.as_ref().map(PluginSeen::of))
+}
+
+/// What the library's server offers through the plugin, as last heard.
+#[tauri::command]
+pub async fn server_plugin_state(state: tauri::State<'_, AppState>, library_id: String) -> Result<PluginState, String> {
+    Ok(plugin_state(&state.app_db, &library_id).await)
+}
+
+/// Ask the library's server about the plugin now (it may have been
+/// installed, updated or removed since the last refresh) and say what it
+/// offers. A library with no Jellyfin server behind it offers nothing.
+#[tauri::command]
+pub async fn server_plugin_check(state: tauri::State<'_, AppState>, library_id: String) -> Result<PluginState, String> {
+    let pool = &state.app_db;
+    if !is_remote(pool, &library_id).await {
+        return Ok(PluginState::default());
+    }
+    let (server, _) = client_for(pool, &library_id).await?;
+    let Server::Jellyfin(client) = &*server else {
+        return Ok(PluginState::default());
+    };
+    let info = refresh_plugin(pool, &library_id, client).await?;
+    Ok(PluginState::of(info.as_ref()))
+}
+
+/// Link albums of a Jellyfin library as releases of ONE album, in the
+/// server's plugin. The library shows them as one album after its next
+/// refresh from the server; until then they stand apart here, and are no
+/// longer suggested.
+#[tauri::command]
+pub async fn server_link_releases(
+    state: tauri::State<'_, AppState>,
+    library_id: String,
+    album_ids: Vec<i64>,
+) -> Result<(), String> {
+    link_on_server(&state.app_db, &library_id, &album_ids).await
+}
+
+/// The command's body.
+async fn link_on_server(pool: &SqlitePool, library_id: &str, album_ids: &[i64]) -> Result<(), String> {
+    let server = release_group_editor(pool, library_id).await?;
+    let Server::Jellyfin(client) = &*server else { unreachable!("release_group_editor checked") };
+    let behind = server_albums_of(pool, library_id).await?;
+    let mut remote: Vec<String> = Vec::new();
+    for id in album_ids {
+        match behind.get(id) {
+            Some(ids) => remote.extend(ids.iter().cloned()),
+            None => {
+                return Err(
+                    "One of these albums isn't on the server any more. Refresh the library from the server and try again."
+                        .to_string(),
+                )
+            }
+        }
+    }
+    remote.sort();
+    remote.dedup();
+    if remote.len() < 2 {
+        return Err("Linking needs two albums or more.".to_string());
+    }
+    let group = client.link_release_group(&remote).await?;
+    // The mirror, so the suggestion goes now and not at the next refresh.
+    // Linking folds every group these albums were in into this one, so its
+    // members are all the rows there are to write.
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    for album in group.albums.iter().filter(|a| !a.missing) {
+        sqlx::query(
+            "INSERT OR REPLACE INTO server_release_group (library_id, remote_album_id, group_id) VALUES (?, ?, ?)",
+        )
+        .bind(library_id)
+        .bind(id_key(&album.item_id))
+        .bind(&group.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    crate::music_shape::refresh_hints(pool, library_id).await?;
+    Ok(())
+}
+
+/// Take apart an album built from linked releases: its release group ends
+/// in the server's plugin, and the server's albums stand alone again here
+/// after the library's next refresh from the server.
+#[tauri::command]
+pub async fn server_unlink_releases(
+    state: tauri::State<'_, AppState>,
+    library_id: String,
+    album_id: i64,
+) -> Result<(), String> {
+    unlink_on_server(&state.app_db, &library_id, album_id).await
+}
+
+/// The command's body.
+async fn unlink_on_server(pool: &SqlitePool, library_id: &str, album_id: i64) -> Result<(), String> {
+    let server = release_group_editor(pool, library_id).await?;
+    let Server::Jellyfin(client) = &*server else { unreachable!("release_group_editor checked") };
+    let behind = server_albums_of(pool, library_id).await?.remove(&album_id).unwrap_or_default();
+    // The server's word on which groups hold them — the mirror may be a
+    // refresh behind.
+    let groups = client.release_groups().await?;
+    for group in groups.iter().filter(|g| g.albums.iter().any(|a| behind.contains(&id_key(&a.item_id)))) {
+        client.dissolve_release_group(&group.id).await?;
+        sqlx::query("DELETE FROM server_release_group WHERE library_id = ? AND group_id = ?")
+            .bind(library_id)
+            .bind(&group.id)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// One Subsonic album as the build half takes it. None = no songs.
@@ -1377,7 +1812,7 @@ fn jellyfin_catalogue(
 /// categories — and not the ones its album lent it (`own_genres`, by
 /// locator: what the server said of the song itself).
 fn sounds_catalogue(catalogue: Catalogue, own_genres: &HashMap<String, Vec<String>>) -> Catalogue {
-    let Catalogue { albums, loose, tracks } = catalogue;
+    let Catalogue { albums, loose, tracks, more_covers: _ } = catalogue;
     let mut pool: Vec<ScannedTrack> = albums
         .into_iter()
         .flat_map(|(album, _)| album.releases.into_iter().flat_map(|r| r.tracks))
@@ -1402,7 +1837,7 @@ fn sounds_catalogue(catalogue: Catalogue, own_genres: &HashMap<String, Vec<Strin
     }
     // A stable order whatever order the server answered in.
     pool.sort_by(|a, b| (a.title.to_lowercase(), &a.rel).cmp(&(b.title.to_lowercase(), &b.rel)));
-    Catalogue { albums: Vec::new(), loose: pool, tracks }
+    Catalogue { albums: Vec::new(), loose: pool, tracks, more_covers: HashMap::new() }
 }
 
 fn clean_genres<'a>(genres: impl Iterator<Item = &'a str>) -> Vec<String> {
@@ -1465,22 +1900,44 @@ pub async fn sync_library(
             Server::Subsonic(_) => Err("A Subsonic server only has music.".to_string()),
         };
     }
+    sync_music(&RescanReport::Scan(app), pool, library_id, cache_base, cancel, &server, &views).await
+}
 
-    let progress = |label: &str, done: usize, total: usize| {
-        crate::commands::emit_scan_progress_phased(app, library_id, label, "fetch", done, total)
+/// A music (or sounds) library's sync: read the server's whole catalogue,
+/// build it, then the account's playlists. `report`: where progress is
+/// shown — the scan view for a real sync.
+async fn sync_music(
+    report: &RescanReport<'_>,
+    pool: &SqlitePool,
+    library_id: &str,
+    cache_base: &Path,
+    cancel: &AtomicBool,
+    server: &Arc<Server>,
+    views: &[(String, String, String)],
+) -> Result<Vec<String>, String> {
+    let emit = |label: &str, phase: &str, done: usize, total: usize| match report {
+        RescanReport::Scan(app) => {
+            crate::commands::emit_scan_progress_phased(app, library_id, label, phase, done, total)
+        }
+        RescanReport::Callback(f) => f(label, phase, done, total),
+        RescanReport::Silent => {}
     };
+    let progress = |label: &str, done: usize, total: usize| emit(label, "fetch", done, total);
     let cancelled = || cancel.load(Ordering::SeqCst);
     progress("", 0, 0);
     let read_from = Instant::now();
     // A Sounds library reads the same songs as sounds (sounds_catalogue).
     let sounds = crate::commands::library_is_sounds(pool, library_id).await?;
     let mut own_genres: HashMap<String, Vec<String>> = HashMap::new();
-    let catalogue = match &*server {
+    // (the server's album id, its release group's id) of every album built
+    // as a release of a larger one — see link_releases.
+    let mut linked: Vec<(String, String)> = Vec::new();
+    let catalogue = match &**server {
         Server::Subsonic(client) => {
             // The album list of each chosen library, then each album's songs.
             let mut listed: Vec<subsonic::Album> = Vec::new();
             let mut listed_ids: HashSet<String> = HashSet::new();
-            for (view_id, _, _) in &views {
+            for (view_id, _, _) in views {
                 for album in client.all_albums(Some(view_id), |_| {}).await? {
                     if listed_ids.insert(album.id.clone()) {
                         listed.push(album);
@@ -1544,7 +2001,7 @@ pub async fn sync_library(
             // say which album they belong to.
             let mut albums: Vec<jellyfin::Item> = Vec::new();
             let mut songs: Vec<jellyfin::Item> = Vec::new();
-            for (view_id, view_name, _) in &views {
+            for (view_id, view_name, _) in views {
                 albums.extend(client.all_items(view_id, "MusicAlbum", "ProviderIds,Genres", false, |_, _| {}).await?);
                 if cancelled() {
                     return Err("Sync cancelled".to_string());
@@ -1568,24 +2025,42 @@ pub async fn sync_library(
                         .insert(locator(library_id, &song.id), clean_genres(song.genres.iter().map(String::as_str)));
                 }
             }
-            jellyfin_catalogue(library_id, cache_base, &albums, &songs)
+            let mut catalogue = jellyfin_catalogue(library_id, cache_base, &albums, &songs);
+            // The plugin's release groups, when the server has the plugin:
+            // albums it holds as releases of one album are built as one.
+            // They are part of the catalogue, so failing to read them ends
+            // the sync like any other part would — built without them, the
+            // albums linked so far would fall apart again.
+            let plugin = refresh_plugin(pool, library_id, client).await?;
+            if !sounds && plugin.is_some_and(|p| p.offers(jellyfin::PLUGIN_RELEASE_GROUPS)) {
+                let groups = client.release_groups().await.map_err(|e| {
+                    format!("Couldn't read the release groups from the server, so nothing was changed. {e}")
+                })?;
+                linked = link_releases(&mut catalogue, &groups);
+            }
+            catalogue
         }
     };
     let catalogue = if sounds { sounds_catalogue(catalogue, &own_genres) } else { catalogue };
-    build_music(app, pool, library_id, cache_base, cancel, &server, catalogue, read_from).await?;
+    build_music(report, pool, library_id, cache_base, cancel, server, catalogue, read_from).await?;
+    save_release_groups(pool, library_id, &linked).await?;
+    // Albums that look like one album. The build half leaves this to the
+    // sync: what is suggested depends on what is already linked.
+    crate::music_shape::refresh_hints(pool, library_id).await?;
     // Last, the account's playlists — they name tracks, so the tracks
     // come first.
-    crate::commands::emit_scan_progress_phased(app, library_id, "Reading playlists", "finish", 0, 0);
-    Ok(sync_playlists(pool, library_id, &server, false).await)
+    emit("Reading playlists", "finish", 0, 0);
+    Ok(sync_playlists(pool, library_id, server, false).await)
 }
 
 /// The second half of a music sync: fetch the covers not yet cached, hand
 /// the catalogue to the scanner's build half, and keep what the server
 /// said about each track — its hearts included. `read_from` is when the
-/// sync began reading the server.
+/// sync began reading the server. `report`: where progress is shown — the
+/// scan view for a real sync.
 #[allow(clippy::too_many_arguments)]
 async fn build_music(
-    app: &tauri::AppHandle,
+    report: &RescanReport<'_>,
     pool: &SqlitePool,
     library_id: &str,
     cache_base: &Path,
@@ -1594,10 +2069,14 @@ async fn build_music(
     catalogue: Catalogue,
     read_from: Instant,
 ) -> Result<(), String> {
-    let progress = |label: &str, phase: &str, done: usize, total: usize| {
-        crate::commands::emit_scan_progress_phased(app, library_id, label, phase, done, total)
+    let progress = |label: &str, phase: &str, done: usize, total: usize| match report {
+        RescanReport::Scan(app) => {
+            crate::commands::emit_scan_progress_phased(app, library_id, label, phase, done, total)
+        }
+        RescanReport::Callback(f) => f(label, phase, done, total),
+        RescanReport::Silent => {}
     };
-    let Catalogue { mut albums, loose, tracks } = catalogue;
+    let Catalogue { mut albums, loose, tracks, more_covers } = catalogue;
 
     // A server that answers with nothing (mid-restart, mid-scan, the wrong
     // account) must not read as "everything was deleted".
@@ -1617,22 +2096,36 @@ async fn build_music(
         }
     }
 
-    // Covers: one per album, straight into the album's cover cache (where
-    // the build half expects to find its bytes).
-    let mut wanted: Vec<(usize, Cover, PathBuf, String)> = Vec::new();
-    for (i, (album, cover)) in albums.iter_mut().enumerate() {
-        let Some(cover) = cover.clone() else { continue };
+    // Covers: one per album — and one more per further release of an album
+    // made of several (link_releases) — straight into the album's cover
+    // cache, where the build half expects to find the bytes. `place` is the
+    // picture's position among its album's covers: the album's own first.
+    let mut held: Vec<Vec<(usize, (String, PathBuf))>> = vec![Vec::new(); albums.len()];
+    let mut wanted: Vec<(usize, usize, Cover, PathBuf, String)> = Vec::new();
+    for (i, (album, cover)) in albums.iter().enumerate() {
         let dir = cache_base.join(&album.folder_rel).join("covers");
-        let stem = cover.stem();
-        match cached_cover(&dir, &stem) {
-            Some(found) => album.cover_files = Some(vec![found]),
-            None => wanted.push((i, cover, dir, stem)),
+        let own = cover.clone().map(|c| {
+            let stem = c.stem();
+            (c, stem)
+        });
+        let others = more_covers
+            .get(&album.key)
+            .into_iter()
+            .flatten()
+            .map(|(prefix, c)| (c.clone(), format!("{prefix}_{}", c.stem())));
+        for (place, (cover, stem)) in own.into_iter().chain(others).enumerate() {
+            match cached_cover(&dir, &stem) {
+                Some(found) => held[i].push((place, found)),
+                None => wanted.push((i, place, cover, dir.clone(), stem)),
+            }
         }
     }
+    // Albums with a picture that couldn't be fetched this time.
+    let mut short: HashSet<usize> = HashSet::new();
     let cover_total = wanted.len();
     if cover_total > 0 {
         progress("", "covers", 0, cover_total);
-        let mut jobs = futures::stream::iter(wanted.into_iter().map(|(i, cover, dir, stem)| {
+        let mut jobs = futures::stream::iter(wanted.into_iter().map(|(i, place, cover, dir, stem)| {
             let server = server.clone();
             async move {
                 let saved = match fetch_cover(&server, &cover).await {
@@ -1644,40 +2137,46 @@ async fn build_music(
                     }
                     None => None,
                 };
-                (i, saved)
+                (i, place, saved)
             }
         }))
         .buffer_unordered(PARALLEL);
         let mut done = 0usize;
-        while let Some((i, saved)) = jobs.next().await {
+        while let Some((i, place, saved)) = jobs.next().await {
             if cancel.load(Ordering::SeqCst) {
                 return Err("Sync cancelled".to_string());
             }
             done += 1;
-            let (album, _) = &mut albums[i];
-            progress(&crate::music::album_title_of(album), "covers", done, cover_total);
-            album.cover_files = match saved {
-                Some(found) => Some(vec![found]),
-                // No picture this time: keep whatever is cached already
-                // rather than blanking the card over one failed request.
-                None => Some(existing_covers(pool, library_id, &album.folder_rel).await),
-            };
+            progress(&crate::music::album_title_of(&albums[i].0), "covers", done, cover_total);
+            match saved {
+                Some(found) => held[i].push((place, found)),
+                None => {
+                    short.insert(i);
+                }
+            }
         }
+    }
+    for (i, mut found) in held.into_iter().enumerate() {
+        let (album, cover) = &mut albums[i];
+        if cover.is_none() && !more_covers.contains_key(&album.key) {
+            continue; // an album with no picture on the server: as it was made
+        }
+        found.sort_by_key(|(place, _)| *place);
+        let mut files: Vec<(String, PathBuf)> = found.into_iter().map(|(_, f)| f).collect();
+        if short.contains(&i) {
+            // No picture this time: keep whatever is cached already rather
+            // than blanking the card over one failed request.
+            for old in existing_covers(pool, library_id, &album.folder_rel).await {
+                if !files.iter().any(|(name, _)| *name == old.0) {
+                    files.push(old);
+                }
+            }
+        }
+        album.cover_files = Some(files);
     }
 
     let albums: Vec<ScannedAlbum> = albums.into_iter().map(|(a, _)| a).collect();
-    crate::music::reconcile_scanned(
-        &RescanReport::Scan(app),
-        pool,
-        library_id,
-        cache_base,
-        cancel,
-        None,
-        albums,
-        loose,
-        true,
-    )
-    .await?;
+    crate::music::reconcile_scanned(report, pool, library_id, cache_base, cancel, None, albums, loose, true).await?;
 
     // What the server said about each file, kept for later matching (its
     // ids can change; a path, when it reports real ones, doesn't).
@@ -3133,6 +3632,300 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Release groups, without a server: two of the server's albums whose
+    /// tags name one MusicBrainz release group are SUGGESTED (only where the
+    /// plugin can take the answer); linked, they build as one album with a
+    /// release each — the earliest one's row kept, every track's row kept —
+    /// and come apart again when the group ends.
+    #[tokio::test]
+    async fn linked_releases_build_as_one_album_and_come_apart() {
+        let dir = std::env::temp_dir().join(format!("wr-remote-groups-test-{}", std::process::id()));
+        let pool = test_library(&dir, SOURCE_JELLYFIN, "music").await;
+        // Titles and years nothing else would pair: only the tags do.
+        let albums = items(serde_json::json!([
+            {"Id": "ALB2", "Name": "Erstes Licht", "Type": "MusicAlbum", "AlbumArtists": [{"Name": "Aurora Vale"}],
+             "ProductionYear": 2011, "ImageTags": {"Primary": "t2"},
+             "ProviderIds": {"MusicBrainzAlbum": "rel-2", "MusicBrainzReleaseGroup": "rg-1"}},
+            {"Id": "alb1", "Name": "First Light", "Type": "MusicAlbum", "AlbumArtists": [{"Name": "Aurora Vale"}],
+             "ProductionYear": 2001, "ImageTags": {"Primary": "t1"},
+             "ProviderIds": {"MusicBrainzAlbum": "rel-1", "MusicBrainzReleaseGroup": "rg-1"}},
+            {"Id": "alb3", "Name": "Collected", "Type": "MusicAlbum", "AlbumArtists": [{"Name": "Aurora Vale"}],
+             "ProductionYear": 2015,
+             "ProviderIds": {"MusicBrainzAlbum": "rel-3", "MusicBrainzReleaseGroup": "rg-2"}}
+        ]));
+        let songs = items(serde_json::json!([
+            {"Id": "s1", "Name": "Dawn", "AlbumId": "alb1", "Album": "First Light", "IndexNumber": 1, "Artists": ["Aurora Vale"]},
+            {"Id": "s2", "Name": "Noon", "AlbumId": "alb1", "Album": "First Light", "IndexNumber": 2, "Artists": ["Aurora Vale"]},
+            {"Id": "s3", "Name": "Dawn", "AlbumId": "ALB2", "Album": "Erstes Licht", "IndexNumber": 1, "Artists": ["Aurora Vale"]},
+            {"Id": "s4", "Name": "Noon", "AlbumId": "ALB2", "Album": "Erstes Licht", "IndexNumber": 2, "Artists": ["Aurora Vale"]},
+            {"Id": "s5", "Name": "Dusk (Demo)", "AlbumId": "ALB2", "Album": "Erstes Licht", "IndexNumber": 3, "Artists": ["Aurora Vale"]},
+            {"Id": "s6", "Name": "Dawn", "AlbumId": "alb3", "Album": "Collected", "IndexNumber": 1, "Artists": ["Aurora Vale"]}
+        ]));
+        let cancel = AtomicBool::new(false);
+        // One sync, as sync_library runs it after reading the server.
+        let sync = |groups: Vec<jellyfin::ReleaseGroup>| {
+            let (pool, dir, albums, songs, cancel) = (&pool, &dir, &albums, &songs, &cancel);
+            async move {
+                let mut c = jellyfin_catalogue("lib1", dir, albums, songs);
+                let linked = link_releases(&mut c, &groups);
+                let more = c.more_covers.clone();
+                let scanned: Vec<ScannedAlbum> = c.albums.into_iter().map(|(a, _)| a).collect();
+                let shape: Vec<(String, Vec<Option<String>>)> = scanned
+                    .iter()
+                    .map(|a| (a.key.clone(), a.releases.iter().map(|r| r.label.clone()).collect()))
+                    .collect();
+                crate::music::reconcile_scanned(&RescanReport::Silent, pool, "lib1", dir, cancel, None, scanned, c.loose, true)
+                    .await
+                    .unwrap();
+                record_remote_tracks(pool, "lib1", &c.tracks).await.unwrap();
+                save_release_groups(pool, "lib1", &linked).await.unwrap();
+                crate::music_shape::refresh_hints(pool, "lib1").await.unwrap();
+                (linked, shape, more)
+            }
+        };
+        let album_id = |title: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT id FROM album WHERE title = ?").bind(title).fetch_optional(&pool).await.unwrap()
+            }
+        };
+        let tracks = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (i64, String)>("SELECT id, file_path FROM track ORDER BY file_path").fetch_all(&pool).await.unwrap()
+            }
+        };
+        let hinted = || {
+            let pool = pool.clone();
+            async move {
+                let hints = crate::music_shape::lite_hints(&pool, "lib1").await.unwrap();
+                hints.into_iter().map(|h| (h.kind, h.confidence, h.member_ids)).collect::<Vec<_>>()
+            }
+        };
+
+        // Nothing linked: three albums, as the server has them.
+        let (linked, shape, _) = sync(Vec::new()).await;
+        assert!(linked.is_empty());
+        assert_eq!(shape.len(), 3);
+        let (first, deluxe) = (album_id("First Light").await.unwrap(), album_id("Erstes Licht").await.unwrap());
+        let before = tracks().await;
+        assert_eq!(before.len(), 6);
+
+        // The suggestion is there, and shown only where it has somewhere to
+        // go: a server with the plugin, signed in as an administrator.
+        assert_eq!(plugin_state(&pool, "lib1").await, PluginState::default());
+        assert!(hinted().await.is_empty(), "no plugin, no banner");
+        let heard = |can_edit: bool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT OR REPLACE INTO server_plugin (server_id, version, api_version, features, can_edit)
+                     VALUES ('srv1', '0.1.0.0', ?, '[\"release-groups\"]', ?)",
+                )
+                .bind(jellyfin::PLUGIN_API_VERSION)
+                .bind(can_edit)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        heard(false).await;
+        assert_eq!(plugin_state(&pool, "lib1").await, PluginState { release_groups: true, can_edit: false });
+        assert!(hinted().await.is_empty(), "an ordinary account can't link, so it isn't asked");
+        heard(true).await;
+        let mut pair = vec![first, deluxe];
+        pair.sort_unstable();
+        assert_eq!(hinted().await, vec![("editions".to_string(), "high".to_string(), pair.clone())]);
+
+        // Linked on the server, not yet refreshed here: the mirror alone
+        // takes the suggestion away.
+        save_release_groups(&pool, "lib1", &[("alb1".into(), "g1".into()), ("ALB2".into(), "g1".into())]).await.unwrap();
+        let groups = album_groups(&pool, "lib1").await.unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups[&first].contains("g1") && groups[&deluxe].contains("g1"));
+        crate::music_shape::refresh_hints(&pool, "lib1").await.unwrap();
+        assert!(hinted().await.is_empty());
+
+        // The refresh: one album, the earliest release first, the other as
+        // release "2" — and a member the server no longer has is passed over.
+        let group = jellyfin::ReleaseGroup {
+            id: "g1".into(),
+            albums: ["ALB1", "alb2", "gone"]
+                .iter()
+                .map(|id| jellyfin::ReleaseGroupAlbum { item_id: id.to_string(), name: None, missing: *id == "gone" })
+                .collect(),
+        };
+        let (linked, shape, more) = sync(vec![group]).await;
+        assert_eq!(linked, vec![("alb1".to_string(), "g1".to_string()), ("alb2".to_string(), "g1".to_string())]);
+        assert_eq!(shape.len(), 2);
+        let (key, labels) = shape.iter().find(|(_, labels)| labels.len() == 2).expect("an album of two releases");
+        assert_eq!(key, "srv:alb1", "the album keeps its earliest release's key");
+        assert_eq!(labels, &vec![None, Some("2".to_string())]);
+        assert_eq!(more[key].len(), 1, "the second release brings its own cover");
+        assert_eq!(album_id("First Light").await, Some(first), "the earliest release's album keeps its row");
+        assert_eq!(album_id("Erstes Licht").await, None);
+        let releases: Vec<(Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT label, mb_release_id FROM album_release WHERE album_id = ? ORDER BY id")
+                .bind(first)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(releases.len(), 2);
+        assert!(releases.iter().any(|r| r.1.as_deref() == Some("rel-1")) && releases.iter().any(|r| r.1.as_deref() == Some("rel-2")));
+        let (in_album,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_entry me JOIN track t ON t.id = me.id WHERE me.parent_id = ?")
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(in_album, 5);
+        assert_eq!(tracks().await, before, "every track keeps its row");
+        assert!(hinted().await.is_empty());
+        assert_eq!(album_groups(&pool, "lib1").await.unwrap()[&first].len(), 1);
+
+        // The group ends: the server's albums stand alone again, the tracks
+        // still the same rows, and the suggestion is back.
+        let (linked, shape, _) = sync(Vec::new()).await;
+        assert!(linked.is_empty());
+        assert_eq!(shape.len(), 3);
+        assert_eq!(album_id("First Light").await, Some(first));
+        let deluxe_again = album_id("Erstes Licht").await.expect("the second album is back");
+        assert_eq!(tracks().await, before);
+        let (left,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM album_release WHERE album_id = ?").bind(first).fetch_one(&pool).await.unwrap();
+        assert_eq!(left, 1);
+        let mut pair = vec![first, deluxe_again];
+        pair.sort_unstable();
+        assert_eq!(hinted().await, vec![("editions".to_string(), "high".to_string(), pair)]);
+        assert!(album_groups(&pool, "lib1").await.unwrap().is_empty());
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A set's two disc folders, which the server keeps as two albums of
+    /// one title: suggested as DISCS of one set (to fix in the files), not
+    /// as editions to link — from the server's folders where it gave the
+    /// tracks' paths, and from the disc numbers alone where it didn't.
+    #[tokio::test]
+    async fn disc_folders_a_server_keeps_as_albums_are_suggested_as_discs() {
+        async fn hints_of(with_paths: bool) -> Vec<(String, String, String, String)> {
+            let dir = std::env::temp_dir().join(format!("wr-remote-discs-test-{}-{with_paths}", std::process::id()));
+            let pool = test_library(&dir, SOURCE_JELLYFIN, "music").await;
+            let albums = items(serde_json::json!([
+                {"Id": "cd1", "Name": "The Hallows", "Type": "MusicAlbum", "AlbumArtists": [{"Name": "Desplat"}], "ProductionYear": 2010},
+                {"Id": "cd2", "Name": "The Hallows", "Type": "MusicAlbum", "AlbumArtists": [{"Name": "Desplat"}], "ProductionYear": 2010},
+                {"Id": "kid", "Name": "Kid A", "Type": "MusicAlbum", "AlbumArtists": [{"Name": "Radiohead"}], "ProductionYear": 2000}
+            ]));
+            let mut songs = serde_json::json!([
+                {"Id": "s1", "Name": "Obliviate", "AlbumId": "cd1", "Album": "The Hallows", "IndexNumber": 1, "ParentIndexNumber": 1,
+                 "Artists": ["Desplat"], "Path": "/media/music/Desplat/The Hallows (2010)/Soundtrack (CD 1)/01.flac"},
+                {"Id": "s2", "Name": "Sky Battle", "AlbumId": "cd1", "Album": "The Hallows", "IndexNumber": 2, "ParentIndexNumber": 1,
+                 "Artists": ["Desplat"], "Path": "/media/music/Desplat/The Hallows (2010)/Soundtrack (CD 1)/02.flac"},
+                {"Id": "s3", "Name": "Voldemort", "AlbumId": "cd2", "Album": "The Hallows", "IndexNumber": 1, "ParentIndexNumber": 2,
+                 "Artists": ["Desplat"], "Path": "/media/music/Desplat/The Hallows (2010)/Bonus (CD 2)/01.flac"},
+                {"Id": "s4", "Name": "Idioteque", "AlbumId": "kid", "Album": "Kid A", "IndexNumber": 1,
+                 "Artists": ["Radiohead"], "Path": "/media/music/Radiohead/Kid A/01.flac"}
+            ]);
+            if !with_paths {
+                for song in songs.as_array_mut().unwrap() {
+                    song.as_object_mut().unwrap().remove("Path");
+                }
+            }
+            let c = jellyfin_catalogue("lib1", &dir, &albums, &items(songs));
+            let scanned: Vec<ScannedAlbum> = c.albums.into_iter().map(|(a, _)| a).collect();
+            let cancel = AtomicBool::new(false);
+            crate::music::reconcile_scanned(&RescanReport::Silent, &pool, "lib1", &dir, &cancel, None, scanned, c.loose, true)
+                .await
+                .unwrap();
+            record_remote_tracks(&pool, "lib1", &c.tracks).await.unwrap();
+            crate::music_shape::refresh_hints(&pool, "lib1").await.unwrap();
+            let hints: Vec<(String, String, String, String)> =
+                sqlx::query_as("SELECT kind, mode, confidence, reason FROM album_shape_hint WHERE library_id = 'lib1'")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+            hints
+        }
+
+        let hints = hints_of(true).await;
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        let (kind, mode, confidence, reason) = &hints[0];
+        assert_eq!((kind.as_str(), mode.as_str(), confidence.as_str()), ("discs", "merge", "high"));
+        assert!(reason.contains("inside one album folder"), "{reason}");
+
+        let hints = hints_of(false).await;
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        let (kind, mode, confidence, reason) = &hints[0];
+        assert_eq!((kind.as_str(), mode.as_str(), confidence.as_str()), ("discs", "merge", "high"));
+        assert!(reason.contains("disc number of its own"), "{reason}");
+    }
+
+    /// Coming apart, whichever is built first: the release that leaves a
+    /// linked album is credited to an artist built BEFORE the one whose
+    /// album stays, finds the combined row through its own folder — and
+    /// must leave it to the album whose row it is.
+    #[tokio::test]
+    async fn a_release_leaving_a_linked_album_leaves_it_its_row() {
+        let dir = std::env::temp_dir().join(format!("wr-remote-groups-order-test-{}", std::process::id()));
+        let pool = test_library(&dir, SOURCE_JELLYFIN, "music").await;
+        let albums = items(serde_json::json!([
+            {"Id": "alb1", "Name": "Night", "Type": "MusicAlbum", "AlbumArtists": [{"Name": "Zed"}], "ProductionYear": 2001},
+            {"Id": "alb2", "Name": "Night (Live)", "Type": "MusicAlbum", "AlbumArtists": [{"Name": "Abe"}], "ProductionYear": 2011}
+        ]));
+        let songs = items(serde_json::json!([
+            {"Id": "s1", "Name": "Dark", "AlbumId": "alb1", "Album": "Night", "IndexNumber": 1, "Artists": ["Zed"]},
+            {"Id": "s2", "Name": "Dark", "AlbumId": "alb2", "Album": "Night (Live)", "IndexNumber": 1, "Artists": ["Abe"]}
+        ]));
+        let cancel = AtomicBool::new(false);
+        let sync = |linked: bool| {
+            let (pool, dir, albums, songs, cancel) = (&pool, &dir, &albums, &songs, &cancel);
+            async move {
+                let mut c = jellyfin_catalogue("lib1", dir, albums, songs);
+                if linked {
+                    let group = jellyfin::ReleaseGroup {
+                        id: "g1".into(),
+                        albums: ["alb1", "alb2"]
+                            .iter()
+                            .map(|id| jellyfin::ReleaseGroupAlbum { item_id: id.to_string(), name: None, missing: false })
+                            .collect(),
+                    };
+                    assert_eq!(link_releases(&mut c, &[group]).len(), 2);
+                }
+                let scanned: Vec<ScannedAlbum> = c.albums.into_iter().map(|(a, _)| a).collect();
+                crate::music::reconcile_scanned(&RescanReport::Silent, pool, "lib1", dir, cancel, None, scanned, c.loose, true)
+                    .await
+                    .unwrap();
+                record_remote_tracks(pool, "lib1", &c.tracks).await.unwrap();
+                let albums: Vec<(i64, String)> = sqlx::query_as(
+                    "SELECT al.id, al.title FROM album al
+                     WHERE NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = al.id) ORDER BY al.title",
+                )
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                let tracks: Vec<(i64, String)> =
+                    sqlx::query_as("SELECT id, file_path FROM track ORDER BY file_path").fetch_all(pool).await.unwrap();
+                (albums, tracks)
+            }
+        };
+        let (apart, tracks) = sync(false).await;
+        assert_eq!(apart.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), vec!["Night", "Night (Live)"]);
+        let night = apart[0].0;
+
+        let (together, linked_tracks) = sync(true).await;
+        assert_eq!(together, vec![(night, "Night".to_string())]);
+        assert_eq!(linked_tracks, tracks);
+
+        let (again, after) = sync(false).await;
+        assert_eq!(again.len(), 2);
+        assert_eq!(again[0], (night, "Night".to_string()), "the album that stays keeps its row");
+        assert_eq!(after, tracks, "every track keeps its row");
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A SOUNDS library reads the same server catalogue as sounds: no
     /// albums, no artists, every song in the one pool with its own genres
     /// as its categories — and, with none, the folder the server files it
@@ -3462,6 +4255,183 @@ pub(crate) mod tests {
         .expect("the player opens the stream");
         eprintln!("player: opened, duration {duration:.0}s");
         assert!(duration > 0.0);
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// LIVE, opt-in: release groups end to end against a Jellyfin server
+    /// that runs the waverunner plugin, signed in as an administrator — the
+    /// real sync, the real link and unlink. It needs two albums whose tags
+    /// name one MusicBrainz release group and a different release each, and
+    /// no release groups on the server yet.
+    ///
+    ///   WR_LIVE_PLUGIN_URL, WR_LIVE_PLUGIN_USER, WR_LIVE_PLUGIN_PASS
+    ///
+    ///   cargo test --lib remote::tests::live_plugin -- --ignored --nocapture
+    ///
+    /// It WRITES to the server's plugin: it links those two albums, and
+    /// ends the link again. For a throwaway server (jellyfin-test), never
+    /// one somebody uses. Outside its temp folder it also writes a
+    /// password-store entry, which it removes again.
+    #[tokio::test]
+    #[ignore = "needs a Jellyfin server with the plugin: set WR_LIVE_PLUGIN_URL, _USER and _PASS"]
+    async fn live_plugin_links_releases() {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let (Some(url), Some(user)) = (var("WR_LIVE_PLUGIN_URL"), var("WR_LIVE_PLUGIN_USER")) else {
+            eprintln!("skipped: no server named in the environment");
+            return;
+        };
+        let pass = var("WR_LIVE_PLUGIN_PASS").unwrap_or_default();
+        const SRV: &str = "wr-live-plugin";
+        const LIB: &str = "wr-live-plugin-lib";
+        let dir = std::env::temp_dir().join(format!("wr-remote-plugin-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::db::create_app_pool(&dir.join("t.db")).await.unwrap();
+
+        let connected = connect(&url, &user, &pass, None).await.expect("sign-in");
+        assert_eq!(connected.kind, SOURCE_JELLYFIN, "the plugin is a Jellyfin plugin");
+        let _cleanup = ForgetOnDrop(SRV);
+        save_server(&pool, SRV, connected, true).await.expect("saving the server");
+        let server = server_client(&pool, SRV).await.expect("the saved sign-in");
+        let Server::Jellyfin(client) = &*server else { panic!("a Jellyfin server") };
+        let chosen: Vec<ServerView> =
+            list_views(&pool, SRV).await.expect("the server's libraries").into_iter().filter(|v| v.format.as_deref() == Some("music")).collect();
+        assert!(!chosen.is_empty(), "the server has no music library this account can see");
+        sqlx::query("INSERT INTO library (id, name, format, source) VALUES (?, 'Live', 'music', ?)")
+            .bind(LIB)
+            .bind(SOURCE_JELLYFIN)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let ids: Vec<String> = chosen.iter().map(|v| v.id.clone()).collect();
+        let checked = checked_views(&pool, SRV, "music", &ids).await.expect("the chosen libraries check out");
+        attach_views(&pool, LIB, SRV, &checked).await.unwrap();
+        let views = selected_views(&pool, LIB).await.unwrap();
+        let cancel = AtomicBool::new(false);
+
+        assert!(
+            client.release_groups().await.expect("the plugin answers").is_empty(),
+            "this server already has release groups — the test is for a throwaway server"
+        );
+        let sync = || {
+            let (pool, dir, cancel, server, views) = (&pool, &dir, &cancel, &server, &views);
+            async move {
+                let began = Instant::now();
+                let notes = sync_music(&RescanReport::Silent, pool, LIB, dir, cancel, server, views).await.expect("the sync");
+                (notes, began.elapsed())
+            }
+        };
+        let tracks = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (i64, String)>("SELECT id, file_path FROM track ORDER BY file_path").fetch_all(&pool).await.unwrap()
+            }
+        };
+        let albums = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (i64, String, i64)>(
+                    "SELECT al.id, al.title, (SELECT COUNT(*) FROM album_release ar WHERE ar.album_id = al.id)
+                     FROM album al WHERE NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = al.id)
+                     ORDER BY al.title",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        // As the server has it: every album on its own, and the pair the
+        // tags name as one release group suggested.
+        let (notes, took) = sync().await;
+        eprintln!("first sync: {took:.1?}, notes {notes:?}");
+        let state = plugin_state(&pool, LIB).await;
+        eprintln!("plugin: {state:?}");
+        assert!(state.release_groups && state.can_edit, "the server needs the plugin and an administrator's sign-in");
+        let apart = albums().await;
+        eprintln!("albums: {apart:?}");
+        assert!(apart.iter().all(|a| a.2 == 1));
+        let before = tracks().await;
+        let hints = crate::music_shape::lite_hints(&pool, LIB).await.unwrap();
+        for h in &hints {
+            eprintln!("  hint: {} / {} / {} — {} {:?}", h.kind, h.mode, h.confidence, h.reason, h.member_ids);
+        }
+        let hint = hints
+            .iter()
+            .find(|h| h.kind == "editions" && h.reason.contains("MusicBrainz release group"))
+            .expect("two albums tagged as releases of one group are suggested")
+            .clone();
+        assert_eq!((hint.member_ids.len(), hint.confidence.as_str()), (2, "high"));
+
+        // Accepting it: the link is made on the server, and the suggestion
+        // goes at once.
+        link_on_server(&pool, LIB, &hint.member_ids).await.expect("linking");
+        let groups = client.release_groups().await.unwrap();
+        eprintln!("server groups: {groups:?}");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].albums.len(), 2);
+        assert!(crate::music_shape::lite_hints(&pool, LIB).await.unwrap().iter().all(|h| h.key != hint.key));
+        assert_eq!(albums().await, apart, "nothing is rebuilt until the library is refreshed");
+
+        // The refresh builds them as one album: the earlier release's row,
+        // two releases, each with its own cover, every track the same row.
+        let (_, took) = sync().await;
+        let together = albums().await;
+        eprintln!("refresh: {took:.1?}, albums: {together:?}");
+        assert_eq!(together.len(), apart.len() - 1);
+        let kept: Vec<&(i64, String, i64)> = together.iter().filter(|a| hint.member_ids.contains(&a.0)).collect();
+        assert_eq!(kept.len(), 1, "one of the two rows stays");
+        let (album_id, title, releases) = kept[0].clone();
+        assert_eq!(releases, 2);
+        let rows: Vec<(i64, Option<String>, String, Option<String>, i64)> = sqlx::query_as(
+            "SELECT ar.id, ar.label, ar.folder_path, ar.title,
+                    (SELECT COUNT(*) FROM track_release tr WHERE tr.release_id = ar.id)
+             FROM album_release ar WHERE ar.album_id = ? ORDER BY ar.is_default DESC, ar.id",
+        )
+        .bind(album_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        eprintln!("“{title}” releases: {rows:?}");
+        assert_eq!(rows[0].1, None, "the default release stores no label");
+        assert_eq!(rows[1].1.as_deref(), Some("2"));
+        let mut shown: Vec<String> = Vec::new();
+        for row in &rows {
+            let covers = crate::music::release_covers(&pool, album_id, Some(row.0)).await.unwrap();
+            eprintln!("  release {} covers: {:?}", row.0, covers.covers.iter().map(|c| &c.path).collect::<Vec<_>>());
+            assert_eq!(covers.covers.len(), 1, "each release shows its own cover and no other");
+            shown.push(covers.covers[0].path.clone());
+        }
+        assert_ne!(shown[0], shown[1]);
+        assert_eq!(tracks().await, before, "every track keeps its row");
+        assert!(crate::music_shape::lite_hints(&pool, LIB).await.unwrap().iter().all(|h| !h.member_ids.contains(&album_id)));
+        assert_eq!(album_groups(&pool, LIB).await.unwrap()[&album_id].len(), 1);
+
+        // Unchanged, a refresh leaves it exactly so.
+        let (_, took) = sync().await;
+        eprintln!("refresh with nothing changed: {took:.1?}");
+        assert_eq!(albums().await, together);
+        assert_eq!(tracks().await, before);
+
+        // Separated again: the link ends on the server, and the refresh
+        // brings back both albums — the tracks still the same rows.
+        unlink_on_server(&pool, LIB, album_id).await.expect("separating");
+        assert!(client.release_groups().await.unwrap().is_empty());
+        let (_, took) = sync().await;
+        let again = albums().await;
+        eprintln!("refresh after separating: {took:.1?}, albums: {again:?}");
+        assert_eq!(again.len(), apart.len());
+        assert!(again.iter().all(|a| a.2 == 1));
+        assert!(again.iter().any(|a| a.0 == album_id), "the album that stayed keeps its row");
+        assert_eq!(tracks().await, before);
+        assert!(crate::music_shape::lite_hints(&pool, LIB)
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.kind == "editions" && h.member_ids.contains(&album_id)));
+        assert!(album_groups(&pool, LIB).await.unwrap().is_empty());
 
         pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);

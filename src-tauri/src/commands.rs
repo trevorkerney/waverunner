@@ -6826,18 +6826,18 @@ pub async fn get_playlist_contents(
     let mut items: Vec<(i64, String, Option<String>, MediaEntry)> = Vec::new();
 
     // Track subtitles show the display artist under the artist's CURRENT title
-    // (renames propagate) — resolve the maps once, only when tracks are linked.
-    let artist_maps = if link_rows.iter().any(|r| r.8 == "track") {
-        Some(crate::music::artist_resolution_maps(&state.app_db, &library_id).await?)
+    // (renames propagate) — loaded once, only when tracks are linked.
+    let artist_pages = if link_rows.iter().any(|r| r.8 == "track") {
+        Some(crate::music::ArtistPages::load(&state.app_db, &library_id).await?)
     } else {
         None
     };
 
     for (link_id, sort_order, id, title, year, end_year, folder_path, parent_id, entry_type, selected_cover, sort_title, season_display, sort_date, track_artist) in link_rows {
         let covers = covers_map.get(&folder_path).cloned().unwrap_or_default();
-        let collection_display = match (&artist_maps, track_artist) {
-            (Some((by_lower, titles)), Some(name)) if entry_type == "track" => {
-                crate::music::canonical_artist_name(Some(name), by_lower, titles)
+        let collection_display = match (&artist_pages, track_artist) {
+            (Some(pages), Some(name)) if entry_type == "track" => {
+                crate::music::canonical_artist_name(Some(name), pages)
             }
             (_, name) if entry_type == "track" => name,
             _ => None,
@@ -8529,6 +8529,10 @@ pub async fn rescan_library(
     // Files the rescan brought in get their fingerprints (see create).
     if rescan_result.is_ok() && format == "music" && !remote {
         crate::acoustid::start_after_scan(&app, state.app_db.clone(), library_id.clone());
+    }
+    // No pass starts during a scan, so one queued before it asks again now.
+    if format == "music" {
+        crate::pass_gate::check_queued();
     }
     rescan_result
 }

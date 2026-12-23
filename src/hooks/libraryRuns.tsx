@@ -76,6 +76,9 @@ export interface MatchProgress {
   total: number;
   name: string;
   phase: string;
+  /** TMDB runs only. A music pass gives no time (their call, 2026-12-23):
+   *  MusicBrainz's pace swings with its errors, and a stage's time read as
+   *  the whole pass's. */
   etaSecs: number | null;
 }
 
@@ -87,7 +90,8 @@ export interface MatchRun {
   setup: boolean;
   progress: MatchProgress | null;
   sub: Record<string, { done: number; total: number }>;
-  sweep: number;
+  /** Null = not known: a pass picked up partway, until its next sweep. */
+  sweep: number | null;
   skipRequested: boolean;
   /** Requests that failed so far this pass (distinct items) — the strip
    *  counts them live; the finish toast and the queue banner say the rest. */
@@ -260,9 +264,8 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
 
   // Video runs: cancel flags per library (the engine polls between items).
   const videoCancelRef = useRef<Map<string, { cancelled: boolean }>>(new Map());
-  // ETA bookkeeping per library (phase start + items done at that point).
-  const etaRef = useRef<Map<string, { phase: string; startedAt: number; startDone: number }>>(new Map());
-  // The scan's own, kept apart from the pass's.
+  // A scan's ETA bookkeeping per library (phase start + items done at that
+  // point).
   const scanEtaRef = useRef<Map<string, { phase: string; startedAt: number; startDone: number }>>(new Map());
   // Scans this controller started itself, with what it knew at launch — the
   // scan-state beacon fills the rest. `create` marks first-time imports.
@@ -312,7 +315,6 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
       }
     }
     update(libraryId, () => undefined);
-    etaRef.current.delete(libraryId);
     videoCancelRef.current.delete(libraryId);
     await cbRef.current.onLibrariesChanged();
     cbRef.current.onRunFinished(libraryId, format, matched);
@@ -626,18 +628,32 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
       (e) => {
         const { libraryId, phase, done, total, name } = e.payload;
         if (!libraryId) return;
-        let s = etaRef.current.get(libraryId);
-        if (!s || s.phase !== phase) {
-          s = { phase, startedAt: performance.now(), startDone: done };
-          etaRef.current.set(libraryId, s);
-        }
-        const etaSecs = etaFromPhase(s, done, total);
+        // One pass runs at a time, so progress for this library while
+        // another's pass is known isn't a pass here: it's an edit applied by
+        // hand, whose regroup reports through the same event.
+        const passElsewhere = Object.values(runsRef.current).some(
+          (o) => o.kind === "match" && o.format === "music" && o.libraryId !== libraryId,
+        );
         update(libraryId, (r) => {
-          if (r?.kind !== "match") return r;
+          let run = r;
+          if (!run || run.kind === "prompt") {
+            // A pass is running that this window doesn't know about: it was
+            // reloaded partway and lost its runs. Pick the pass up from here
+            // instead of waiting for the next sweep to announce it. (No meta
+            // = the library list isn't loaded yet; the next item asks again.)
+            const meta = libMeta(libraryId);
+            if (!meta || passElsewhere) return r;
+            run = {
+              kind: "match", libraryId, name: meta.name, format: meta.format,
+              setup: run?.setup ?? meta.setup,
+              progress: null, sub: {}, sweep: null, skipRequested: false, failed: 0,
+            };
+          }
+          if (run.kind !== "match") return r;
           return {
-            ...r,
-            progress: { done, total, name, phase, etaSecs },
-            sub: { ...r.sub, [phase]: { done, total } },
+            ...run,
+            progress: { done, total, name, phase, etaSecs: null },
+            sub: { ...run.sub, [phase]: { done, total } },
           };
         });
       },
@@ -672,9 +688,6 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
             `Matching pass finished — ${n} ${n === 1 ? "request" : "requests"} failed (MusicBrainz was unavailable). Still queued for the next pass.`,
           );
         }
-        // (Albums the pass left for the next one because their fingerprints
-        // were still being computed aren't toasted — the pass gate asks
-        // before such a pass runs, and the queue banner says what's left.)
         if (runsRef.current[libraryId]?.kind === "match") void finishRun(libraryId);
       },
     );

@@ -22,7 +22,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { useMbBusy } from "./MbBusy";
 import { setMbHidden, useMbHidden } from "@/lib/mbVisibility";
-import { Search, Undo2, GitMerge, Equal, CircleAlert, CircleCheck, CircleSlash, Combine, RefreshCw, FileWarning, TriangleAlert, ChevronRight, Scissors, VenetianMask, Disc3, Check, X } from "lucide-react";
+import { Search, Undo2, GitMerge, Equal, CircleAlert, CircleCheck, CircleSlash, Combine, RefreshCw, FileWarning, TriangleAlert, ChevronRight, Scissors, VenetianMask, Disc3, Check, X, Fingerprint } from "lucide-react";
 import {
   Tooltip,
   TooltipTrigger,
@@ -32,8 +32,8 @@ import {
 import { MatchDialog } from "./MatchDialog";
 import { SplitArtistDialog } from "./EditDialogs";
 import { CombineSelectedDialog, type AlbumSelection } from "./CombineSelectedDialog";
-import { notifyPendingWorkChanged, passItemCount, passItemsLabel, usePendingWork } from "./PendingWork";
-import { fetchShapeHints } from "./ShapeHints";
+import { ReleaseMatchDialog } from "./ReleaseMatchDialog";
+import { notifyPendingWorkChanged, passItemCount, passItemsLabel, usePassSteps, usePendingWork } from "./PendingWork";
 import { WindowedList } from "./WindowedList";
 import {
   applyQueueHas,
@@ -292,28 +292,20 @@ interface DuplicateGroup {
  *  (the fetch is seven calls, the review alone walking every artist and
  *  album — the whole arrival wait). Nothing invalidates it: the silent
  *  refetch on every arrival, and the refreshes every mutation already
- *  triggers, keep it honest. The pass queue is NOT in here: it comes live
- *  from usePendingWork, so the banner never shows a stale queue while the
- *  review reloads. */
+ *  triggers, keep it honest. The pass queue and the steps before the pass
+ *  are NOT in here: they come live from usePendingWork and usePassSteps, so
+ *  the banner never shows a stale one while the review reloads. */
 interface CenterSnapshot {
   review: MbReview;
   matchState: MusicMatchState;
   fallbacks: TagFallbackRow[];
   issues: ScanIssueRow[];
-  unlinked: UnlinkedCredit[];
   clusters: IdentityCluster[];
   duplicates: DuplicateGroup[];
   onlineEnabled: boolean;
   /** A matching pass has completed for this library (library_setting
    *  mb_pass_ran) — until it has, the map leads with step 0: run it. */
   passRan: boolean;
-  /** A pass is queued to start when the fingerprint job ends
-   *  (library_setting mb_pass_after_fingerprints, the pass gate's "Run
-   *  when done"); the backend consumes it at the job's end. */
-  passQueued: boolean;
-  /** Open shape hints (albums that look like one album): the guide's
-   *  shape step shows only while there are some. */
-  shapeHintCount: number;
 }
 const centerCache = new Map<string, CenterSnapshot>();
 
@@ -323,6 +315,44 @@ const centerCache = new Map<string, CenterSnapshot>();
 /** Decision controls while a click's apply or the page's refresh is in
  *  flight (busy, not a pass): the hover text that says why. */
 const PAGE_BUSY_TITLE = "The page is updating — one moment";
+
+const aboutMinutes = (n: number) => `about ${n} ${n === 1 ? "minute" : "minutes"}`;
+
+/** One control of the pass banner: a button, and under it what it costs or
+ *  concerns (their pick, 2026-12-22: one estimate between two buttons read
+ *  as belonging to either). `gold` outlines what has to come before the
+ *  pass, in the gold of a highlighted combine suggestion's card. */
+function BannerAction({
+  icon: Icon,
+  label,
+  caption,
+  gold = false,
+  disabled,
+  onClick,
+}: {
+  icon: typeof RefreshCw;
+  label: string;
+  caption?: string;
+  gold?: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <div className="flex flex-col items-center gap-1">
+      <Button
+        size="sm"
+        variant="outline"
+        className={`shrink-0 gap-1.5 ${gold ? "border-primary/60 dark:border-primary/60" : ""}`}
+        disabled={disabled}
+        onClick={onClick}
+      >
+        <Icon size={13} />
+        {label}
+      </Button>
+      {caption && <span className="text-[11px] leading-none text-muted-foreground">{caption}</span>}
+    </div>
+  );
+}
 
 function AlbumChip({
   al,
@@ -476,8 +506,8 @@ const MapWall = memo(function MapWall({
   return (
     <div
       ref={wallRef}
-      className="flex flex-col gap-1.5"
-      style={{ paddingTop: wall.padTop, paddingBottom: wall.padBottom }}
+      className="window-pad flex flex-col gap-1.5"
+      style={wall.padStyle}
     >
       {rows.slice(wall.start, wall.end).map((a) => (
         <MapRow
@@ -515,9 +545,9 @@ interface MetadataCenterProps {
   onOpenAlbum?: (albumId: number, title: string, releaseId: number | null, trackId?: number) => void;
   /** An artist name was clicked: open their page. Same host rule. */
   onOpenArtist?: (artistId: number, name: string) => void;
-  /** The guide's shape row: open the library's Albums page (the real one,
-   *  not this page's Albums tab) — where rows get combined. */
-  onOpenAlbums?: () => void;
+  /** The guide's shape row: open the library's suggested-combines page —
+   *  where rows get combined. */
+  onOpenCombines?: () => void;
   /** Land on this pane and card instead of the map; a new nonce re-lands. */
   focus?: CenterFocus | null;
 }
@@ -527,21 +557,9 @@ type PaneId =
   | "map"
   | "albums"
   | "artists"
-  | "credits"
   | "gaps"
   | "files"
   | "history";
-
-/** A credit name resolving to no artist — the residue the scan refused to
- *  guess about (usually a lookalike routed to a merge suggestion instead of
- *  spawning a duplicate page). */
-interface UnlinkedCredit {
-  name: string;
-  track_count: number;
-  album_count: number;
-  near_miss_id: number | null;
-  near_miss_title: string | null;
-}
 
 /** Album states, in the order the rail's warning count reads them. The lists
  *  group these into identified (release, album) and not (notfound, unchecked). */
@@ -882,9 +900,9 @@ function ClusterCard({
       <div className="mb-2 overflow-hidden rounded-md border">
         {cluster.members.map((m, i) => (
           <label
-            // A page and a bare credit can share the exact spelling (an
-            // unlinked credit beside the page it means) — the id and the
-            // position keep the keys apart.
+            // Two pages can share the exact spelling (MusicBrainz renamed
+            // one of them to it) — the id and the position keep the keys
+            // apart.
             key={`${m.artist_id ?? "credit"}|${m.name}|${i}`}
             className={`flex items-center gap-2 py-1.5 pr-2 ${pickable ? "pl-2" : "pl-3"} ${
               i === 0 ? "" : "border-t"
@@ -1531,7 +1549,7 @@ export function MetadataCenter({
   onRunPass,
   onOpenAlbum,
   onOpenArtist,
-  onOpenAlbums,
+  onOpenCombines,
   focus,
 }: MetadataCenterProps) {
   // Album/artist-row title links. undefined (not a no-op) when the host
@@ -1562,9 +1580,7 @@ export function MetadataCenter({
   const runs = useLibraryRuns();
   const [fallbacks, setFallbacks] = useState<TagFallbackRow[]>(() => cached?.fallbacks ?? []);
   const [issues, setIssues] = useState<ScanIssueRow[]>(() => cached?.issues ?? []);
-  const [unlinked, setUnlinked] = useState<UnlinkedCredit[]>(() => cached?.unlinked ?? []);
   const [duplicates, setDuplicates] = useState<DuplicateGroup[]>(() => cached?.duplicates ?? []);
-  const [shapeHintCount, setShapeHintCount] = useState<number>(() => cached?.shapeHintCount ?? 0);
   // The pass queue, live (see usePendingWork): applied matches a matching
   // pass has yet to cash in. Cheap queries, refetched on every event that
   // changes them — the banner they drive must not wait on (or lag behind)
@@ -1573,7 +1589,6 @@ export function MetadataCenter({
     pass: pendingPass,
     buckets: passBuckets,
     failures: passFailures,
-    refetch: refetchPending,
   } = usePendingWork(libraryId);
   // Decisions applying in the background (see applyQueue.ts): the cards
   // they target are hidden the moment they're queued, so the page never
@@ -1630,19 +1645,16 @@ export function MetadataCenter({
   const [matchAlbum, setMatchAlbum] = useState<number | null>(null);
   const [matchArtist, setMatchArtist] = useState<number | null>(null);
   const [splitArtist, setSplitArtist] = useState<MbArtistRow | null>(null);
-  // "Is really…" target: a credit name (and its page, if it has one), the
-  // mode the dialog opens on, and — for unlinked credits — the lookalike
-  // page the scanner spotted. `row` lets the split mode hand off to the
-  // split editor for artist rows.
+  // The artist row whose identity button was clicked, and which of the two
+  // dialogs it opened.
   const [identitySource, setIdentitySource] = useState<{
     name: string;
-    artistId: number | null;
+    artistId: number;
     mode: IdentityMode;
-    suggested: { id: number; name: string } | null;
   } | null>(null);
   const openIdentity = useCallback(
     (row: MbArtistRow, mode: IdentityMode) =>
-      setIdentitySource({ name: row.title, artistId: row.artist_id, mode, suggested: null }),
+      setIdentitySource({ name: row.title, artistId: row.artist_id, mode }),
     [],
   );
   // The two row-button shapes, stable for the memo rows.
@@ -1713,65 +1725,40 @@ export function MetadataCenter({
   const [hideUndone, setHideUndone] = useState(false);
   const [changeLimit, setChangeLimit] = useState(25);
   // Per-library opt-out: false hides every MusicBrainz-backed pane, leaving
-  // the local ones (unlinked credits, file problems, history).
+  // the local ones (sources, file problems, history).
   const [onlineEnabled, setOnlineEnabled] = useState(() => cached?.onlineEnabled ?? true);
   // Assumed true until the settings land: step 0 must never flash onto a
   // library that is long past it.
   const [passRan, setPassRan] = useState(() => cached?.passRan ?? true);
-  const [passQueued, setPassQueued] = useState(() => cached?.passQueued ?? false);
-  // The gate (App's PassGateDialog) queues and unqueues from outside this
-  // page; it announces through this event so the Run buttons follow.
-  useEffect(() => {
-    const on = (e: Event) => {
-      const d = (e as CustomEvent).detail as { libraryId?: string; queued?: boolean } | undefined;
-      if (d?.libraryId === libraryId) setPassQueued(d.queued === true);
-    };
-    window.addEventListener("waverunner:pass-queued", on);
-    return () => window.removeEventListener("waverunner:pass-queued", on);
-  }, [libraryId]);
   // Per-library: MB chips/menu items OUTSIDE this center — the shared store
   // every page reads (see the switch on the map pane).
   const mbHidden = useMbHidden(libraryId);
 
-  // AcoustID fingerprinting (the guide's row above step 0): what the
-  // library still owes — tracks to fingerprint, prints to look up — and
-  // the running job. Re-estimated when a run ends or the page reloads.
+  // What has to be done before the pass can run (their call, 2026-12-22):
+  // every suggested combine answered, every track fingerprinted. Null until
+  // the answer is in; nothing about the pass is offered before that.
+  const { steps: passSteps, queuePass } = usePassSteps(libraryId);
+  const passWaitsFor = passSteps?.waiting_for ?? null;
+  const passReady = passSteps !== null && passWaitsFor === null;
+  const passQueued = passSteps?.queued ?? false;
+  /** Both are still to do. Neither waits for the other: the suggestions can
+   *  be answered while the fingerprinting runs. */
+  const bothStepsLeft =
+    passSteps !== null &&
+    (passSteps.tracks_left > 0 || passSteps.fingerprinting) &&
+    passSteps.combines > 0;
+  /** Open shape hints (albums that look like one album). */
+  const combinesLeft = passSteps?.combines ?? 0;
+  const fingerprintLeft = passSteps?.tracks_left ?? 0;
+  // The running job's line comes from the job. It joins and leaves the job
+  // list a moment before the steps are asked again, so either one says it's
+  // on — "tracks left, not running" must not flash by as it ends.
   const fingerprintJob = prefetchJob("acoustid-fingerprint");
-  const [fingerprintEstimate, setFingerprintEstimate] = useState<{
-    to_fingerprint: number;
-    to_look_up: number;
-  } | null>(null);
-  const fingerprintJobId = fingerprintJob?.id ?? "";
-  useEffect(() => {
-    if (!onlineEnabled) return;
-    let stale = false;
-    const load = () =>
-      invoke<{ to_fingerprint: number; to_look_up: number }>("acoustid_estimate", { libraryId })
-        .then((e) => {
-          if (!stale) setFingerprintEstimate(e);
-        })
-        .catch(() => {});
-    void load();
-    const un = listen<{ libraryId: string }>("acoustid-done", (e) => {
-      if (e.payload.libraryId !== libraryId) return;
-      void load();
-      // The job's end consumes (or drops) the pass queued behind it.
-      setPassQueued(false);
-    });
-    // The job starting or ending changes the queue banner's "still being
-    // fingerprinted" line (music_match_state counts it only while the job
-    // runs) — refetch the pending work with it.
-    void refetchPending();
-    return () => {
-      stale = true;
-      un.then((fn) => fn());
-    };
-  }, [libraryId, reloadKey, fingerprintJobId, onlineEnabled, refetchPending]);
-  const fingerprintLeft =
-    (fingerprintEstimate?.to_fingerprint ?? 0) + (fingerprintEstimate?.to_look_up ?? 0);
+  const fingerprinting = fingerprintJob !== null || (passSteps?.fingerprinting ?? false);
   /** The decode of one track overlaps the previous lookup, so a library
-   *  runs at about the lookup clock: three a second, call it 0.45s each. */
-  const fingerprintMinutes = Math.max(1, Math.ceil((fingerprintLeft * 0.45) / 60));
+   *  runs at about the lookup clock, three a second (0.37 s a track over
+   *  9,500 of them, measured 2026-12-22). */
+  const fingerprintMinutes = Math.max(1, Math.ceil((fingerprintLeft * 0.38) / 60));
   const startFingerprinting = () =>
     invoke("acoustid_start", { libraryId }).catch((e) => toast.error(String(e)));
 
@@ -1824,17 +1811,14 @@ export function MetadataCenter({
           return v;
         });
       };
-      const [rev, ms, fb, iss, unl, ls, clus, dups, shape] = await Promise.all([
+      const [rev, ms, fb, iss, ls, clus, dups] = await Promise.all([
         timed("mb_get_review", invoke<MbReview>("mb_get_review", { libraryId })),
         timed("music_match_state", invoke<MusicMatchState>("music_match_state", { libraryId })),
         timed("get_music_tag_fallbacks", invoke<TagFallbackRow[]>("get_music_tag_fallbacks", { libraryId })),
         timed("get_music_scan_issues", invoke<ScanIssueRow[]>("get_music_scan_issues", { libraryId })),
-        timed("get_unlinked_credits", invoke<UnlinkedCredit[]>("get_unlinked_credits", { libraryId })),
         timed("get_library_settings", invoke<Record<string, string>>("get_library_settings", { libraryId })),
         timed("mb_identity_clusters", invoke<IdentityCluster[]>("mb_identity_clusters", { libraryId })),
         timed("get_duplicate_albums", invoke<DuplicateGroup[]>("get_duplicate_albums", { libraryId })),
-        // Best-effort: the shape step is a pointer, never a gate.
-        timed("shape_hints", fetchShapeHints(libraryId).then((s) => s.hints.length).catch(() => 0)),
       ]);
       console.log(
         `[metadata] refresh ${Math.round(performance.now() - t0)} ms — ${Object.entries(times)
@@ -1847,26 +1831,20 @@ export function MetadataCenter({
         matchState: ms,
         fallbacks: fb,
         issues: iss,
-        unlinked: unl,
         clusters: clus,
         duplicates: dups,
         onlineEnabled: ls["online_metadata"] !== "off",
         passRan: ls["mb_pass_ran"] === "1",
-        passQueued: ls["mb_pass_after_fingerprints"] === "1",
-        shapeHintCount: shape,
       };
       centerCache.set(libraryId, snapshot);
       setReview(rev);
       setMatchState(ms);
       setFallbacks(fb);
       setIssues(iss);
-      setUnlinked(unl);
       setClusters(clus);
       setDuplicates(dups);
-      setShapeHintCount(shape);
       setOnlineEnabled(snapshot.onlineEnabled);
       setPassRan(snapshot.passRan);
-      setPassQueued(snapshot.passQueued);
       // The new review no longer holds what the queue applied BEFORE it
       // started — the hide on those cards can stop (same tick as the data,
       // so no flash). Anything settled since stays hidden for the refresh
@@ -2222,6 +2200,7 @@ export function MetadataCenter({
   const [combinePartnerFor, setCombinePartnerFor] = useState<MbAlbumRow | null>(null);
   const [partnerFilter, setPartnerFilter] = useState("");
   const [combineSelect, setCombineSelect] = useState<AlbumSelection | null>(null);
+  const [combineAsRelease, setCombineAsRelease] = useState(false);
   // The configure dialog stays MOUNTED while closed (modal rule): an empty
   // selection keeps it shut and lets the shell fade its last content on
   // exit instead of an empty frame.
@@ -2403,58 +2382,19 @@ export function MetadataCenter({
   }, []);
 
   // The pass runs under App's run controller (a banner over the library),
-  // not in this rail — the window event asks it to start.
-  // The pass, started: the host's runner when given, else the window event
-  // the host listens for. `force` skips the pass gate (the queued line's
-  // own Run now — the person already answered it).
-  const startPass = (force = false) => {
+  // not in this rail: the host's runner when given, else the window event
+  // the host listens for. Every Run button lands here, and shows only when
+  // the pass can run (passReady); the backend refuses one that can't.
+  const rerunMatching = () => {
     if (onRunPass) {
       onRunPass();
       return;
     }
-    window.dispatchEvent(
-      new CustomEvent("waverunner:open-match", { detail: { libraryId, force } }),
-    );
+    window.dispatchEvent(new CustomEvent("waverunner:open-match", { detail: { libraryId } }));
   };
-  // Every Run button lands here. The pass gate (owed fingerprints ask
-  // first — see PassGateDialog) sits in App's open-match handler, so every
-  // start from every page meets it.
-  const rerunMatching = async () => startPass();
-  // Queue (or unqueue) the pass behind the fingerprint job: a library
-  // setting the backend consumes when the job ends.
-  const queuePass = (queued: boolean) =>
-    invoke("acoustid_queue_pass", { libraryId, queued })
-      .then(() => setPassQueued(queued))
-      .catch((e) => toast.error(String(e)));
-  // A pass queued behind the fingerprint job: the Run buttons give way to
-  // this until the job ends and the backend starts the pass. Queued with
-  // no job running (the app restarted mid-job) is said as such, with Run
-  // now beside Unqueue. A render function: it reads state declared below.
-  const renderPassQueued = () => (
-    <div className="flex shrink-0 items-center gap-3">
-      <span className="text-[11px] text-muted-foreground">
-        {fingerprintJob ? "starts when fingerprinting finishes" : "queued, but fingerprinting isn't running"}
-      </span>
-      {!fingerprintJob && (
-        <Button
-          size="sm"
-          variant="outline"
-          className="shrink-0 gap-1.5"
-          disabled={busy || running}
-          onClick={() => {
-            void queuePass(false);
-            startPass(true);
-          }}
-        >
-          <RefreshCw size={13} />
-          Run now
-        </Button>
-      )}
-      <Button size="sm" variant="outline" className="shrink-0" onClick={() => void queuePass(false)}>
-        Unqueue
-      </Button>
-    </div>
-  );
+  // Queued, the pass starts by itself once nothing is left to wait for.
+  const setPassQueued = (queued: boolean) =>
+    void queuePass(queued).catch((e) => toast.error(String(e)));
 
   const albums = review?.albums ?? NO_ALBUMS;
   // Ignored entities have left the counting: the tallies (and the unmatched
@@ -2531,19 +2471,13 @@ export function MetadataCenter({
     // Only report once real data is in, not the initial empty state.
     if (review) onDecisionsChange?.(decisionsPending);
   }, [review, decisionsPending, onDecisionsChange]);
-  // The pane exists only while there's something to decide — resolving the
-  // last item lands you on Artists rather than an empty page whose nav entry
-  // just vanished.
-  // Bounce for the appear-only-when-nonempty panes: clearing the last item
-  // must not strand the user on a pane whose nav entry vanished.
+  // Bounce for the pane that exists only while it has something in it:
+  // clearing the last item must not strand the user on a pane whose nav
+  // entry vanished.
   useEffect(() => {
     if (!review) return;
-    if (
-      (pane === "credits" && unlinked.length === 0) ||
-      (pane === "gaps" && review.gaps.length === 0)
-    )
-      setPane(onlineEnabled ? "map" : "files");
-  }, [pane, review, unlinked, onlineEnabled]);
+    if (pane === "gaps" && review.gaps.length === 0) setPane(onlineEnabled ? "map" : "files");
+  }, [pane, review, onlineEnabled]);
   // Opted out: every MusicBrainz-backed pane is hidden — a stale selection
   // (or a just-flipped setting) redirects to the local ground.
   useEffect(() => {
@@ -2637,22 +2571,107 @@ export function MetadataCenter({
   const uncheckedAlbums = passBuckets.uncheckedAlbums;
   const uncheckedArtists = passBuckets.uncheckedArtists;
   // Fingerprints: albums the pass re-examines because their prints have
-  // answered (a bucket). Albums the running job hasn't reached are said
-  // from the job itself (fingerprintJob), not a count — the count lagged.
+  // answered.
   const fingerprintAlbums = passBuckets.fingerprintAlbums;
   const passWorkCount = passItemCount(pendingPass, passBuckets);
-  // The old post-scan question's formula, plus ~3 requests per queued row,
-  // ~1.5 per failed request retried, and ~1 per fingerprint re-check.
-  const passEstimateMinutes = Math.max(
-    1,
-    Math.round(
-      (uncheckedAlbums * 3 +
-        uncheckedArtists * 1.5 +
-        pendingPass.length * 3 +
-        passFailures.length * 1.5 +
-        fingerprintAlbums) /
-        60,
-    ),
+  // The same, as the library map's step 0 says it.
+  const firstPassWork = [
+    uncheckedAlbums > 0 && `${uncheckedAlbums} ${uncheckedAlbums === 1 ? "album" : "albums"}`,
+    uncheckedArtists > 0 && `${uncheckedArtists} ${uncheckedArtists === 1 ? "artist" : "artists"}`,
+    pendingPass.length > 0 && `${pendingPass.length} queued`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  // The banner's subtitle: what the pass waits for (their wording). Gold
+  // while that stands in the way; quiet once a pass is queued, when it's
+  // only what comes next.
+  const passSubtitle =
+    passWaitsFor === null ? null : passQueued ? (
+      <p className="text-xs text-muted-foreground">
+        The matching pass starts by itself once {passWaitsFor}.
+      </p>
+    ) : (
+      <p className="flex items-start gap-1.5 text-xs text-primary">
+        <TriangleAlert size={12} className="mt-0.5 shrink-0" />
+        <span className="min-w-0">
+          The matching pass can’t be run until {passWaitsFor}.
+          {bothStepsLeft && " These should be done simultaneously."}
+        </span>
+      </p>
+    );
+  // The banner's controls (their spec, 2026-12-22): a gold button for each
+  // thing that has to come first and waits on a click — the fingerprinting
+  // leads, since the suggestions are answered while it runs — then the
+  // pass's own slot. That holds Unqueue once it's queued, Queue while the
+  // fingerprinting runs, and Run otherwise — except that tracks nobody is
+  // fingerprinting put the button for that in its place.
+  // The frame both pass banners share: title on the left, controls on the
+  // right, the list under them at full width (its scrollbar on the banner's
+  // right edge). With the subtitle the title block and the controls are about
+  // the same height and centre on each other. Without it the title is one line
+  // beside a taller button: it stays at the top, the list follows right under
+  // it, and the controls stand beside both (above the list, which reaches
+  // under them) — centred, the title floated in the middle of the controls'
+  // height (2026-12-23).
+  const passBannerFrame =
+    "grid shrink-0 grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_1fr] gap-x-3 border-t px-4 py-3";
+  // Four rows, then it scrolls. The right padding is the SAME in every footer
+  // list — one cutoff line, set to clear the button with room to spare — so a
+  // long row never runs under the controls. Twice the gap when
+  // the subtitle is showing, so the list reads as its own block.
+  const passBannerList = `col-span-full row-start-2 -mr-4 max-h-[70px] space-y-0.5 overflow-y-auto pl-[26px] pr-72 ${
+    passSubtitle ? "mt-2" : "mt-1"
+  }`;
+  const passControls = passSteps && (
+    <div
+      className={`col-start-2 row-start-1 flex shrink-0 items-start gap-3 ${
+        passSubtitle ? "self-center" : "z-10 row-end-3 self-start"
+      }`}
+    >
+      {fingerprintLeft > 0 && !fingerprinting && (
+        <BannerAction
+          gold
+          icon={Fingerprint}
+          label="Run fingerprinting"
+          caption={aboutMinutes(fingerprintMinutes)}
+          disabled={busy}
+          onClick={() => void startFingerprinting()}
+        />
+      )}
+      {combinesLeft > 0 && onOpenCombines && (
+        <BannerAction
+          gold
+          icon={Combine}
+          label="Review suggestions"
+          caption={`${combinesLeft} suggested`}
+          onClick={onOpenCombines}
+        />
+      )}
+      {passQueued ? (
+        <BannerAction icon={X} label="Unqueue" caption="pass queued" onClick={() => setPassQueued(false)} />
+      ) : fingerprinting ? (
+        <BannerAction
+          icon={RefreshCw}
+          label="Queue matching pass"
+          // Only the fingerprinting is worth queueing behind: the
+          // suggestions wait on the person (their call, 2026-12-22).
+          caption={
+            combinesLeft > 0 ? "once suggestions are answered" : "starts when fingerprinting finishes"
+          }
+          disabled={combinesLeft > 0}
+          onClick={() => setPassQueued(true)}
+        />
+      ) : fingerprintLeft === 0 ? (
+        <BannerAction
+          icon={RefreshCw}
+          // No time estimate (their call, 2026-12-23): how long a pass takes
+          // hangs on how MusicBrainz is doing, and the guess was hours off.
+          label="Run pass now"
+          disabled={busy || !passReady}
+          onClick={rerunMatching}
+        />
+      ) : null}
+    </div>
   );
 
   // The matching-guide stages, derived from data every render — never stored.
@@ -3174,8 +3193,8 @@ export function MetadataCenter({
   // as the pane's own section headings, so the rail predicts the page.
   // "Needs a decision" leads — it's required work, not reference — and it
   // only exists while there IS something to decide.
-  // Opted out of online metadata: only the LOCAL panes remain — unlinked
-  // credits, file problems (and History below). Everything MusicBrainz-backed
+  // Opted out of online metadata: only the LOCAL panes remain — sources,
+  // file problems (and History below). Everything MusicBrainz-backed
   // disappears rather than sitting permanently "unfinished".
   // The map keeps the top slot — the whole-library picture, with the guided
   // steps and the how-it-works primer living right on it.
@@ -3214,16 +3233,6 @@ export function MetadataCenter({
               (a) => (a.state === "notfound" || a.state === "unchecked") && !a.ignored,
             ).length,
             warn: albums.filter((a) => a.state === "album" && !a.ignored).length,
-          },
-        ]
-      : []),
-    ...(unlinked.length > 0
-      ? [
-          {
-            id: "credits" as const,
-            label: "Unlinked credits",
-            count: unlinked.length,
-            warn: unlinked.length,
           },
         ]
       : []),
@@ -3640,9 +3649,9 @@ export function MetadataCenter({
                   detector has hints): numberless, first, a count and a Go
                   to the library's ALBUMS PAGE (the sidebar's, not this
                   page's Albums tab), where the hints and the combine live.
-                  Its Go never waits for the pass: it's what the pass should
-                  come after. */}
-              {shapeHintCount > 0 && (
+                  Its Go never waits for the pass: the pass waits for it
+                  (their call, 2026-12-22), until none is left open. */}
+              {combinesLeft > 0 && (
                 <div className="flex items-center gap-3 px-3 py-2.5">
                   <span className="size-5 shrink-0" />
                   <div className="min-w-0 flex-1">
@@ -3650,7 +3659,7 @@ export function MetadataCenter({
                       Fix the library’s shape
                       <span className="font-normal text-muted-foreground">
                         {" — "}
-                        {shapeHintCount} suggested {shapeHintCount === 1 ? "combine" : "combines"}
+                        {combinesLeft} suggested {combinesLeft === 1 ? "combine" : "combines"}
                       </span>
                     </p>
                     <div className="space-y-1 text-xs text-muted-foreground">
@@ -3661,13 +3670,17 @@ export function MetadataCenter({
                         interprets as different albums.
                       </p>
                       <p>
-                        Go to the albums page: the suggestions are listed under Review, and any
-                        albums can be selected and combined from the right-click menu.
+                        Combine the ones that belong together and dismiss the ones that don’t. On the
+                        albums page, any other albums can be selected and combined from the
+                        right-click menu.
                       </p>
-                      <p>
-                        Merged albums match on their own, and a match made on a fragment is lost
-                        when you merge it later — so do this first.
-                      </p>
+                      {onlineEnabled && (
+                        <p>
+                          This comes before matching: a match made on a fragment is lost when you
+                          merge it later, so the matching pass can’t run until every suggestion is
+                          combined or dismissed.
+                        </p>
+                      )}
                       {/* Their call, 2026-10-19: the details are the match's
                           to fill in; the combine's job is the tracks. */}
                       {onlineEnabled && (
@@ -3680,33 +3693,23 @@ export function MetadataCenter({
                       )}
                     </div>
                   </div>
-                  {onOpenAlbums && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="shrink-0"
-                      onClick={() => {
-                        onOpenAlbums();
-                        // The Albums page opens the review list on arrival
-                        // (user's call, 2026-10-18) — it listens for this
-                        // and waits for its hints to load.
-                        window.dispatchEvent(
-                          new CustomEvent("waverunner:open-shape-review", { detail: { libraryId } }),
-                        );
-                      }}
-                    >
+                  {onOpenCombines && (
+                    // Straight to the suggestions page (it was the Albums
+                    // page with the review list opened over it).
+                    <Button size="sm" variant="outline" className="shrink-0" onClick={onOpenCombines}>
                       Go
                     </Button>
                   )}
                 </div>
               )}
               {/* Fingerprinting (their call, 2026-10-20): numberless like
-                  the shape row, above step 0 — the pass is what uses the
-                  answers. Starts on its own after every scan; this row is
-                  the Start for a library that predates it, and the live
-                  line while it runs. Hidden once nothing is owed. */}
-              {onlineEnabled && (fingerprintJob || fingerprintLeft > 0) && (
-                <div className={`flex items-center gap-3 px-3 py-2 ${shapeHintCount > 0 ? "border-t" : ""}`}>
+                  the shape row, above step 0 — the pass uses the answers,
+                  and waits for them (2026-12-22). Starts on its own after
+                  every scan; this row is the Start when it was stopped, and
+                  the live line while it runs. Hidden once every track has
+                  been through it. */}
+              {onlineEnabled && (fingerprinting || fingerprintLeft > 0) && (
+                <div className={`flex items-center gap-3 px-3 py-2 ${combinesLeft > 0 ? "border-t" : ""}`}>
                   <span className="size-5 shrink-0" />
                   <div className="min-w-0 flex-1">
                     <p className="flex items-center gap-1.5 text-sm font-medium">
@@ -3714,27 +3717,32 @@ export function MetadataCenter({
                         Fingerprint tracks
                         <span className="font-normal text-muted-foreground"> —</span>
                       </span>
-                      {fingerprintJob && <Spinner className="size-3.5 shrink-0 text-muted-foreground" />}
+                      {fingerprinting && <Spinner className="size-3.5 shrink-0 text-muted-foreground" />}
                       <span className="truncate font-normal text-muted-foreground">
                         {fingerprintJob
                           ? `${fingerprintJob.done}/${fingerprintJob.total}${
                               fingerprintJob.detail ? ` · ${fingerprintJob.detail}` : ""
                             }`
-                          : `${fingerprintLeft} ${fingerprintLeft === 1 ? "track" : "tracks"}, ~${fingerprintMinutes} min`}
+                          : !fingerprinting &&
+                            `${fingerprintLeft} ${fingerprintLeft === 1 ? "track" : "tracks"}, ~${fingerprintMinutes} min`}
                       </span>
                     </p>
                     <p className="text-xs text-muted-foreground">
                       Reads the first two minutes of each track and asks AcoustID which MusicBrainz
-                      recordings it is — identity for matching to go on instead of titles. Runs on its
-                      own after a scan; cancelling keeps what's done.
+                      recordings it is. Matching goes by that instead of titles, so the pass can’t run
+                      until every track has been through it. Runs on its own after a scan; cancelling
+                      keeps what’s done.
                     </p>
                   </div>
-                  {fingerprintJob ? (
+                  {fingerprinting ? (
                     <Button
                       size="sm"
                       variant="outline"
                       className="shrink-0"
-                      onClick={() => void cancelBackgroundJob(fingerprintJob.id).catch(() => {})}
+                      disabled={!fingerprintJob}
+                      onClick={() =>
+                        fingerprintJob && void cancelBackgroundJob(fingerprintJob.id).catch(() => {})
+                      }
                     >
                       Cancel
                     </Button>
@@ -3748,7 +3756,7 @@ export function MetadataCenter({
               {guideStep0 && (
                 <div
                   className={`flex items-center gap-3 bg-accent/40 px-3 py-2 ${
-                    shapeHintCount > 0 || (onlineEnabled && (fingerprintJob || fingerprintLeft > 0)) ? "border-t" : ""
+                    combinesLeft > 0 || fingerprinting || fingerprintLeft > 0 ? "border-t" : ""
                   }`}
                 >
                   <span className="flex size-5 shrink-0 items-center justify-center rounded-full border border-primary text-[11px] text-primary">
@@ -3758,45 +3766,38 @@ export function MetadataCenter({
                     <p className="flex items-center gap-1.5 text-sm font-medium">
                       <span className="shrink-0">
                         Run the first matching pass
-                        <span className="font-normal text-muted-foreground"> —</span>
+                        {(running || firstPassWork) && (
+                          <span className="font-normal text-muted-foreground"> —</span>
+                        )}
                       </span>
                       {running && <Spinner className="size-3.5 shrink-0 text-muted-foreground" />}
                       <span className="truncate font-normal text-muted-foreground">
-                        {running
-                          ? "running"
-                          : `${[
-                              uncheckedAlbums > 0 &&
-                                `${uncheckedAlbums} ${uncheckedAlbums === 1 ? "album" : "albums"}`,
-                              uncheckedArtists > 0 &&
-                                `${uncheckedArtists} ${uncheckedArtists === 1 ? "artist" : "artists"}`,
-                              pendingPass.length > 0 && `${pendingPass.length} queued`,
-                              // Live from the job, no count (their call,
-                              // 2026-10-20): the number lagged the job.
-                              fingerprintJob && "waiting on fingerprints",
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")}, ~${passEstimateMinutes} min`}
+                        {running ? "running" : firstPassWork}
                       </span>
                     </p>
                     <p className="text-xs text-muted-foreground">
                       Asks MusicBrainz about every album and artist here. Most match on their own;
                       whatever it can't settle comes back as the steps below.
                     </p>
+                    {!running && passWaitsFor !== null && (
+                      <p className={`text-xs ${passQueued ? "text-muted-foreground" : "text-primary"}`}>
+                        {passQueued
+                          ? `Queued: it starts by itself once ${passWaitsFor}.`
+                          : `It can’t be run until ${passWaitsFor}.`}
+                      </p>
+                    )}
                   </div>
-                  {!running &&
-                    (passQueued ? (
-                      renderPassQueued()
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="shrink-0"
-                        disabled={busy}
-                        onClick={rerunMatching}
-                      >
-                        Run pass now
-                      </Button>
-                    ))}
+                  {!running && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="shrink-0"
+                      disabled={busy || !passReady}
+                      onClick={rerunMatching}
+                    >
+                      Run pass now
+                    </Button>
+                  )}
                 </div>
               )}
               {(
@@ -4065,7 +4066,7 @@ export function MetadataCenter({
               className="h-7 text-xs"
             />
           </div>
-          {counts.unchecked > 0 && !running && (
+          {counts.unchecked > 0 && !running && passReady && (
             <Button
               size="sm"
               variant="outline"
@@ -4388,70 +4389,6 @@ export function MetadataCenter({
             <p className="px-1 py-2 text-xs text-muted-foreground">Nothing here.</p>
           )}
         </section>
-      )}
-
-      {/* Credit names that resolve to no artist. */}
-      {pane === "credits" && unlinked.length > 0 && (
-        <section>
-          <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            Credits without an artist ({unlinked.length})
-          </h3>
-          <p className="mb-2 text-xs text-muted-foreground">
-            These credit names don’t resolve to any artist page — usually because they look like an
-            existing artist and creating a duplicate would have been a guess. Linking a name is a
-            merge: everything credited to it moves to the artist you pick, durably. Undoable from
-            History.
-          </p>
-          <div className="overflow-hidden rounded-md border border-primary/30">
-            {unlinked.map((u, i) => (
-              <div
-                key={u.name}
-                className={`flex items-center gap-3 px-3 py-1.5 text-sm ${i === 0 ? "" : "border-t"}`}
-              >
-                <span className="min-w-0 flex-1 truncate">
-                  {u.name}
-                  <span className="ml-1.5 text-[11px] text-muted-foreground">
-                    {[
-                      u.track_count > 0 && `${u.track_count} track${u.track_count === 1 ? "" : "s"}`,
-                      u.album_count > 0 && `${u.album_count} album${u.album_count === 1 ? "" : "s"}`,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </span>
-                </span>
-                {/* One dialog for every answer; the lookalike the scanner
-                    spotted leads its list, so the likely case is two clicks. */}
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className={`h-6 shrink-0 gap-1 px-2 text-xs ${
-                    u.near_miss_id != null ? "text-primary hover:text-primary" : ""
-                  }`}
-                  disabled={busy}
-                  onClick={() =>
-                    setIdentitySource({
-                      name: u.name,
-                      artistId: null,
-                      mode: "same",
-                      suggested:
-                        u.near_miss_id != null && u.near_miss_title
-                          ? { id: u.near_miss_id, name: u.near_miss_title }
-                          : null,
-                    })
-                  }
-                >
-                  <Equal size={12} />
-                  {u.near_miss_title ? `Is “${u.near_miss_title}”?` : "Is really…"}
-                </Button>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-      {pane === "credits" && unlinked.length === 0 && (
-        <p className="py-8 text-center text-sm text-muted-foreground">
-          Every credit resolves to an artist.
-        </p>
       )}
 
       {/* Matched, but the track lists disagree */}
@@ -4890,7 +4827,6 @@ export function MetadataCenter({
             libraryId={libraryId}
             sourceName={identitySource.name}
             sourceArtistId={identitySource.artistId}
-            suggested={identitySource.suggested}
             onOpenChange={(o) => !o && setIdentitySource(null)}
             onDone={() => {
               refresh();
@@ -4899,9 +4835,7 @@ export function MetadataCenter({
             queue={queueForArtist(identitySource.artistId)}
           />
         )}
-      {/* Persona needs a page of its own; the row buttons that open it only
-          exist on artist rows, so the id is always there. */}
-      {identitySource && identitySource.mode === "persona" && identitySource.artistId != null && (
+      {identitySource && identitySource.mode === "persona" && (
           <PersonaDialog
             libraryId={libraryId}
             personaId={identitySource.artistId}
@@ -5016,6 +4950,7 @@ export function MetadataCenter({
           onOpenChange={(o) => {
             if (!o) setCombineSelect(null);
           }}
+          onMatchRelease={() => setCombineAsRelease(true)}
           onConfirm={async (targetReleaseFolder, title, discs, albumArtist, discStarts) => {
             const sel = combineSelect;
             if (!sel || sel.keeperId == null) return;
@@ -5051,6 +4986,21 @@ export function MetadataCenter({
               toast.error(String(e));
               setCombineSelect((s) => (s ? { ...s, busy: false } : s));
             }
+          }}
+        />
+        {/* Over the combine dialog, from its overlapping disc numbers; a
+            cancel is back there. */}
+        <ReleaseMatchDialog
+          open={combineAsRelease && !!combineSelect}
+          libraryId={libraryId}
+          picked={combineSelect?.picked ?? []}
+          onOpenChange={(o) => {
+            if (!o) setCombineAsRelease(false);
+          }}
+          onDone={() => {
+            setCombinePartnerFor(null);
+            setCombineSelect(null);
+            setCombineAsRelease(false);
           }}
         />
       </div>
@@ -5106,65 +5056,19 @@ export function MetadataCenter({
           pass is what clears it. "Unmatch" per queue line rather than
           "Undo": undoing means forgetting the match. */}
       {onlineEnabled && !running && passWorkCount > 0 && (
-        // Two rows: a header row (icon, title, the fixed controls — they
-        // never scroll), then the list under it at FULL width, so its
-        // scrollbar sits on the banner's right edge.
-        <div className="shrink-0 border-t bg-primary/5 px-4 py-3">
-          <div className="flex items-center gap-3">
-            {/* Pinned to the title line (3px = centred on a 20px text-sm
-                line) so a subtitle underneath doesn't pull it down. */}
-            <RefreshCw size={14} className="mt-[3px] shrink-0 self-start text-primary" />
+        <div className={`${passBannerFrame} bg-primary/5`}>
+          {/* The icon and the text are one group: the icon stays on the
+              title line (3px = centred on a 20px text-sm line) whatever
+              the height of the controls beside them. */}
+          <div className="flex min-w-0 items-start gap-3 self-center">
+            <RefreshCw size={14} className="mt-[3px] shrink-0 text-primary" />
             <div className="min-w-0 flex-1">
               <p className="text-sm">{passItemsLabel(passWorkCount)}</p>
-              {/* Unprinted tracks and no pass queued behind the job (their
-                  call, 2026-10-20): the banner's subtitle, in the accent,
-                  flush under the title — never a bullet. Running or stopped
-                  alike; hidden once the pass is queued. */}
-              {(fingerprintJob || fingerprintLeft > 0) && !passQueued && (
-                <p className="flex items-center gap-1.5 text-xs text-primary">
-                  <TriangleAlert size={12} className="shrink-0" />
-                  <span className="min-w-0 truncate">
-                    {fingerprintJob
-                      ? "Fingerprinting is still running — it's highly advised to let it finish first."
-                      : "Some tracks aren't fingerprinted yet — it's highly advised to run fingerprinting first."}
-                  </span>
-                </p>
-              )}
+              {passSubtitle}
             </div>
-            {/* Estimate + button, centred on each other — or the queued
-                line while a pass waits on the fingerprint job. */}
-            {passQueued ? (
-              renderPassQueued()
-            ) : (
-              <div className="flex shrink-0 items-center gap-3">
-                {/* MusicBrainz allows ~1 request per second — the estimate is
-                    requests, not work: ~3 per album, ~1.5 per artist. */}
-                <span className="text-[11px] text-muted-foreground">
-                  about {passEstimateMinutes} {passEstimateMinutes === 1 ? "minute" : "minutes"}
-                </span>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="shrink-0 gap-1.5"
-                  disabled={busy || running}
-                  onClick={rerunMatching}
-                >
-                  <RefreshCw size={13} />
-                  {running ? "Pass running…" : "Run pass now"}
-                </Button>
-              </div>
-            )}
           </div>
-          {/* Four rows, then it scrolls. The right padding is the SAME in
-              every footer list — one cutoff line, set to clear this
-              banner's estimate + button with room to spare — so a long row
-              never runs under the controls above it. Twice the gap when
-              the subtitle is showing, so the list reads as its own block. */}
-          <ul
-            className={`-mr-4 max-h-[70px] space-y-0.5 overflow-y-auto pl-[26px] pr-72 ${
-              (fingerprintJob || fingerprintLeft > 0) && !passQueued ? "mt-2" : "mt-1"
-            }`}
-          >
+          {passControls}
+          <ul className={passBannerList}>
             {uncheckedAlbums > 0 && (
               <li className="flex min-w-0 items-baseline gap-1.5 text-xs text-muted-foreground">
                 <span className="shrink-0">•</span>
@@ -5185,8 +5089,7 @@ export function MetadataCenter({
             )}
             {/* Fingerprints (their call, 2026-10-20): albums whose prints
                 have answered since the pass last heard them are re-examined
-                — a bucket of their own. Albums the running job hasn't
-                finished are said too: a pass now leaves them for the next. */}
+                — a bucket of their own. */}
             {fingerprintAlbums > 0 && (
               <li className="flex min-w-0 items-baseline gap-1.5 text-xs text-muted-foreground">
                 <span className="shrink-0">•</span>
@@ -5280,31 +5183,21 @@ export function MetadataCenter({
           queue banner with one row, and the queue banner takes its place
           the moment anything is queued. */}
       {onlineEnabled && !running && passWorkCount === 0 && (
-        <div className="shrink-0 border-t bg-muted/30 px-4 py-3">
-          <div className="flex items-center gap-3">
-            <RefreshCw size={14} className="shrink-0 text-muted-foreground" />
-            <p className="min-w-0 flex-1 text-sm">Nothing is queued for the next matching pass</p>
-            {passQueued ? (
-              renderPassQueued()
-            ) : (
-              <Button
-                size="sm"
-                variant="outline"
-                className="shrink-0 gap-1.5"
-                disabled={busy || running}
-                onClick={rerunMatching}
-              >
-                <RefreshCw size={13} />
-                Run pass now
-              </Button>
-            )}
+        <div className={`${passBannerFrame} bg-muted/30`}>
+          <div className="flex min-w-0 items-start gap-3 self-center">
+            <RefreshCw size={14} className="mt-[3px] shrink-0 text-muted-foreground" />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm">Nothing is queued for the next matching pass</p>
+              {passSubtitle}
+            </div>
           </div>
-          <ul className="-mr-4 mt-1 max-h-[70px] space-y-0.5 overflow-y-auto pl-[26px] pr-72">
+          {passControls}
+          <ul className={passBannerList}>
             <li className="flex min-w-0 items-baseline gap-1.5 text-xs text-muted-foreground">
               <span className="shrink-0">•</span>
               <span className="min-w-0 truncate">
-                You can still run one — it picks up anything new on MusicBrainz and re-tries
-                whatever failed last time
+                A pass would still pick up anything new on MusicBrainz and re-try whatever failed
+                last time
               </span>
             </li>
           </ul>

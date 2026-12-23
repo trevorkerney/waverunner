@@ -13,9 +13,14 @@
 //! Lives under the library's online-metadata switch — off means no decode,
 //! no print, nothing sent. Runs as a background job (sidebar line, Cancel,
 //! resumes where it stopped): every full scan ends by starting it for the
-//! files still unprinted, and the guide offers a Start row for an existing
-//! library. AcoustID allows three requests a second; the decode of the next
-//! track overlaps the wait, so a library runs at roughly the lookup clock.
+//! files still unprinted, and the Metadata page starts it by hand. AcoustID
+//! allows three requests a second; the decode of the next track overlaps the
+//! wait, so a library runs at roughly the lookup clock.
+//!
+//! The matching pass waits for it (pass_gate.rs, their call, 2026-12-22): no
+//! pass until every track has been TRIED. Tried, not answered — a file that
+//! can't be read, one with no decoder and a print AcoustID turns down all
+//! count, so nothing can hold matching up for good.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -51,9 +56,10 @@ const PRINT_SECONDS: u32 = 120;
 /// Bump to recompute every stored print (algorithm change, a decoder
 /// gaining a codec so 'undecodable' rows deserve another try).
 pub const FINGERPRINT_VERSION: i64 = 1;
-/// An answer older than this is asked again by the Start job: AcoustID
-/// and MusicBrainz move (links get added or corrected, recordings and
-/// groups merge), and a stored answer is a point in time.
+/// An answer older than this is asked again by the job a scan ends with
+/// (Work::Again): AcoustID and MusicBrainz move (links get added or
+/// corrected, recordings and groups merge), and a stored answer is a point
+/// in time.
 const LOOKUP_MAX_AGE_DAYS_BULK: i64 = 180;
 /// …and by the pass, for the albums it is about to decide on.
 pub(crate) const LOOKUP_MAX_AGE_DAYS_DECIDE: i64 = 30;
@@ -63,11 +69,46 @@ pub(crate) const LOOKUP_MAX_AGE_DAYS_DECIDE: i64 = 30;
 /// rules instead of trusting a verdict reached under the old ones.
 pub(crate) const HEARD_KEY: &str = "acoustid:2";
 
-pub const JOB_KIND: &str = "acoustid-fingerprint";
-/// The sidebar line: "fingerprinting · 194/4353".
-const JOB_LABEL: &str = "fingerprinting";
-/// The failure toast's name for the job.
-const JOB_TITLE: &str = "Fingerprinting tracks";
+/// Which tracks a run takes. Two jobs, because only the first one matters
+/// to the matching pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Work {
+    /// Never tried — "fingerprinting", which the pass waits for.
+    New,
+    /// Tried before and worth another go: files that couldn't be read,
+    /// lookups that failed, answers past LOOKUP_MAX_AGE_DAYS_BULK. Holds
+    /// nothing up.
+    Again,
+}
+
+impl Work {
+    fn kind(self) -> &'static str {
+        match self {
+            Work::New => "acoustid-fingerprint",
+            Work::Again => "acoustid-recheck",
+        }
+    }
+
+    /// The sidebar line: "fingerprinting · 194/4353".
+    fn label(self) -> &'static str {
+        match self {
+            Work::New => "fingerprinting",
+            Work::Again => "re-checking fingerprints",
+        }
+    }
+
+    /// The failure toast's name for the job.
+    fn title(self) -> &'static str {
+        match self {
+            Work::New => "Fingerprinting tracks",
+            Work::Again => "Re-checking fingerprints",
+        }
+    }
+
+    fn job_id(self, library_id: &str) -> String {
+        format!("{}:{library_id}", self.kind())
+    }
+}
 
 // ── Fingerprint ───────────────────────────────────────────────────────────
 
@@ -80,10 +121,38 @@ pub(crate) struct Print {
     pub duration: Option<i64>,
 }
 
-/// Decode the first `max_secs` of a file and fingerprint them. Err = no
-/// decoder for the codec (OPUS), no audio, unreadable — the caller records
-/// 'undecodable'; a missing file is the caller's to tell apart first.
-pub(crate) fn compute_fingerprint(path: &Path, max_secs: u32) -> Result<Print, String> {
+/// Why a file gave no print. The text is for the log.
+#[derive(Debug)]
+pub(crate) enum PrintError {
+    /// It couldn't be read: gone, locked, or on a drive or share that
+    /// dropped out. Another try may do it.
+    Unreadable(String),
+    /// Read, and nothing to print: no decoder for the codec (OPUS), no
+    /// audio, damaged beyond use.
+    Undecodable(String),
+}
+
+impl PrintError {
+    fn message(&self) -> &str {
+        match self {
+            PrintError::Unreadable(m) | PrintError::Undecodable(m) => m,
+        }
+    }
+}
+
+/// Decode the first `max_secs` of a file and fingerprint them.
+pub(crate) fn compute_fingerprint(path: &Path, max_secs: u32) -> Result<Print, PrintError> {
+    decode_print(path, max_secs).map_err(|e| {
+        // The decoder only knows that reading stopped. A file that can't be
+        // looked up any more is out of reach, not damaged.
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() && std::fs::File::open(path).is_ok() => PrintError::Undecodable(e),
+            _ => PrintError::Unreadable(e),
+        }
+    })
+}
+
+fn decode_print(path: &Path, max_secs: u32) -> Result<Print, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -115,7 +184,15 @@ pub(crate) fn compute_fingerprint(path: &Path, max_secs: u32) -> Result<Print, S
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(_) => break, // EOF (or a tail error) — print what decoded
+            // The end (or a damaged tail): print what decoded. Not when the
+            // file went out of reach mid-read — half a print would be kept
+            // for good.
+            Err(e) => {
+                if std::fs::metadata(path).is_err() {
+                    return Err(e.to_string());
+                }
+                break;
+            }
         };
         if packet.track_id() != track_id {
             continue;
@@ -376,38 +453,43 @@ pub(crate) async fn lookup(
 
 // ── Store ─────────────────────────────────────────────────────────────────
 
-async fn store_print(pool: &SqlitePool, audio_hash: &str, print: Option<&Print>, runtime: Option<i64>) -> Result<(), String> {
-    match print {
-        Some(p) => {
-            sqlx::query(
-                "INSERT INTO audio_fingerprint (audio_hash, status, fingerprint, duration, version, computed_at)
-                 VALUES (?, 'ok', ?, ?, ?, datetime('now'))
-                 ON CONFLICT(audio_hash) DO UPDATE SET status = 'ok', fingerprint = excluded.fingerprint,
-                     duration = excluded.duration, version = excluded.version, computed_at = excluded.computed_at",
-            )
-            .bind(audio_hash)
-            .bind(&p.bytes)
-            .bind(p.duration.or(runtime))
-            .bind(FINGERPRINT_VERSION)
-            .execute(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        }
-        None => {
-            sqlx::query(
-                "INSERT INTO audio_fingerprint (audio_hash, status, fingerprint, duration, version, computed_at)
-                 VALUES (?, 'undecodable', NULL, NULL, ?, datetime('now'))
-                 ON CONFLICT(audio_hash) DO UPDATE SET status = 'undecodable', fingerprint = NULL,
-                     version = excluded.version, computed_at = excluded.computed_at",
-            )
-            .bind(audio_hash)
-            .bind(FINGERPRINT_VERSION)
-            .execute(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
+async fn store_print(pool: &SqlitePool, audio_hash: &str, p: &Print, runtime: Option<i64>) -> Result<(), String> {
+    sqlx::query(
+        "INSERT INTO audio_fingerprint (audio_hash, status, fingerprint, duration, version, computed_at)
+         VALUES (?, 'ok', ?, ?, ?, datetime('now'))
+         ON CONFLICT(audio_hash) DO UPDATE SET status = 'ok', fingerprint = excluded.fingerprint,
+             duration = excluded.duration, version = excluded.version, computed_at = excluded.computed_at",
+    )
+    .bind(audio_hash)
+    .bind(&p.bytes)
+    .bind(p.duration.or(runtime))
+    .bind(FINGERPRINT_VERSION)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// Record that a track was tried and gave no print, and why: 'undecodable'
+/// stands, 'unreadable' gets another go after the next scan (Work::Again).
+async fn store_no_print(pool: &SqlitePool, audio_hash: &str, why: &PrintError) -> Result<(), String> {
+    let status = match why {
+        PrintError::Unreadable(_) => "unreadable",
+        PrintError::Undecodable(_) => "undecodable",
+    };
+    sqlx::query(
+        "INSERT INTO audio_fingerprint (audio_hash, status, fingerprint, duration, version, computed_at)
+         VALUES (?, ?, NULL, NULL, ?, datetime('now'))
+         ON CONFLICT(audio_hash) DO UPDATE SET status = excluded.status, fingerprint = NULL,
+             version = excluded.version, computed_at = excluded.computed_at",
+    )
+    .bind(audio_hash)
+    .bind(status)
+    .bind(FINGERPRINT_VERSION)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 /// Record AcoustID's answer: the whole thing, then one row per recording
@@ -491,7 +573,53 @@ async fn store_lookup_error(pool: &SqlitePool, audio_hash: &str, error: &str) ->
     Ok(())
 }
 
+/// AcoustID has just named a track it had never named: the albums holding it
+/// are worth another look, so the pass's "heard this album's prints" marks
+/// on them go. A failed file or lookup counts as done for the pass's sake;
+/// this is what lets a later answer still reach the album.
+async fn unhear_albums(pool: &SqlitePool, audio_hash: &str) -> Result<(), String> {
+    sqlx::query(
+        "DELETE FROM mb_derive_exhausted
+         WHERE evidence_key = ?
+           AND EXISTS (SELECT 1 FROM media_entry me JOIN track t ON t.id = me.id
+                       WHERE me.parent_id = mb_derive_exhausted.entity_id AND t.audio_hash = ?)",
+    )
+    .bind(HEARD_KEY)
+    .bind(audio_hash)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 // ── Work list ─────────────────────────────────────────────────────────────
+
+/// SQL: never tried — no print by the current version, or a print AcoustID
+/// was never asked about. Over `f` and `l`, a track's print and lookup rows,
+/// both LEFT JOINed; ?1 = FINGERPRINT_VERSION.
+const UNTRIED: &str = "(f.audio_hash IS NULL OR f.version < ?1
+                        OR (f.status = 'ok' AND l.audio_hash IS NULL))";
+
+/// SQL: a library's (?2) tracks that can be fingerprinted, with `f` and `l`
+/// for UNTRIED. Sounds are left out: AcoustID has nothing to say about them.
+const LIBRARY_TRACKS: &str = "FROM track t
+         JOIN media_entry me ON me.id = t.id
+         LEFT JOIN audio_fingerprint f ON f.audio_hash = t.audio_hash
+         LEFT JOIN acoustid_lookup l ON l.audio_hash = t.audio_hash
+         WHERE me.library_id = ?2 AND t.audio_hash IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = me.parent_id)";
+
+/// How many of the library's tracks have never been tried — what the
+/// matching pass waits for, counted the way the job counts them (one per
+/// distinct audio).
+pub(crate) async fn tracks_left(pool: &SqlitePool, library_id: &str) -> Result<i64, String> {
+    sqlx::query_scalar(&format!("SELECT COUNT(DISTINCT t.audio_hash) {LIBRARY_TRACKS} AND {UNTRIED}"))
+        .bind(FINGERPRINT_VERSION)
+        .bind(library_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())
+}
 
 /// One track (one audio hash) the job still owes something.
 struct Item {
@@ -500,53 +628,54 @@ struct Item {
     /// The track's length in seconds as scanned — the lookup's duration when
     /// the container doesn't state its own.
     runtime: Option<i64>,
-    /// No usable print yet (none, or an older version).
+    /// No usable print yet (none, an older version, an unreadable file).
     needs_print: bool,
     /// The stored print (bytes or legacy text — see print_text) and its
     /// duration, when only the lookup is owed.
     stored: Option<(Vec<u8>, Option<i64>)>,
+    /// AcoustID has answered for it before (the answer is only old).
+    answered: bool,
 }
 
-/// Every track of the library with a hash that lacks a current print or
-/// a fresh answered lookup (older than LOOKUP_MAX_AGE_DAYS_BULK counts as
-/// owed again) — one entry per hash, album order so the sidebar line walks
-/// the library the way its grid does. Sounds are left out: AcoustID has
-/// nothing to say about them.
-async fn work_list(pool: &SqlitePool, library_id: &str) -> Result<Vec<Item>, String> {
-    let rows: Vec<(i64, String, Option<i64>, Option<Vec<u8>>, Option<i64>, i64)> = sqlx::query_as(
-        "SELECT t.id, t.audio_hash, t.runtime, f.fingerprint, f.duration,
-                CASE WHEN f.audio_hash IS NULL OR f.version < ?1 THEN 1 ELSE 0 END
-         FROM track t
-         JOIN media_entry me ON me.id = t.id
-         LEFT JOIN audio_fingerprint f ON f.audio_hash = t.audio_hash
-         WHERE me.library_id = ?2 AND t.audio_hash IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = me.parent_id)
-           AND (f.audio_hash IS NULL OR f.version < ?1
-                OR (f.status = 'ok' AND NOT EXISTS (
-                        SELECT 1 FROM acoustid_lookup l
-                        WHERE l.audio_hash = t.audio_hash AND l.status = 'ok'
-                          AND l.fetched_at >= datetime('now', ?3))))
-         ORDER BY me.parent_id, t.disc_number, t.track_number, t.id",
-    )
-    .bind(FINGERPRINT_VERSION)
-    .bind(library_id)
-    .bind(format!("-{LOOKUP_MAX_AGE_DAYS_BULK} days"))
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+/// The tracks a run takes — one entry per hash, album order so the sidebar
+/// line walks the library the way its grid does.
+async fn work_list(pool: &SqlitePool, library_id: &str, work: Work) -> Result<Vec<Item>, String> {
+    let which = match work {
+        Work::New => UNTRIED.to_string(),
+        Work::Again => format!(
+            "NOT {UNTRIED}
+             AND (f.status = 'unreadable'
+                  OR (f.status = 'ok' AND (l.status <> 'ok'
+                                           OR l.fetched_at < datetime('now', '-{LOOKUP_MAX_AGE_DAYS_BULK} days'))))"
+        ),
+    };
+    let rows: Vec<(i64, String, Option<i64>, Option<Vec<u8>>, Option<i64>, bool, bool)> =
+        sqlx::query_as(&format!(
+            "SELECT t.id, t.audio_hash, t.runtime, f.fingerprint, f.duration,
+                    (f.audio_hash IS NULL OR f.version < ?1 OR f.status <> 'ok'),
+                    COALESCE(l.status = 'ok', 0)
+             {LIBRARY_TRACKS} AND {which}
+             ORDER BY me.parent_id, t.disc_number, t.track_number, t.id"
+        ))
+        .bind(FINGERPRINT_VERSION)
+        .bind(library_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(rows.len());
-    for (track_id, audio_hash, runtime, fingerprint, duration, needs_print) in rows {
+    for (track_id, audio_hash, runtime, fingerprint, duration, needs_print, answered) in rows {
         if !seen.insert(audio_hash.clone()) {
             continue;
         }
-        let needs_print = needs_print == 1;
+        let needs_print = needs_print || fingerprint.is_none();
         out.push(Item {
             track_id,
             audio_hash,
             runtime,
             needs_print,
             stored: if needs_print { None } else { fingerprint.map(|f| (f, duration)) },
+            answered,
         });
     }
     Ok(out)
@@ -576,31 +705,9 @@ async fn track_byline(pool: &SqlitePool, track_id: i64) -> Option<String> {
 
 // ── Job ───────────────────────────────────────────────────────────────────
 
-/// What the guide's row shows: tracks still to fingerprint, prints still
-/// to look up, and whether the job is on.
-#[derive(Serialize)]
-pub struct FingerprintEstimate {
-    pub to_fingerprint: usize,
-    pub to_look_up: usize,
-    pub running: bool,
-}
-
-#[tauri::command]
-pub async fn acoustid_estimate(
-    state: State<'_, AppState>,
-    library_id: String,
-) -> Result<FingerprintEstimate, String> {
-    let items = work_list(&state.app_db, &library_id).await?;
-    let to_fingerprint = items.iter().filter(|i| i.needs_print).count();
-    Ok(FingerprintEstimate {
-        to_fingerprint,
-        to_look_up: items.len() - to_fingerprint,
-        running: crate::jobs::is_running(&format!("{JOB_KIND}:{library_id}")),
-    })
-}
-
-/// The guide's Start: refused when the library is offline, otherwise the
-/// same job a scan ends with (a no-op reattach when it's already running).
+/// The Metadata page's "Run fingerprinting": refused when the library is
+/// offline, otherwise the same job a scan ends with (a no-op reattach when
+/// it's already running).
 #[tauri::command]
 pub async fn acoustid_start(
     app: AppHandle,
@@ -610,71 +717,30 @@ pub async fn acoustid_start(
     if !crate::commands::library_online_metadata(&state.app_db, &library_id).await? {
         return Err("Online metadata is off for this library".to_string());
     }
-    start_job(&app, state.app_db.clone(), library_id).await?;
+    start_job(&app, state.app_db.clone(), library_id, Work::New).await?;
     Ok(())
 }
 
-/// A full scan just finished: fingerprint whatever it left unprinted.
+/// A full scan just finished: fingerprint whatever it left untried, or,
+/// when that's nothing, have another go at what failed or grew old.
 /// Fire-and-forget — the scan's caller has nothing to wait for.
 pub(crate) fn start_after_scan(app: &AppHandle, pool: SqlitePool, library_id: String) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        match crate::commands::library_online_metadata(&pool, &library_id).await {
-            Ok(true) => {
-                if let Err(e) = start_job(&app, pool, library_id).await {
-                    eprintln!("[acoustid] couldn't start after scan: {e}");
-                }
+        let started = async {
+            if !crate::commands::library_online_metadata(&pool, &library_id).await? {
+                return Ok(());
             }
-            Ok(false) => {}
-            Err(e) => eprintln!("[acoustid] {e}"),
+            if !start_job(&app, pool.clone(), library_id.clone(), Work::New).await? {
+                start_job(&app, pool, library_id, Work::Again).await?;
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(e) = started {
+            eprintln!("[acoustid] couldn't start after scan: {e}");
         }
     });
-}
-
-/// library_setting key: a matching pass the user queued to start when the
-/// fingerprint job ends (the pass gate's "Run when done"). Consumed by the
-/// job's end; dropped when the job is cancelled — they chose when.
-pub(crate) const PASS_AFTER_KEY: &str = "mb_pass_after_fingerprints";
-
-pub(crate) async fn pass_queued(pool: &SqlitePool, library_id: &str) -> Result<bool, String> {
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM library_setting WHERE library_id = ? AND key = ?")
-            .bind(library_id)
-            .bind(PASS_AFTER_KEY)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    Ok(row.is_some_and(|(v,)| v == "1"))
-}
-
-async fn set_pass_queued(pool: &SqlitePool, library_id: &str, queued: bool) -> Result<(), String> {
-    if queued {
-        sqlx::query("INSERT OR REPLACE INTO library_setting (library_id, key, value) VALUES (?, ?, '1')")
-            .bind(library_id)
-            .bind(PASS_AFTER_KEY)
-            .execute(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    } else {
-        sqlx::query("DELETE FROM library_setting WHERE library_id = ? AND key = ?")
-            .bind(library_id)
-            .bind(PASS_AFTER_KEY)
-            .execute(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-/// Queue (or unqueue) a matching pass behind the library's fingerprint
-/// job (the Metadata page shows the queued state on its Run buttons).
-#[tauri::command]
-pub async fn acoustid_queue_pass(
-    state: State<'_, AppState>,
-    library_id: String,
-    queued: bool,
-) -> Result<(), String> {
-    set_pass_queued(&state.app_db, &library_id, queued).await
 }
 
 /// Ask AcoustID again for an album's tracks whose answer is older than
@@ -788,29 +854,31 @@ pub async fn acoustid_forget_unused(state: State<'_, AppState>) -> Result<u64, S
     forget_unused(&state.app_db).await
 }
 
-/// Is the library's fingerprint job on right now? The matching pass defers
-/// an album whose prints are still owed ONLY while this is true — a job
-/// that finished, was cancelled or failed leaves the pass to go on with
-/// what it has, so nothing waits forever on a file that can't be printed.
+/// Is the library being fingerprinted right now? Work::New only — the
+/// re-check holds nothing up.
 pub(crate) fn is_running(library_id: &str) -> bool {
-    crate::jobs::is_running(&format!("{JOB_KIND}:{library_id}"))
+    crate::jobs::is_running(&Work::New.job_id(library_id))
 }
 
-/// Register and spawn the job for everything the library still owes.
+/// Register and spawn the job for everything `work` covers.
 /// Ok(false) = nothing to do; Ok(true) = running (started now or already).
-pub(crate) async fn start_job(app: &AppHandle, pool: SqlitePool, library_id: String) -> Result<bool, String> {
-    let items = work_list(&pool, &library_id).await?;
+pub(crate) async fn start_job(
+    app: &AppHandle,
+    pool: SqlitePool,
+    library_id: String,
+    work: Work,
+) -> Result<bool, String> {
+    let mut items = work_list(&pool, &library_id, work).await?;
     if items.is_empty() {
         return Ok(false);
     }
-    let total = items.len();
     let Some(job) = crate::jobs::start(
         app,
-        format!("{JOB_KIND}:{library_id}"),
-        JOB_KIND,
-        JOB_LABEL,
+        work.job_id(&library_id),
+        work.kind(),
+        work.label(),
         Some(library_id.clone()),
-        total,
+        items.len(),
     ) else {
         return Ok(true); // already running — reattach
     };
@@ -822,84 +890,110 @@ pub(crate) async fn start_job(app: &AppHandle, pool: SqlitePool, library_id: Str
         let _ = sqlx::query("UPDATE acoustid_lookup SET results_json = NULL WHERE results_json IS NOT NULL")
             .execute(&pool)
             .await;
-        let outcome = run(&pool, items, &job).await;
-        match outcome {
-            Ok(()) => {
+        let outcome = async {
+            // A scan that lands during the run brings files its own start
+            // found this job already running for — so the list is read again
+            // until it holds nothing this run hasn't been through.
+            let mut been: HashSet<String> = HashSet::new();
+            while !items.is_empty() {
+                been.extend(items.iter().map(|i| i.audio_hash.clone()));
+                run(&pool, &library_id, std::mem::take(&mut items), &job).await?;
+                if job.cancelled() {
+                    break;
+                }
                 // The prints just landed can answer open "which album is
                 // this?" cards without a request — unless a pass is on,
                 // which does the same as it reaches them.
-                if !job.cancelled() && !crate::music_mb::pass_running() {
+                if !crate::music_mb::pass_running() {
                     if let Err(e) =
                         crate::music_mb::settle_cards_by_fingerprints(&app, &pool, &library_id).await
                     {
                         eprintln!("[acoustid] settling cards: {e}");
                     }
                 }
-                let _ = app.emit("acoustid-done", serde_json::json!({ "libraryId": library_id }));
+                items = work_list(&pool, &library_id, work).await?;
+                items.retain(|i| !been.contains(&i.audio_hash));
             }
-            Err(error) => {
-                let _ = app.emit(
-                    "music-job-failed",
-                    serde_json::json!({
-                        "libraryId": library_id,
-                        "jobId": format!("{JOB_KIND}:{library_id}"),
-                        "label": JOB_TITLE,
-                        "error": error,
-                    }),
-                );
-                let _ = app.emit("acoustid-done", serde_json::json!({ "libraryId": library_id }));
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(error) = outcome {
+            let _ = app.emit(
+                "music-job-failed",
+                serde_json::json!({
+                    "libraryId": library_id,
+                    "jobId": work.job_id(&library_id),
+                    "label": work.title(),
+                    "error": error,
+                }),
+            );
+        }
+        // Cancelled: a pass queued behind it is dropped with it — they chose
+        // to decide when. A job that failed leaves the pass queued; it's
+        // still waiting for the rest.
+        if work == Work::New && job.cancelled() {
+            if let Err(e) = crate::pass_gate::set_queued(&pool, &library_id, false).await {
+                eprintln!("[acoustid] {e}");
             }
         }
-        // The pass queued behind this job (the gate's "Run when done"):
-        // started now that the prints are in — or not at all when the job
-        // was cancelled, since then the person chose to decide when. The
-        // job leaves the registry first, so the pass sees it as finished
-        // and defers nothing.
-        let queued = pass_queued(&pool, &library_id).await.unwrap_or(false);
-        let cancelled = job.cancelled();
+        // Off the registry first, so whoever asks next sees it finished.
         job.finish();
-        if queued {
-            let _ = set_pass_queued(&pool, &library_id, false).await;
-            if !cancelled
-                && crate::commands::library_online_metadata(&pool, &library_id)
-                    .await
-                    .unwrap_or(false)
-            {
-                crate::music_mb::spawn_enrich(app.clone(), library_id.clone());
-            }
-        }
+        let _ = app.emit("acoustid-done", serde_json::json!({ "libraryId": library_id }));
+        crate::pass_gate::check_queued();
     });
     Ok(true)
 }
 
-/// A decode in flight for the next item, or the stored print when only
-/// the lookup is owed. None = the file is gone (skipped, nothing recorded).
-type Decode = Option<tauri::async_runtime::JoinHandle<Result<Print, String>>>;
+/// An item's first stage, under way.
+enum Decode {
+    /// Nothing to decode: the print is stored and only the lookup is owed.
+    Stored,
+    Running(tauri::async_runtime::JoinHandle<Result<Print, PrintError>>),
+    /// The file is in none of the library's folders.
+    Missing,
+}
 
 async fn prepare(pool: &SqlitePool, item: Item) -> (Item, Decode) {
     if !item.needs_print {
-        return (item, None);
+        return (item, Decode::Stored);
     }
-    let Some(abs) = crate::music_player::fresh_track_path(pool, item.track_id).await else {
-        return (item, None);
+    let decode = match crate::music_player::fresh_track_path(pool, item.track_id).await {
+        // (A server library's track has no file here to decode.)
+        Some(abs) if !crate::remote::is_locator(&abs) => {
+            Decode::Running(tauri::async_runtime::spawn_blocking(move || {
+                compute_fingerprint(Path::new(&abs), PRINT_SECONDS)
+            }))
+        }
+        _ => Decode::Missing,
     };
-    // A server library's track has no file here to decode.
-    if crate::remote::is_locator(&abs) {
-        return (item, None);
-    }
-    let handle = tauri::async_runtime::spawn_blocking(move || {
-        compute_fingerprint(Path::new(&abs), PRINT_SECONDS)
-    });
-    (item, Some(handle))
+    (item, decode)
+}
+
+/// The library folder that can't be reached right now, if one can't — asked
+/// when a file couldn't be read, to tell a lost file from a lost drive.
+async fn folder_out_of_reach(pool: &SqlitePool, library_id: &str) -> Result<Option<String>, String> {
+    let bases = crate::music_edit::library_bases(pool, library_id).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::music::unreachable_folder(&bases).map(|p| p.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// How many lookups in a row may fail on the service before the job gives
-/// up (the next scan or Start retries them).
+/// up. Those it asked count as tried; the pass re-asks them for the albums
+/// it decides on, and so does the next scan's re-check.
 const MAX_TRANSIENT_STREAK: u32 = 5;
 
 /// The walk: decode → store → look up → store, with the next decode started
-/// before the lookup so the disk works while the request clock runs.
-async fn run(pool: &SqlitePool, items: Vec<Item>, job: &crate::jobs::JobHandle) -> Result<(), String> {
+/// before the lookup so the disk works while the request clock runs. Every
+/// item it gets to ends up tried, whatever came of it.
+async fn run(
+    pool: &SqlitePool,
+    library_id: &str,
+    items: Vec<Item>,
+    job: &crate::jobs::JobHandle,
+) -> Result<(), String> {
     let client = acoustid_client()?;
     let total = items.len();
     let mut done = 0usize;
@@ -916,22 +1010,38 @@ async fn run(pool: &SqlitePool, items: Vec<Item>, job: &crate::jobs::JobHandle) 
         let byline = track_byline(pool, item.track_id).await;
         job.progress(done, total, byline.clone());
         // The print to look up, once this item's stage 1 is settled.
-        let decoded = match decode {
-            Some(handle) => Some(handle.await),
-            None => None,
+        let decoded: Option<Result<Print, PrintError>> = match decode {
+            Decode::Stored => None,
+            Decode::Missing => Some(Err(PrintError::Unreadable("the file is gone".to_string()))),
+            Decode::Running(handle) => Some(match handle.await {
+                Ok(result) => result,
+                // A file the decoder can't survive is that file's problem.
+                Err(tauri::Error::JoinError(e)) if e.is_panic() => {
+                    Err(PrintError::Undecodable("the decoder crashed on it".to_string()))
+                }
+                Err(e) => return Err(format!("fingerprint task failed: {e}")),
+            }),
         };
         let print: Option<(String, i64)> = match decoded {
-            Some(Ok(Ok(p))) => {
+            Some(Ok(p)) => {
                 let duration = p.duration.or(item.runtime).unwrap_or(0);
-                store_print(pool, &item.audio_hash, Some(&p), item.runtime).await?;
+                store_print(pool, &item.audio_hash, &p, item.runtime).await?;
                 Some((base64_url(&p.bytes), duration))
             }
-            Some(Ok(Err(e))) => {
-                eprintln!("[acoustid] {}: {e}", item.audio_hash);
-                store_print(pool, &item.audio_hash, None, item.runtime).await?;
+            Some(Err(e)) => {
+                if matches!(e, PrintError::Unreadable(_)) {
+                    // One file gone is one file. The whole folder gone is a
+                    // drive that isn't there: stop, with the rest untried.
+                    if let Some(folder) = folder_out_of_reach(pool, library_id).await? {
+                        return Err(format!(
+                            "Can't reach {folder}. Check that the drive or network share is connected, then run fingerprinting again."
+                        ));
+                    }
+                }
+                eprintln!("[acoustid] {}: {}", item.audio_hash, e.message());
+                store_no_print(pool, &item.audio_hash, &e).await?;
                 None
             }
-            Some(Err(e)) => return Err(format!("fingerprint task failed: {e}")),
             None => item
                 .stored
                 .as_ref()
@@ -946,10 +1056,16 @@ async fn run(pool: &SqlitePool, items: Vec<Item>, job: &crate::jobs::JobHandle) 
             match lookup(&client, &fingerprint, duration).await {
                 Ok(results) => {
                     store_lookup(pool, &item.audio_hash, &results).await?;
+                    if !item.answered && results.iter().any(|r| !r.recordings.is_empty()) {
+                        unhear_albums(pool, &item.audio_hash).await?;
+                    }
                     transient_streak = 0;
                 }
                 Err(e) => {
-                    store_lookup_error(pool, &item.audio_hash, e.message()).await?;
+                    // An old answer outlives a failed re-ask.
+                    if !item.answered {
+                        store_lookup_error(pool, &item.audio_hash, e.message()).await?;
+                    }
                     match e {
                         LookupError::Item(_) => {}
                         LookupError::Transient(m) => {
@@ -993,7 +1109,7 @@ pub(crate) struct GroupSupport {
 pub(crate) struct AlbumEvidence {
     /// Tracks the job can print (they carry an audio hash).
     pub printable: usize,
-    /// Of those, tracks whose print or lookup the job still owes.
+    /// Of those, tracks the job hasn't tried yet.
     pub waiting: usize,
     /// Tracks AcoustID returned at least one recording for.
     pub identified: usize,
@@ -1139,17 +1255,14 @@ async fn voting_recordings(pool: &SqlitePool, audio_hash: &str) -> Result<Vec<(S
 
 /// Everything the fingerprints say about an album (every release of it).
 pub(crate) async fn album_evidence(pool: &SqlitePool, album_id: i64) -> Result<AlbumEvidence, String> {
-    let tracks: Vec<(i64, String, i64)> = sqlx::query_as(
-        "SELECT t.id, t.audio_hash,
-                CASE WHEN f.audio_hash IS NULL OR f.version < ?1 THEN 1
-                     WHEN f.status = 'ok' AND l.audio_hash IS NULL THEN 1
-                     ELSE 0 END
+    let tracks: Vec<(i64, String, bool)> = sqlx::query_as(&format!(
+        "SELECT t.id, t.audio_hash, {UNTRIED}
          FROM track t
          JOIN media_entry me ON me.id = t.id
          LEFT JOIN audio_fingerprint f ON f.audio_hash = t.audio_hash
          LEFT JOIN acoustid_lookup l ON l.audio_hash = t.audio_hash
-         WHERE me.parent_id = ?2 AND t.audio_hash IS NOT NULL",
-    )
+         WHERE me.parent_id = ?2 AND t.audio_hash IS NOT NULL"
+    ))
     .bind(FINGERPRINT_VERSION)
     .bind(album_id)
     .fetch_all(pool)
@@ -1157,7 +1270,7 @@ pub(crate) async fn album_evidence(pool: &SqlitePool, album_id: i64) -> Result<A
     .map_err(|e| e.to_string())?;
     let mut ev = AlbumEvidence { printable: tracks.len(), ..Default::default() };
     for (track_id, hash, waiting) in tracks {
-        if waiting == 1 {
+        if waiting {
             ev.waiting += 1;
             continue;
         }
@@ -1191,8 +1304,162 @@ pub(crate) async fn album_evidence(pool: &SqlitePool, album_id: i64) -> Result<A
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::music::tests::names_library;
+
+    /// An album of the test library 'lib1' with one track per audio hash.
+    pub(crate) async fn album_of(pool: &SqlitePool, title: &str, hashes: &[&str]) -> i64 {
+        async fn entry(pool: &SqlitePool, parent: Option<i64>, kind: &str) -> i64 {
+            sqlx::query(
+                "INSERT INTO media_entry (library_id, parent_id, entry_type_id)
+                 VALUES ('lib1', ?, (SELECT id FROM media_entry_type WHERE name = ?))",
+            )
+            .bind(parent)
+            .bind(kind)
+            .execute(pool)
+            .await
+            .unwrap()
+            .last_insert_rowid()
+        }
+        let album = entry(pool, None, "album").await;
+        sqlx::query("INSERT INTO album (id, title, folder_path) VALUES (?, ?, ?)")
+            .bind(album)
+            .bind(title)
+            .bind(title)
+            .execute(pool)
+            .await
+            .unwrap();
+        for (i, hash) in hashes.iter().enumerate() {
+            let track = entry(pool, Some(album), "track").await;
+            sqlx::query("INSERT INTO track (id, title, file_path, track_number, audio_hash) VALUES (?, ?, ?, ?, ?)")
+                .bind(track)
+                .bind(format!("Track {}", i + 1))
+                .bind(format!("{title}/{}.flac", i + 1))
+                .bind(i as i64 + 1)
+                .bind(hash)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        album
+    }
+
+    /// AcoustID's answer naming one recording.
+    fn named(recording: &str) -> Vec<LookupResult> {
+        vec![LookupResult {
+            id: "ac".to_string(),
+            score: 0.9,
+            recordings: vec![LookupRecording {
+                id: recording.to_string(),
+                title: None,
+                duration: None,
+                artists: Vec::new(),
+                releasegroups: Vec::new(),
+            }],
+        }]
+    }
+
+    async fn hashes(pool: &SqlitePool, work: Work) -> Vec<String> {
+        work_list(pool, "lib1", work).await.unwrap().into_iter().map(|i| i.audio_hash).collect()
+    }
+
+    /// Every track counts as done once it has been tried, whatever came of
+    /// it — a file that can't be printed must not hold the matching pass up.
+    #[tokio::test]
+    async fn a_track_is_left_until_it_has_been_tried() {
+        let (dir, pool) = names_library("tried").await;
+        let all = ["answered", "refused", "old", "silent", "lost", "print-only", "outdated", "new", "new"];
+        let album = album_of(&pool, "A", &all).await;
+        // A sound and another library's track are nobody's to fingerprint here.
+        let sounds = album_of(&pool, "Sounds", &["rain"]).await;
+        sqlx::query("INSERT INTO sound_album (album_id) VALUES (?)").bind(sounds).execute(&pool).await.unwrap();
+
+        // Nothing tried: one per distinct audio.
+        assert_eq!(tracks_left(&pool, "lib1").await.unwrap(), 8);
+        assert_eq!(hashes(&pool, Work::New).await.len(), 8);
+        assert!(hashes(&pool, Work::Again).await.is_empty());
+        assert_eq!(album_evidence(&pool, album).await.unwrap().waiting, 9);
+
+        let print = Print { bytes: vec![1, 2, 3], duration: Some(100) };
+        for h in ["answered", "refused", "old", "print-only", "outdated"] {
+            store_print(&pool, h, &print, None).await.unwrap();
+        }
+        store_lookup(&pool, "answered", &named("r1")).await.unwrap();
+        store_lookup_error(&pool, "refused", "AcoustID error 3").await.unwrap();
+        store_lookup(&pool, "old", &named("r2")).await.unwrap();
+        store_lookup(&pool, "outdated", &named("r3")).await.unwrap();
+        store_no_print(&pool, "silent", &PrintError::Undecodable(String::new())).await.unwrap();
+        store_no_print(&pool, "lost", &PrintError::Unreadable(String::new())).await.unwrap();
+        sqlx::query("UPDATE acoustid_lookup SET fetched_at = datetime('now', '-200 days') WHERE audio_hash = 'old'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE audio_fingerprint SET version = version - 1 WHERE audio_hash = 'outdated'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Left: a print AcoustID was never asked about, one by an older
+        // version, and the file never touched.
+        assert_eq!(hashes(&pool, Work::New).await, ["print-only", "outdated", "new"]);
+        assert_eq!(tracks_left(&pool, "lib1").await.unwrap(), 3);
+        assert_eq!(album_evidence(&pool, album).await.unwrap().waiting, 4, "both copies of the new one");
+        // Worth another go, but nothing waits for them. The file that holds
+        // no audio is settled.
+        assert_eq!(hashes(&pool, Work::Again).await, ["refused", "old", "lost"]);
+
+        let again = work_list(&pool, "lib1", Work::Again).await.unwrap();
+        let of = |h: &str| again.iter().find(|i| i.audio_hash == h).unwrap();
+        assert!(of("lost").needs_print && of("lost").stored.is_none(), "read again from the file");
+        assert!(!of("refused").needs_print && of("refused").stored.is_some(), "only asked again");
+        assert!(of("old").answered && !of("refused").answered);
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pass marks an album once it has heard its prints. A track named
+    /// only later takes the mark off its albums, and off no others.
+    #[tokio::test]
+    async fn a_first_answer_reopens_the_album() {
+        let (dir, pool) = names_library("reopen").await;
+        let a = album_of(&pool, "A", &["x", "y"]).await;
+        let b = album_of(&pool, "B", &["z"]).await;
+        let copy = album_of(&pool, "Copy", &["x"]).await;
+        for id in [a, b, copy] {
+            sqlx::query("INSERT INTO mb_derive_exhausted (entity_id, evidence_key) VALUES (?, ?), (?, 'other')")
+                .bind(id)
+                .bind(HEARD_KEY)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        unhear_albums(&pool, "x").await.unwrap();
+        let left: Vec<(i64, String)> =
+            sqlx::query_as("SELECT entity_id, evidence_key FROM mb_derive_exhausted ORDER BY entity_id, evidence_key")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let other = |id: i64| (id, "other".to_string());
+        assert_eq!(left, [other(a), (b, HEARD_KEY.to_string()), other(b), other(copy)]);
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_file_is_told_from_one_without_audio() {
+        let dir = std::env::temp_dir().join(format!("wr-print-errors-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gone = compute_fingerprint(&dir.join("gone.flac"), PRINT_SECONDS);
+        assert!(matches!(gone, Err(PrintError::Unreadable(_))));
+        let text = dir.join("text.flac");
+        std::fs::write(&text, "not a song").unwrap();
+        assert!(matches!(compute_fingerprint(&text, PRINT_SECONDS), Err(PrintError::Undecodable(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// fpcalc as Picard installs it — the reference implementation. The
     /// test skips without it or without the dev library.

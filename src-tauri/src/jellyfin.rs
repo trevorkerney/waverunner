@@ -50,6 +50,52 @@ pub struct PublicInfo {
     pub id: Option<String>,
 }
 
+/// The version of the waverunner plugin's addresses this app speaks. A
+/// plugin that says another number changed what an address means, so
+/// nothing of it is used until this app knows that version.
+pub const PLUGIN_API_VERSION: i64 = 1;
+/// The plugin's name for its release groups (see `PluginInfo::features`).
+pub const PLUGIN_RELEASE_GROUPS: &str = "release-groups";
+
+/// What the waverunner plugin says about itself to the signed-in account.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct PluginInfo {
+    pub version: String,
+    pub api_version: i64,
+    /// The names of what this plugin can do; a part of it is used only
+    /// when its name is listed.
+    pub features: Vec<String>,
+    /// The account may change what the plugin holds about the library (it
+    /// is an administrator).
+    pub can_edit: bool,
+}
+
+impl PluginInfo {
+    /// Does this plugin offer `feature`, in a form this app speaks?
+    pub fn offers(&self, feature: &str) -> bool {
+        self.api_version == PLUGIN_API_VERSION && self.features.iter().any(|f| f == feature)
+    }
+}
+
+/// Albums the plugin holds as releases of one album.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ReleaseGroup {
+    pub id: String,
+    pub albums: Vec<ReleaseGroupAlbum>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ReleaseGroupAlbum {
+    /// The album's id on the server.
+    pub item_id: String,
+    pub name: Option<String>,
+    /// The server has no such album right now; the group still remembers it.
+    pub missing: bool,
+}
+
 /// What a successful sign-in returns.
 #[derive(Debug, Clone)]
 pub struct SignedIn {
@@ -1078,6 +1124,78 @@ impl Client {
             reqwest::Method::DELETE,
             "/Videos/ActiveEncodings",
             &[("deviceId", self.device_id.clone()), ("playSessionId", play_session.to_string())],
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    // -- The waverunner plugin (the jellyfin-plugin-waverunner repo): what
+    // this app knows about a library and Jellyfin has no place for, kept
+    // on the server beside Jellyfin's own API. It is optional: a server
+    // without it answers its addresses with "not found".
+
+    /// Is the plugin installed, and what can it do for this account?
+    /// Ok(None) = this server doesn't have it.
+    pub async fn plugin_info(&self) -> Result<Option<PluginInfo>, String> {
+        let resp = self
+            .http
+            .get(format!("{}/Waverunner/Info", self.base))
+            .header(reqwest::header::AUTHORIZATION, auth_header(&self.device_id, Some(&self.token)))
+            .send()
+            .await
+            .map_err(|e| unreachable(&self.base, &e))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(format!("{} no longer accepts this sign-in. Open Servers and sign in again.", self.host()));
+        }
+        if !status.is_success() {
+            return Err(format!("{} answered with an error ({}).", self.host(), status.as_u16()));
+        }
+        resp.json::<PluginInfo>()
+            .await
+            .map(Some)
+            .map_err(|e| format!("{} sent something this app can't read ({e}).", self.host()))
+    }
+
+    /// Every release group on the server: albums linked as releases of one
+    /// album.
+    pub async fn release_groups(&self) -> Result<Vec<ReleaseGroup>, String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct List {
+            #[serde(default)]
+            groups: Vec<ReleaseGroup>,
+        }
+        Ok(self.get_json::<List>("/Waverunner/ReleaseGroups", &[]).await?.groups)
+    }
+
+    /// Link albums (by their ids on the server) as releases of one album.
+    /// Groups any of them were already in are folded together. Only an
+    /// administrator may.
+    pub async fn link_release_group(&self, album_ids: &[String]) -> Result<ReleaseGroup, String> {
+        self.send(
+            reqwest::Method::POST,
+            "/Waverunner/ReleaseGroups",
+            &[],
+            Some(&serde_json::json!({ "AlbumIds": album_ids })),
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|e| format!("{} sent something this app can't read ({e}).", self.host()))
+    }
+
+    /// End a release group: its albums stand alone again. Only an
+    /// administrator may.
+    pub async fn dissolve_release_group(&self, group_id: &str) -> Result<(), String> {
+        self.send(
+            reqwest::Method::DELETE,
+            &format!("/Waverunner/ReleaseGroups/{}", utf8_percent_encode(group_id, NON_ALPHANUMERIC)),
+            &[],
             None,
         )
         .await

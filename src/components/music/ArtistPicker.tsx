@@ -24,6 +24,9 @@ export interface ArtistChoice {
  *  typed that doesn't exist yet. Nothing is created until the split runs. */
 export interface PickedArtist {
   name: string;
+  /** The name an existing credit carries — not always the artist's own
+   *  ("Kanye West" on Ye's page). Picking an artist drops it. */
+  creditedAs?: string;
   /** Absent for a not-yet-created artist. */
   id?: number;
   image?: string | null;

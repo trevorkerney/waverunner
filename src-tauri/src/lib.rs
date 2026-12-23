@@ -25,12 +25,14 @@ mod music_quality;
 mod music_shape;
 mod music_tagwrite;
 mod notes;
+mod pass_gate;
 mod player;
 mod quality;
 mod remote;
 mod remote_video;
 mod rt;
 mod subsonic;
+mod tag_file;
 mod tag_fields;
 mod tmdb;
 mod waveform;
@@ -115,6 +117,8 @@ pub fn run() {
 
             // MusicBrainz "busy" beacon target (mb-busy events from retries).
             music_mb::set_mb_app(app.handle().clone());
+            // A queued pass whose last step was done as the app closed.
+            pass_gate::check_queued();
 
             // Discord Rich Presence worker (transmits only while the Settings
             // toggle is on; set_setting flips it live).
@@ -226,6 +230,11 @@ pub fn run() {
             remote::library_server_views,
             remote::set_library_server_views,
             remote::refresh_server_playlists,
+            remote::server_plugin_ask,
+            remote::server_plugin_state,
+            remote::server_plugin_check,
+            remote::server_link_releases,
+            remote::server_unlink_releases,
             commands::cancel_library_creation,
             commands::get_running_scans,
             commands::delete_library,
@@ -353,6 +362,9 @@ pub fn run() {
             music_edit::get_tier_matrix,
             music_tagwrite::get_tag_write_plan,
             music_tagwrite::apply_tag_write,
+            music_tagwrite::get_unwritten_fields,
+            music_tagwrite::get_listed_write_plan,
+            music_tagwrite::start_tag_write,
             music::get_music_counts,
             music::get_recent_music_plays,
             music::get_music_tracks,
@@ -368,7 +380,6 @@ pub fn run() {
             music_edit::search_track_artist_options,
             music_edit::search_album_options,
             music_edit::split_artist,
-            music_edit::search_artist_options,
             music_edit::apply_track_edits,
             music_edit::reset_track_fields,
             music_edit::get_album_edit,
@@ -394,6 +405,8 @@ pub fn run() {
             commands::set_library_setup_stage,
             commands::complete_library_setup,
             commands::get_entry_library,
+            pass_gate::music_pass_steps,
+            pass_gate::music_queue_pass,
             music_mb::music_match_begin,
             music_mb::music_match_skip,
             music_mb::music_match_state,
@@ -425,7 +438,6 @@ pub fn run() {
             music_mb::get_artist_personas,
             music_mb::set_artist_persona,
             music_mb::unset_artist_persona,
-            music::get_unlinked_credits,
             music_mb::mb_status,
             music_mb::mb_artist_unmatched_albums,
             music_mb::mb_search_entity,
@@ -456,9 +468,7 @@ pub fn run() {
             music_player::music_track_started,
             waveform::get_track_waveform,
             waveform::waveform_preload_start,
-            acoustid::acoustid_estimate,
             acoustid::acoustid_start,
-            acoustid::acoustid_queue_pass,
             acoustid::acoustid_storage,
             acoustid::acoustid_forget_unused,
             music_art::artist_images_start,

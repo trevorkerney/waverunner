@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { toast } from "@/lib/toast";
@@ -6,7 +6,7 @@ import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle } from "..
 import { Input } from "../ui/input";
 import { Spinner } from "../ui/spinner";
 import { FadeIn, SkeletonRows, useSkeletonDelay } from "../ui/skeleton";
-import { Search, Music2, Sparkles } from "lucide-react";
+import { Search, Music2 } from "lucide-react";
 import { MATCH_LOCK_TITLE, useMatchLock } from "@/hooks/libraryRuns";
 
 /** An existing artist page, as a link target. */
@@ -17,19 +17,15 @@ interface ArtistChoice {
   release_count: number;
 }
 
-/** Search-and-pick over the library's artists. `suggested` (a lookalike the
- *  scanner spotted) leads the empty-query list so the likely answer is one
- *  click. */
+/** Search-and-pick over the library's artists. */
 function ArtistPicker({
   libraryId,
   excludeArtistId,
-  suggested,
   applying,
   onPick,
 }: {
   libraryId: string;
-  excludeArtistId: number | null;
-  suggested: { id: number; name: string } | null;
+  excludeArtistId: number;
   applying: number | null;
   onPick: (target: ArtistChoice) => void;
 }) {
@@ -63,7 +59,7 @@ function ArtistPicker({
     }, 150);
   };
 
-  const row = (o: ArtistChoice, i: number, badge?: string) => (
+  const row = (o: ArtistChoice, i: number) => (
     <button
       key={o.id}
       type="button"
@@ -92,12 +88,6 @@ function ArtistPicker({
           {o.release_count} {o.release_count === 1 ? "release" : "releases"}
         </span>
       </span>
-      {badge && (
-        <span className="flex shrink-0 items-center gap-1 text-[11px] text-primary">
-          <Sparkles size={11} />
-          {badge}
-        </span>
-      )}
       {applying === o.id && <Spinner className="size-3.5 shrink-0" />}
     </button>
   );
@@ -120,9 +110,6 @@ function ArtistPicker({
         className="h-8 shrink-0 text-sm"
       />
       <div className="overflow-hidden rounded-md border">
-        {query.trim().length < 1 && suggested && (
-          <SuggestedRow libraryId={libraryId} suggested={suggested} render={row} />
-        )}
         {pending ? (
           showSkeleton ? <SkeletonRows rows={5} avatar /> : null
         ) : (
@@ -131,53 +118,12 @@ function ArtistPicker({
         {list.length === 0 && !pending && (
           <p className="flex items-center gap-1.5 px-2 py-1.5 text-[11px] text-muted-foreground">
             <Search size={12} />
-            {query.trim().length < 1
-              ? suggested
-                ? "Or type to search other artists"
-                : "Type to search existing artists"
-              : "No matching artists"}
+            {query.trim().length < 1 ? "Type to search existing artists" : "No matching artists"}
           </p>
         )}
       </div>
     </>
   );
-}
-
-/** The lookalike suggestion as a full picker row (fetched by name so it
- *  carries the same image/count the search rows do). */
-function SuggestedRow({
-  libraryId,
-  suggested,
-  render,
-}: {
-  libraryId: string;
-  suggested: { id: number; name: string };
-  render: (o: ArtistChoice, i: number, badge?: string) => React.ReactNode;
-}) {
-  const [choice, setChoice] = useState<ArtistChoice>({
-    id: suggested.id,
-    name: suggested.name,
-    image: null,
-    release_count: 0,
-  });
-  useEffect(() => {
-    let alive = true;
-    invoke<ArtistChoice[]>("search_credit_link_choices", {
-      libraryId,
-      query: suggested.name,
-      limit: 8,
-      excludeArtistId: null,
-    })
-      .then((rows) => {
-        const hit = rows.find((r) => r.id === suggested.id);
-        if (alive && hit) setChoice(hit);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [libraryId, suggested.id, suggested.name]);
-  return <>{render(choice, 0, "looks alike")}</>;
 }
 
 /** "This name is really the same artist as…": a merge. The name becomes an
@@ -190,18 +136,15 @@ export function LinkArtistDialog({
   libraryId,
   sourceName,
   sourceArtistId,
-  suggested = null,
   onOpenChange,
   onDone,
   queue,
 }: {
   libraryId: string;
   sourceName: string;
-  /** The name's own page, when it has one — excluded from the search so it
-   *  can't be merged into itself. */
-  sourceArtistId: number | null;
-  /** A lookalike page the scanner spotted — leads the list. */
-  suggested?: { id: number; name: string } | null;
+  /** The page being merged — excluded from the search so it can't be merged
+   *  into itself. */
+  sourceArtistId: number;
   onOpenChange: (open: boolean) => void;
   onDone: () => void;
   /** Given (the metadata page), a pick hands the write to the host's apply
@@ -214,7 +157,12 @@ export function LinkArtistDialog({
 
   const linkSame = async (target: ArtistChoice) => {
     const run = () =>
-      invoke<void>("link_credit_name", { libraryId, name: sourceName, targetArtistId: target.id });
+      invoke<void>("link_credit_name", {
+        libraryId,
+        name: sourceName,
+        artistId: sourceArtistId,
+        targetArtistId: target.id,
+      });
     if (queue) {
       // Queued (metadata page): hand the write over and close now — the
       // queue banner is the feedback, the drain refresh brings the result.
@@ -251,7 +199,6 @@ export function LinkArtistDialog({
           <ArtistPicker
             libraryId={libraryId}
             excludeArtistId={sourceArtistId}
-            suggested={suggested}
             applying={applying}
             onPick={linkSame}
           />

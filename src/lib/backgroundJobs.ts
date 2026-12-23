@@ -7,7 +7,8 @@ import { listen } from "@tauri-apps/api/event";
 export interface BackgroundJob {
   id: string;
   /** "waveform-preload" | "mb-prefetch-groups" | "mb-prefetch-releases" |
-   *  "acoustid-fingerprint" | "combine" | "release-match" … */
+   *  "acoustid-fingerprint" | "acoustid-recheck" | "combine" |
+   *  "release-match" … */
   kind: string;
   /** Sidebar line: "preloading waveforms". */
   label: string;

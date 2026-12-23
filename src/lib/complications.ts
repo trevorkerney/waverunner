@@ -265,6 +265,7 @@ export function viewCacheKey(view: ViewSpec): string {
     case "tracks":             return `${view.libraryId}:tracks`;
     case "loose-tracks":       return `${view.libraryId}:loose`;
     case "music-issues":       return `${view.libraryId}:music-issues`;
+    case "combines":           return `${view.libraryId}:combines`;
     case "metadata":           return `${view.libraryId}:metadata`;
   }
 }
@@ -298,6 +299,7 @@ export function scopeKeyFor(view: ViewSpec, parentId: number | null): string | n
     case "tracks":
     case "loose-tracks":
     case "music-issues":
+    case "combines":
     case "metadata":
       return null;
   }

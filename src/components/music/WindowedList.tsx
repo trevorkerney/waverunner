@@ -9,8 +9,8 @@ import { useGridWindow } from "@/hooks/useGridWindow";
  *
  *  One element per item: the window measures each child as a row, so
  *  `renderRow` must return exactly one element (wrap multi-part rows in a
- *  div). Rows above and below the slice are stood in for by padding on
- *  the container, so the scrollbar sees the full height. `renderRow` gets
+ *  div). Rows above and below the slice are stood in for by two spacers
+ *  in the container (`window-pad`), so the scrollbar sees the full height. `renderRow` gets
  *  the item's index in the FULL list (first-row styling). The scroller is
  *  found by the hook (the nearest scrolling ancestor). */
 export function WindowedList<T>({
@@ -39,7 +39,7 @@ export function WindowedList<T>({
     resetKey,
   });
   return (
-    <div ref={ref} className={className} style={{ paddingTop: win.padTop, paddingBottom: win.padBottom }}>
+    <div ref={ref} className={`window-pad ${className ?? ""}`} style={win.padStyle}>
       {items.slice(win.start, win.end).map((item, j) => (
         <Fragment key={keyOf(item)}>{renderRow(item, win.start + j)}</Fragment>
       ))}

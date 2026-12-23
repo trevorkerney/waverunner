@@ -15,20 +15,18 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { ServerKindBadge } from "@/components/ServerKindBadge";
 import { ServerViewChecklist, UnavailableViewRows } from "@/components/ServerViews";
 import { isCreatingLibrary, useLibraryRuns } from "@/hooks/libraryRuns";
-import { serverKindLabel, suggestedLibraryName } from "@/lib/servers";
+import { suggestedLibraryName } from "@/lib/servers";
 import { toast } from "@/lib/toast";
-import type { ServerSummary, ServerView } from "@/types";
+import type { ServerPluginSeen, ServerSummary, ServerView } from "@/types";
 
 /** Media servers are saved on their own, apart from libraries: add one
  *  here (Jellyfin, or a Subsonic-type server such as Navidrome), then make
  *  libraries from what it holds — from the "set up libraries" screen that
  *  follows an add, or from Create library. One server can feed several
  *  libraries; a library never spans servers. */
-
-const NAME_BADGE =
-  "shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground";
 
 /** The sign-in box: add a server (`server` null) or sign in again to a
  *  saved one. The kind of server is worked out from the address, not asked.
@@ -360,6 +358,17 @@ function ServerSetupDialog({
   );
 }
 
+/** A Jellyfin server's row: what it said about the waverunner plugin. */
+function pluginLine(seen: ServerPluginSeen | "none" | "unknown" | undefined): string {
+  if (seen === undefined) return "Asking about the waverunner plugin…";
+  if (seen === "unknown") return "Couldn't ask about the waverunner plugin.";
+  if (seen === "none") return "Doesn't have the waverunner plugin.";
+  const has = `Has the waverunner plugin, version ${seen.version}.`;
+  if (seen.fit === "newer") return `${has} It is made for a newer waverunner: update the app to use it.`;
+  if (seen.fit === "older") return `${has} This app needs a newer one: update the plugin to use it.`;
+  return has;
+}
+
 export function ServersDialog({
   open,
   onOpenChange,
@@ -389,6 +398,11 @@ export function ServersDialog({
   const [removeTarget, setRemoveTarget] = useState<ServerSummary | null>(null);
   const [removeText, setRemoveText] = useState("");
   const [removing, setRemoving] = useState(false);
+  // What each Jellyfin server said about the waverunner plugin; no entry =
+  // not answered yet.
+  const [plugins, setPlugins] = useState<Record<string, ServerPluginSeen | "none" | "unknown">>({});
+  const askedRef = useRef<Set<string>>(new Set());
+  const askGen = useRef(0);
 
   const reload = useCallback(async () => {
     try {
@@ -406,8 +420,34 @@ export function ServersDialog({
     if (!open) return;
     setServers(null);
     setError(null);
+    setPlugins({});
+    askedRef.current.clear();
+    askGen.current += 1;
     void reload();
   }, [open, reload]);
+
+  // Each Jellyfin server is asked, while the dialog is open, whether it has
+  // the waverunner plugin — the plugin can be installed, updated or removed
+  // at any time, so the row says what the server says NOW (and the answer
+  // is kept for the server's libraries, which otherwise hear it at their
+  // next refresh). Asked once per open, and again after a sign-in.
+  useEffect(() => {
+    if (!open || !servers) return;
+    // An answer belongs to the open it was asked in (askGen), not to this
+    // run of the effect: the list reloads while answers are on their way.
+    const gen = askGen.current;
+    for (const s of servers) {
+      if (s.kind !== "jellyfin" || !s.signed_in || askedRef.current.has(s.id)) continue;
+      askedRef.current.add(s.id);
+      invoke<ServerPluginSeen | null>("server_plugin_ask", { serverId: s.id })
+        .then((seen) => {
+          if (askGen.current === gen) setPlugins((prev) => ({ ...prev, [s.id]: seen ?? "none" }));
+        })
+        .catch(() => {
+          if (askGen.current === gen) setPlugins((prev) => ({ ...prev, [s.id]: "unknown" }));
+        });
+    }
+  }, [open, servers]);
 
   // The boxes over this one go when it does. As an effect, not in the
   // handlers: a box over this one must leave the modal stack AFTER this one
@@ -429,6 +469,14 @@ export function ServersDialog({
 
   function signedIn(saved: ServerSummary) {
     const added = signIn?.server == null;
+    // A new sign-in may be another account (an administrator or not): its
+    // server is asked about the plugin again.
+    askedRef.current.delete(saved.id);
+    setPlugins((prev) => {
+      const next = { ...prev };
+      delete next[saved.id];
+      return next;
+    });
     void reload();
     // A new server goes straight on to what to make from it. One that was
     // here already (added again, or signed in to again) returns to the list.
@@ -525,7 +573,16 @@ export function ServersDialog({
                     <span className="min-w-0 truncate text-sm font-medium" title={s.name}>
                       {s.name}
                     </span>
-                    <span className={NAME_BADGE}>{serverKindLabel(s.kind)}</span>
+                    {/* The stored answer until the server has said (or when
+                        it couldn't be asked); what it says now after that. */}
+                    <ServerKindBadge
+                      kind={s.kind}
+                      plugin={
+                        plugins[s.id] === undefined || plugins[s.id] === "unknown"
+                          ? s.plugin
+                          : plugins[s.id] !== "none"
+                      }
+                    />
                     <span className="flex-1" />
                     <button
                       onClick={() => { setRemoveText(""); setRemoveTarget(s); }}
@@ -548,6 +605,12 @@ export function ServersDialog({
                       ? `Libraries here: ${s.libraries.map((l) => `“${l.name}”`).join(", ")}`
                       : "No libraries made from it yet."}
                   </p>
+                  {/* Jellyfin only (the plugin is a Jellyfin plugin). The
+                      line is there from the start, so the answer arriving
+                      doesn't push the rows below it down. */}
+                  {s.kind === "jellyfin" && s.signed_in && (
+                    <p className="text-xs text-muted-foreground">{pluginLine(plugins[s.id])}</p>
+                  )}
                   {!s.signed_in && (
                     <p className="text-xs text-primary">
                       Its saved sign-in is missing. Sign in again to use it.

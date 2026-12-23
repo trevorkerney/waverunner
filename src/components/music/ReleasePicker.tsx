@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "@/lib/toast";
-import { Disc3, Ellipsis, FolderOpen, Merge, NotebookPen, Pencil, Scissors, Star } from "lucide-react";
+import { Disc3, Ellipsis, FolderOpen, Merge, NotebookPen, Pencil, Scissors, Star, Unlink2 } from "lucide-react";
+import { Button } from "../ui/button";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { NoteDialog } from "../NoteDialog";
 import {
@@ -14,8 +15,9 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { MATCH_LOCK_TITLE, useMatchLock } from "@/hooks/libraryRuns";
+import { useServerLibrary } from "@/lib/serverLibrary";
 import { releaseCover } from "./musicQueue";
-import type { MusicAlbumDetail, MusicRelease } from "../../types";
+import type { MusicAlbumDetail, MusicRelease, ServerPluginState } from "../../types";
 
 export function releaseLabel(r: MusicRelease): string {
   // The default release stores no label — it's version "1" by convention.
@@ -37,7 +39,16 @@ const ROWS_MAX = 4;
  *  makes it the version the page shows and closes; the row's icons — set
  *  default, open folder, note, rename label, merge into the shown one,
  *  separate — act in place. Merge and separate confirm on top; the note
- *  editor opens on top too. */
+ *  editor opens on top too.
+ *
+ *  On a SERVER library an album has several releases only when albums of
+ *  the server were linked as releases of one album (the waverunner plugin
+ *  for Jellyfin; ShapeHints.tsx). Each release there is one of the
+ *  server's albums, so the rows carry no actions and no folder — there is
+ *  nothing of theirs to change here — and the one thing offered, to an
+ *  administrator, is taking the link apart again: "Separate releases" in
+ *  the footer, which ends the link on the server and refreshes the
+ *  library from it. */
 export function ReleasePicker({
   detail,
   releaseId,
@@ -77,8 +88,44 @@ export function ReleasePicker({
   // "more" button per row; a click unfolds the icons leftward over the
   // text, the same button folds them back). One row at a time.
   const [expandedId, setExpandedId] = useState<number | null>(null);
+  // A server library: may this account take the link apart? Asked of what
+  // the app last heard from the server, each time the dialog opens.
+  const server = useServerLibrary();
+  const [canUnlink, setCanUnlink] = useState(false);
+  const [unlinkAsk, setUnlinkAsk] = useState(false);
+  const [unlinking, setUnlinking] = useState(false);
+  const libraryId = detail.library_id;
+  useEffect(() => {
+    if (!open || !server) return;
+    let stale = false;
+    invoke<ServerPluginState>("server_plugin_state", { libraryId })
+      .then((p) => {
+        if (!stale) setCanUnlink(p.release_groups && p.can_edit);
+      })
+      .catch(() => {
+        if (!stale) setCanUnlink(false);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [open, server, libraryId]);
   const release = detail.releases.find((r) => r.id === releaseId) ?? null;
   if (detail.releases.length <= 1 || !release) return null;
+  // The link ends on the server; the albums stand alone again here once
+  // the library has been read from it, which starts at once (the scan view
+  // takes the library's page meanwhile).
+  const unlink = async () => {
+    setUnlinking(true);
+    try {
+      await invoke("server_unlink_releases", { libraryId, albumId: detail.id });
+      setOpen(false);
+      window.dispatchEvent(new CustomEvent("waverunner:open-rescan", { detail: { libraryId } }));
+    } catch (err) {
+      toast.error(String(err));
+    } finally {
+      setUnlinking(false);
+    }
+  };
   const openNote = async (r: MusicRelease) => {
     try {
       const text = await invoke<string | null>("get_note", { kind: "release", subjectId: r.id });
@@ -131,6 +178,16 @@ export function ReleasePicker({
           if (!confirm) return;
           void (confirm.kind === "split" ? split(confirm.release) : merge(confirm.release));
         }}
+      />
+      <ConfirmDialog
+        open={unlinkAsk}
+        onOpenChange={setUnlinkAsk}
+        title="Separate these releases?"
+        message="Each release becomes its own album again, for everyone using waverunner with this server. Nothing is deleted. The library then refreshes from the server."
+        lines={4}
+        confirmLabel="Separate"
+        destructive={false}
+        onConfirm={() => void unlink()}
       />
       <NoteDialog
         open={noteFor !== null}
@@ -274,9 +331,12 @@ export function ReleasePicker({
                           .filter(Boolean)
                           .join(" · ")}
                       </span>
-                      <span className="block truncate text-[11px] text-muted-foreground/70" title={r.folder}>
-                        {r.folder}
-                      </span>
+                      {/* A server album has no folder here to name. */}
+                      {!server && (
+                        <span className="block truncate text-[11px] text-muted-foreground/70" title={r.folder}>
+                          {r.folder}
+                        </span>
+                      )}
                     </span>
                     {/* The row's actions, folded behind one button. The
                         icons live in a grid column that animates 0fr → 1fr
@@ -285,7 +345,10 @@ export function ReleasePicker({
                         under the toggle leftward; the text block beside
                         them is flex-1, so it gives way and truncates
                         earlier as they unfold, and recovers as they fold.
-                        Each icon stops the click so the row doesn't pick. */}
+                        Each icon stops the click so the row doesn't pick.
+                        None of them on a server library: every one writes
+                        something a server album has no place for. */}
+                    {!server && (
                     <span className="flex shrink-0 items-center">
                       <span
                         className="grid transition-[grid-template-columns] duration-200 ease-out"
@@ -398,12 +461,26 @@ export function ReleasePicker({
                         <Ellipsis size={13} />
                       </button>
                     </span>
+                    )}
                   </div>
                 );
               })}
             </div>
           </DialogBody>
-          <DialogFooter showCloseButton />
+          <DialogFooter showCloseButton>
+            {server && canUnlink && (
+              <Button
+                variant="ghost"
+                className="mr-auto gap-1.5"
+                disabled={unlinking}
+                title="End the link on the server: each release becomes its own album again"
+                onClick={() => setUnlinkAsk(true)}
+              >
+                <Unlink2 size={13} />
+                Separate releases
+              </Button>
+            )}
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>

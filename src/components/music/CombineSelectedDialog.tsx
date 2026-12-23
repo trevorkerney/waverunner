@@ -7,7 +7,6 @@ import {
   DialogContent,
   DialogHeader,
   DialogTitle,
-  DialogDescription,
   DialogFooter,
 } from "../ui/dialog";
 import { Button } from "../ui/button";
@@ -16,6 +15,8 @@ import { commonTitle, stripDiscSuffix } from "@/lib/commonTitle";
 /** "Various Artists" — the credit a compilation carries; the matching pass
  *  scopes such an album by Various Artists' MusicBrainz id. */
 const VARIOUS_ARTISTS = "Various Artists";
+const isVarious = (name: string | null) =>
+  (name ?? "").trim().toLowerCase() === VARIOUS_ARTISTS.toLowerCase();
 import { MATCH_LOCK_TITLE, useMatchLock } from "@/hooks/libraryRuns";
 import { PrematchNote } from "./EditDialogs";
 
@@ -229,14 +230,14 @@ interface AlbumInfo {
 }
 
 /** The keeper-bound facts of one album in a mode, keyed so options can be
- *  compared fact by fact; the value is what the row says. */
+ *  compared fact by fact; the value is what the row says (see keptLine). */
 function keeperFacts(a: AlbumInfo, mode: CombineMode, titleCounts: boolean): Map<string, string> {
   const f = new Map<string, string>();
   // With no head the picked titles share, the combined album's title is
   // the keeper's own — the one thing left that the pick decides (their
   // call, 2026-10-19). With a head, the title field holds it and the
   // keeper doesn't matter to it.
-  if (titleCounts) f.set("title", `Titled “${a.title}”`);
+  if (titleCounts) f.set("title", a.title);
   f.set("match", a.group_matched ? "Matched to the MusicBrainz album" : "Not matched");
   const edited = [
     ...a.edited_fields.map((x) => ({ title: "title", release_date: "year", album_type: "type" })[x] ?? x),
@@ -255,6 +256,14 @@ function keeperFacts(a: AlbumInfo, mode: CombineMode, titleCounts: boolean): Map
   return f;
 }
 
+/** What a row says picking it keeps: its facts the options don't agree on.
+ *  Not the title — every row leads with its own. */
+const keptLine = (facts: Map<string, string>, differing: Set<string>) =>
+  [...facts]
+    .filter(([k, v]) => k !== "title" && differing.has(k) && v)
+    .map(([, v]) => v)
+    .join(" · ");
+
 /** How much an album has to keep — the preselected keeper is the one with
  *  the most (the group match outranks; edits and, in a merge, preferences
  *  count one each). */
@@ -271,7 +280,7 @@ const editionName = (e: Edition) => e.label ?? "1";
 
 // The frame's arithmetic (measured live). Base: header, list label, mode
 // picker, footer. Per picked album: 56px rows, 2 between.
-const BASE_PX = 264;
+const BASE_PX = 230;
 const ROW_PX = 58;
 // Title block: gap 12 + label 20 + 6 + input 32 + 4 + a one-line hint 16
 // + slack 6.
@@ -284,10 +293,10 @@ const discBlockPx = (rows: number) =>
 // 30px radio rows.
 const ARTIST_BLOCK_PX = 34 + 30 * 2;
 // Disc-number block (merge): gap 12 + label 20 + 4 + a 36px two-line row
-// per album with 2 between + 4 + a 16px result line per merged disc + a
-// one-line hint 16.
+// per album with 2 between + 4 + a 16px result line per merged disc + the
+// Match as one release row: gap 8 + its two lines of text 30.
 const discStartsPx = (rows: number, discs: number) =>
-  rows > 0 ? 12 + 20 + 4 + rows * 36 + (rows - 1) * 2 + 4 + discs * 16 + 16 : 0;
+  rows > 0 ? 12 + 20 + 4 + rows * 36 + (rows - 1) * 2 + 4 + discs * 16 + 8 + 30 : 0;
 // The frame never outgrows a THREE-album, three-disc merge (user's call,
 // 2026-10-18): more albums, more discs, an edition pick or a warning scroll
 // the body. Three albums by different artists ask the album-artist
@@ -318,17 +327,22 @@ export function CombineSelectedDialog({
   onKeeper,
   onMode,
   onOpenChange,
+  onMatchRelease,
   onConfirm,
 }: {
   selection: AlbumSelection;
   onKeeper: (id: number) => void;
   onMode: (mode: "merge" | "versions") => void;
   onOpenChange: (open: boolean) => void;
-  /** `title`: a new title for the keeper, when the user accepted (or typed)
-   *  one in the title nudge; null = keep the keeper's title. `discs`: the
-   *  disc names that differ from what the keeper's edition has on file.
-   *  `albumArtist`: the combined album's credit when it differs from the
-   *  keeper's own ("Various Artists"); null = keep the keeper's.
+  /** Opens Match as one release on the same albums, over this dialog:
+   *  offered under the disc numbers of a merge (their go, 2026-12-23). */
+  onMatchRelease: () => void;
+  /** `title`: the combined album's title — accepted or typed in the title
+   *  nudge, or the keeper's own where the tracks would name it otherwise;
+   *  null = it comes out as the keeper's by itself. `discs`: the disc names
+   *  that differ from what the keeper's edition has on file. `albumArtist`:
+   *  the combined album's credit — "Various Artists" or a suggested one;
+   *  null = the keeper's own, however many artists it names.
    *  `discStarts`: mode merge — where each album's first disc lands, for
    *  the albums whose number was changed from what their files say. */
   onConfirm: (
@@ -354,7 +368,14 @@ export function CombineSelectedDialog({
   // exit animation but never OPENS the next configure of the same picks —
   // a retag between two opens (three tracks moved to disc 2, 2026-10-24)
   // showed the old discs and seeded the starts against them, a collision.
-  const [loaded, setLoaded] = useState<{ key: string; info: AlbumInfo[]; stale: boolean } | null>(null);
+  // `online`: the library asks MusicBrainz. One kept offline is never
+  // offered Match as one release here.
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    info: AlbumInfo[];
+    online: boolean;
+    stale: boolean;
+  } | null>(null);
   // The combined title (and disc names) land at the pre-match tier when the
   // library matches online and the kept album has no release group yet —
   // MusicBrainz's title replaces them on the match. The note says so.
@@ -406,13 +427,17 @@ export function CombineSelectedDialog({
       return;
     }
     let cancelled = false;
-    invoke<AlbumInfo[]>("get_combine_info", { albumIds: picked.map((p) => p.id) })
-      .then((result) => {
-        if (!cancelled) setLoaded({ key, info: result, stale: false });
-      })
-      .catch(() => {
-        if (!cancelled) setLoaded({ key, info: [], stale: false });
-      });
+    void Promise.all([
+      invoke<AlbumInfo[]>("get_combine_info", { albumIds: picked.map((p) => p.id) }).catch(
+        () => [] as AlbumInfo[],
+      ),
+      invoke<Record<string, string>>("get_library_settings", { libraryId: selection.libraryId }).then(
+        (ls) => ls["online_metadata"] !== "off",
+        () => false,
+      ),
+    ]).then(([result, online]) => {
+      if (!cancelled) setLoaded({ key, info: result, online, stale: false });
+    });
     return () => {
       cancelled = true;
     };
@@ -423,10 +448,11 @@ export function CombineSelectedDialog({
 
   const byId = (id: number) => info?.find((a) => a.id === id);
   const keeper = keeperId != null ? byId(keeperId) : undefined;
-  // How the option rows identify and compare the picks: no title line at
-  // all (user's call, 2026-10-18 — the title has its own field below and
-  // the disc rows name each album); the folder leaf only when folders
-  // differ; a keeper-bound fact only when the options don't all agree.
+  // How the option rows identify and compare the picks: the title leads,
+  // the credit and track count sit under it (their call, 2026-12-22 — the
+  // rows used to lead with the credit and leave the title out); the folder
+  // leaf only when folders differ; a keeper-bound fact only when the options
+  // don't all agree.
   const leafOf = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
   const foldersDiffer =
     !!info && new Set(info.map((a) => a.editions[0]?.folder_path.toLowerCase() ?? "")).size > 1;
@@ -454,37 +480,53 @@ export function CombineSelectedDialog({
     }
     return out;
   }, [info, mode, titleCounts]);
+  const discBySource = selection.discBySource ?? null;
+  /** Where an album's first disc lands before anything is typed: the shape
+   *  hint's number, else the first disc its own files carry. */
+  const plannedStart = (a: AlbumInfo) => discBySource?.[a.id] ?? firstDiscOf(a.editions[0]);
   // The keeper is picked for them (user's call, 2026-10-18). Merge: nothing
-  // keeper-bound differs → the section collapses to one line and the
-  // largest album is the keeper (a coin flip otherwise); something differs
-  // → the rows stay, the album with the most to keep preselected, so the
-  // common case is zero clicks. Separate releases: the section is a
-  // DEFAULT-RELEASE pick (which version the card shows), and the keeper is
-  // whichever album that release belongs to — preselected the same way,
-  // on its own default release. Only while no keeper is set — a pick of
-  // theirs stands.
-  const nothingDiffers = mode === "merge" && !!info && info.length >= 2 && differingFacts.size === 0;
+  // keeper-bound differs → the section isn't shown; something
+  // differs → the rows stay with one preselected, so the common case is
+  // zero clicks. Separate releases: the section is a DEFAULT-RELEASE pick
+  // (which version the card shows), and the keeper is whichever album that
+  // release belongs to — preselected the same way, on its own default
+  // release. Only while no keeper is set — a pick of theirs stands.
+  //
+  // Which one: the album with the most to keep. Between equals, a merge
+  // takes the one landing on the first disc — a set starts at its first
+  // volume, however long the others are — and the track count only settles
+  // albums landing on the SAME disc, usually one album split by its tags
+  // whose bigger part is the right one (their call, 2026-12-22; it was the
+  // track count alone, which opened the three GTA V volumes on Volume 2).
+  // An album with several releases still goes first: a merge can pour into
+  // it but not out of it.
+  const anythingToKeep = !!info && info.some((a) => keeperScore(a, mode) > 0);
+  const nothingDiffers =
+    mode === "merge" && !!info && info.length >= 2 && differingFacts.size === 0 && !anythingToKeep;
   const autoKeeper = useMemo(() => {
     if (!info || info.length < 2) return null;
     const ordered = picked.map((p) => byId(p.id)).filter((a): a is AlbumInfo => !!a);
     if (ordered.length === 0) return null;
-    const best = ordered.reduce((b, a) => {
-      if (differingFacts.size > 0) {
-        const d = keeperScore(a, mode) - keeperScore(b, mode);
-        if (d !== 0) return d > 0 ? a : b;
-      }
-      return a.track_count > b.track_count ? a : b;
-    });
-    return best.id;
-    // byId reads `info`, which is listed.
+    // Compared number by number, the first difference deciding; a full tie
+    // stays with the earlier pick.
+    const rank = (a: AlbumInfo) => [
+      keeperScore(a, mode),
+      ...(mode === "merge" ? [a.editions.length > 1 ? 1 : 0, -plannedStart(a)] : []),
+      a.track_count,
+    ];
+    return ordered.reduce((best, a) => {
+      const [x, y] = [rank(a), rank(best)];
+      const i = x.findIndex((n, k) => n !== y[k]);
+      return i >= 0 && x[i] > y[i] ? a : best;
+    }).id;
+    // byId reads `info`, plannedStart `discBySource` — both listed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, info, picked, differingFacts]);
+  }, [mode, info, picked, discBySource]);
   useEffect(() => {
     if (keeperId == null && autoKeeper != null && configuring) onKeeper(autoKeeper);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [keeperId, autoKeeper, configuring]);
   const keeperEditions = keeper?.editions ?? [];
-  const discBySource = selection.discBySource ?? null;
   // Prefill the disc starts when the info lands (or the hint's numbering
   // changes) — never under the user's typing. The albums' own first discs
   // are part of the key: a fresh read that moved them (a retag between
@@ -496,8 +538,7 @@ export function CombineSelectedDialog({
     const next: Record<number, string> = {};
     for (const p of picked) {
       const a = info.find((x) => x.id === p.id);
-      const own = firstDiscOf(a?.editions[0]);
-      next[p.id] = String(discBySource?.[p.id] ?? own);
+      next[p.id] = String(a ? plannedStart(a) : 1);
     }
     setDiscStarts(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -588,18 +629,19 @@ export function CombineSelectedDialog({
   // different artists combined into one is either a collaboration keeping
   // the keeper's credit, or a compilation — Various Artists. Asked whenever
   // the picks carry two or more distinct credits; three or more is a
-  // compilation until said otherwise, so Various Artists leads there. Not
+  // compilation until said otherwise, so Various Artists leads there — and
+  // wherever one of the picks already is one (their call, 2026-12-22). Not
   // asked when the keeper already IS Various Artists (nothing to choose),
   // when all picks share one credit, or when the keeper's credit is
   // settled already — matched to MusicBrainz (MB's credit stands) or set
   // by hand (the edit stands).
   const distinct = useMemo(() => distinctArtists(info), [info]);
   const keeperArtist = keeper?.artist ?? null;
-  const keeperIsVarious = keeperArtist?.trim().toLowerCase() === VARIOUS_ARTISTS.toLowerCase();
+  const keeperIsVarious = isVarious(keeperArtist);
   const keeperSettled = !!keeper && (keeper.mb_matched || keeper.credits_edited);
   // A suggested artist worth its own row: named, not Various Artists (that
   // row exists), not already the keeper's credit.
-  const suggestedIsVarious = suggestedArtist?.toLowerCase() === VARIOUS_ARTISTS.toLowerCase();
+  const suggestedIsVarious = isVarious(suggestedArtist);
   const suggestedRow =
     !!suggestedArtist &&
     !suggestedIsVarious &&
@@ -614,7 +656,11 @@ export function CombineSelectedDialog({
   const distinctKey = distinct.join("\u0000");
   useEffect(() => {
     setArtistChoice(
-      suggestedRow ? "suggested" : suggestedIsVarious || distinct.length >= 3 ? "various" : "keeper",
+      suggestedRow
+        ? "suggested"
+        : suggestedIsVarious || distinct.length >= 3 || distinct.some(isVarious)
+          ? "various"
+          : "keeper",
     );
     // Re-defaults only when the set of credits (or the suggestion) changes —
     // never under a click.
@@ -633,6 +679,20 @@ export function CombineSelectedDialog({
       note: `${distinct.length} artists across these albums — ${distinct.join(", ")}`,
     },
   ];
+
+  // Left alone, a combine reads its title off the TRACKS: the first disc's
+  // files name it, unless the kept album holds a title of its own — a
+  // match's, or one set by hand. The kept album isn't on the first disc for
+  // certain, and a later disc's title lost there, so its title is sent like
+  // a typed one wherever the tracks could say otherwise (2026-12-22). Its
+  // credit needs no sending: the combine keeps that itself.
+  const landingOf = (id: number) => startOf(id) ?? firstDiscOf(byId(id)?.editions[0]);
+  const firstLanding = Math.min(...picked.map((p) => landingOf(p.id)));
+  const titleStands =
+    !keeper ||
+    keeper.group_matched ||
+    keeper.edited_fields.includes("title") ||
+    picked.every((p) => p.title === keeperTitle || landingOf(p.id) > firstLanding);
 
   // The merged track list's discs — the union of disc numbers across the
   // keeper's target edition and each other album's only edition (one with
@@ -801,8 +861,9 @@ export function CombineSelectedDialog({
   const editionRows = mode === "merge" && keeperEditions.length > 1 ? keeperEditions.length : 0;
   const px =
     BASE_PX +
+    // Without the list, its label and the gap above it go too.
     (nothingDiffers
-      ? 36
+      ? -32
       : mode === "versions"
         ? ROW_PX * (info ?? []).reduce((n, a) => n + Math.max(1, a.editions.length), 0) + 32
         : ROW_PX * picked.length) +
@@ -857,10 +918,6 @@ export function CombineSelectedDialog({
       <DialogContent size="2xl" height={height}>
         <DialogHeader ref={headerRef}>
           <DialogTitle>Combine {picked.length} albums</DialogTitle>
-          <DialogDescription>
-            The albums become one, right away. Your files are never touched, and the
-            combine survives every future rescan.
-          </DialogDescription>
         </DialogHeader>
 
         {/* min-w-0 everywhere down the chain: a flex/grid item's default
@@ -898,41 +955,42 @@ export function CombineSelectedDialog({
               </button>
             ))}
           </div>
+          {/* -mt-1.5: the line that explains the picked button sits right
+              under it, 6px instead of the blocks' 12 (their call,
+              2026-12-23). */}
           <div
-            className={`flex min-w-0 flex-col gap-3 transition-opacity duration-200 ${visible ? "opacity-100" : "opacity-0"}`}
+            className={`-mt-1.5 flex min-w-0 flex-col gap-3 transition-opacity duration-200 ${visible ? "opacity-100" : "opacity-0"}`}
           >
           <p className="text-[11px] leading-snug text-muted-foreground">
             {mode === "merge"
               ? "One track list. Refused if two tracks contain the same disc & track number — retag them yourself first."
               : "One album, several editions: the others become entries in the release picker (alternate cuts of the same album)."}
           </p>
+          {!nothingDiffers && (
           <div className="min-w-0">
             {/* Merge: the section says what the choice decides — the match,
                 edits and preferences that ride on one album's row surviving
-                (title and artist have their own controls) — and isn't asked
-                at all when nothing differs. Separate releases: a DEFAULT-
-                RELEASE pick — which version the card shows — one row per
-                release of every album, and the keeper follows the pick
-                (user's call, 2026-10-18). */}
+                — and isn't there at all when nothing differs (their call,
+                2026-12-23; it used to say there was nothing to choose). With none of
+                those on any album, what's left to pick is where the title
+                and artist below start, and it asks that (their call,
+                2026-12-22). Separate releases: a DEFAULT-RELEASE pick —
+                which version the card shows — one row per release of every
+                album, and the keeper follows the pick (user's call,
+                2026-10-18). */}
             <p className="mb-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-              {mode === "merge" ? "Which album's match and edits survive" : "Default release"}
+              {mode === "versions"
+                ? "Default release"
+                : anythingToKeep
+                  ? "Which album's match and edits survive"
+                  : "Which album's title and artist to start from"}
             </p>
-            {nothingDiffers ? (
-              <p className="text-[11px] leading-snug text-muted-foreground">
-                Nothing to choose here: {picked.length === 2 ? "neither" : "none of these"} album
-                {picked.length === 2 ? "" : "s"} carries a MusicBrainz match, hand edits or release
-                preferences of its own, so {picked.length === 2 ? "either" : "any"} can be the keeper.
-              </p>
-            ) : mode === "versions" ? (
+            {mode === "versions" ? (
               <div className="flex min-w-0 flex-col gap-0.5">
                 {picked.flatMap((p) => {
                   const a = byId(p.id);
                   if (!a) return [];
-                  const facts = keeperFacts(a, mode, titleCounts);
-                  const keeps = [...facts.entries()]
-                    .filter(([k, v]) => differingFacts.has(k) && v)
-                    .map(([, v]) => v)
-                    .join(" · ");
+                  const keeps = keptLine(keeperFacts(a, mode, titleCounts), differingFacts);
                   return a.editions.map((e) => {
                     const checked =
                       keeperId === a.id &&
@@ -1011,12 +1069,12 @@ export function CombineSelectedDialog({
             <div className="flex min-w-0 flex-col gap-0.5">
               {picked.map((a) => {
                 const meta = byId(a.id);
-                // The row identifies the album by its credit, track count
-                // and (when they differ) folder — never by title — and
-                // then says what picking it KEEPS: the facts that ride on
-                // its row surviving, as plain sentences, only where the
-                // options differ (user's call, 2026-10-18 — year and genres
-                // came off: the rescan rebuilds them either way).
+                // The title, then the credit, track count and (when they
+                // differ) folder — the Separate releases rows' order — and
+                // then what picking it KEEPS: the facts that ride on its row
+                // surviving, as plain sentences, only where the options
+                // differ (user's call, 2026-10-18 — year and genres came
+                // off: the rescan rebuilds them either way).
                 const sub = [
                   meta?.artist,
                   meta ? `${meta.track_count} track${meta.track_count === 1 ? "" : "s"}` : null,
@@ -1025,20 +1083,12 @@ export function CombineSelectedDialog({
                 ]
                   .filter(Boolean)
                   .join(" · ");
-                const facts = meta ? keeperFacts(meta, mode, titleCounts) : null;
-                const keeps = facts
-                  ? [...facts.entries()]
-                      .filter(([k, v]) => differingFacts.has(k) && v)
-                      .map(([, v]) => v)
-                  : [];
+                // Titles alone differing needs no such line: they're right there.
+                const factsDiffer = [...differingFacts].some((k) => k !== "title");
                 const keepsLine =
-                  !info
-                    ? ""
-                    : differingFacts.size === 0
-                      ? "Same either way"
-                      : keeps.length > 0
-                        ? keeps.join(" · ")
-                        : "Nothing of its own";
+                  meta && factsDiffer
+                    ? keptLine(keeperFacts(meta, mode, titleCounts), differingFacts) || "Nothing of its own"
+                    : "";
                 return (
                   // The whole row picks the keeper — the radio is an indicator,
                   // not the only target. Unpicking an album is done in the grid.
@@ -1076,14 +1126,12 @@ export function CombineSelectedDialog({
                       </span>
                     )}
                     <span className="min-w-0 flex-1">
-                      {sub && <span className="block truncate text-sm">{sub}</span>}
+                      <span className="block truncate text-sm">{meta?.title ?? a.title}</span>
+                      {sub && (
+                        <span className="block truncate text-[11px] text-muted-foreground">{sub}</span>
+                      )}
                       {keepsLine && (
-                        <span
-                          className={`block truncate text-[11px] ${
-                            differingFacts.size === 0 ? "text-muted-foreground" : "text-foreground/90"
-                          }`}
-                          title={keepsLine}
-                        >
+                        <span className="block truncate text-[11px] text-foreground/90" title={keepsLine}>
                           {keepsLine}
                         </span>
                       )}
@@ -1094,6 +1142,7 @@ export function CombineSelectedDialog({
             </div>
             )}
           </div>
+          )}
 
           {showDiscStarts && (
             <div>
@@ -1129,8 +1178,8 @@ export function CombineSelectedDialog({
                   </label>
                 ))}
               </div>
-              {/* The result, one line per merged disc, then the one-line
-                  rule (the frame math counts both). */}
+              {/* The result, one line per merged disc (the frame math counts
+                  them). */}
               {discResults.length > 0 && (
                 <div className="mt-1 flex flex-col">
                   {discResults.map((r) => (
@@ -1144,9 +1193,26 @@ export function CombineSelectedDialog({
                   ))}
                 </div>
               )}
-              <p className="mt-1 truncate text-[11px] leading-snug text-muted-foreground">
-                Where each album's first disc lands; the rest follow. Your files keep their own numbers.
-              </p>
+              {/* Always there on a merge, its text gold while two tracks claim
+                  one place (their call, 2026-12-23). */}
+              {loaded?.online && (
+                <div className="mt-2 flex items-center gap-2.5">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 shrink-0 gap-1.5 text-xs"
+                    disabled={busy || !visible}
+                    onClick={onMatchRelease}
+                  >
+                    <Disc3 size={12} />
+                    Match as one release…
+                  </Button>
+                  <p className={`min-w-0 text-[11px] leading-snug ${collides ? "text-primary" : "text-muted-foreground"}`}>
+                    If you know all of these belong on the same release but don't know the disc or
+                    track numbers, match it on MusicBrainz and let it number them for you.
+                  </p>
+                </div>
+              )}
             </div>
           )}
 
@@ -1324,19 +1390,15 @@ export function CombineSelectedDialog({
                   if (start != null && start !== own) starts.push({ album_id: p.id, disc_no: start });
                 }
               }
+              // Not asked = the kept album's own.
+              const artist = showArtist ? artistChoice : "keeper";
               onConfirm(
                 // Merge: the keeper edition poured into (null = its
                 // default). Separate releases: the default release picked.
                 targetFolder,
-                showTitle && t && t !== keeperTitle ? t : null,
+                !showTitle ? null : t && t !== keeperTitle ? t : titleStands ? null : keeperTitle,
                 discs,
-                !showArtist
-                  ? null
-                  : artistChoice === "various"
-                    ? VARIOUS_ARTISTS
-                    : artistChoice === "suggested"
-                      ? suggestedRow
-                      : null,
+                artist === "various" ? VARIOUS_ARTISTS : artist === "suggested" ? suggestedRow : null,
                 starts,
               );
             }}

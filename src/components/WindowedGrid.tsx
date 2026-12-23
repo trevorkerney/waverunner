@@ -74,14 +74,14 @@ function WindowedGridInner<T>({
   return (
     <div
       ref={ref}
-      className={className}
+      className={`window-pad ${className}`}
       style={{
         gridTemplateColumns:
           minColumnWidth != null ? `repeat(auto-fill, minmax(${minColumnWidth}px, 1fr))` : undefined,
         justifyItems: minColumnWidth != null ? "center" : undefined,
-        // Windowing: the rows that aren't mounted are this padding.
-        paddingTop: gridWindow.padTop,
-        paddingBottom: gridWindow.padBottom,
+        // Windowing: the rows that aren't mounted are the two spacers
+        // these properties size (.window-pad in App.css).
+        ...gridWindow.padStyle,
       }}
     >
       {items.slice(gridWindow.start, gridWindow.end).map(renderItem)}

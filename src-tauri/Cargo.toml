@@ -43,11 +43,15 @@ xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
 # Waveform seekbar: decode-to-peaks (defaults cover FLAC/Vorbis/WAV; features
 # add MP3, AAC, ALAC and the MP4 container). No OPUS decoder exists — those
 # tracks keep the plain bar.
-symphonia = { version = "0.5", features = ["mp3", "aac", "alac", "isomp4"] }
+symphonia = { version = "0.5", features = ["mp3", "aac", "alac", "isomp4", "aiff"] }
 # AcoustID fingerprints: a pure-Rust Chromaprint (no C library, no fpcalc to
 # ship). Fed the same symphonia decode as the waveform.
 rusty-chromaprint = "0.3"
 discord-rich-presence = "1.1"
+# Artist names: an accent stored as part of its letter and one stored after
+# it are the same name (music::same_name_key). Already in the build — `url`
+# pulls it in.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # Server libraries (Subsonic): the API signs each request with
 # md5(password + salt); the password itself lives in the OS credential
 # store, never in the app database.
@@ -108,4 +112,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
+    # Reveal in Explorer (music_edit::reveal_in_explorer).
+    "Win32_UI_Shell_Common",
+    "Win32_System_Com",
 ] }

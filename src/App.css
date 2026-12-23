@@ -198,6 +198,57 @@ html.player-active #root {
   display: none;
 }
 
+/* A windowed grid or list (useGridWindow): the rows that aren't mounted are
+   two spacers, the container's ::before and ::after, sized by the hook's
+   `padStyle`. Spacers and not padding on the container, because a padding
+   change on anything between a card and the scroller makes the engine drop
+   scroll anchoring for that layout — and anchoring is what keeps the cards
+   still on screen when the space above them changes size.
+   The properties are registered as non-inheriting so that setting them on
+   the container doesn't restyle every card under it on each scrolled row;
+   the spacers ask for them by name (`inherit`). */
+@property --window-pad-top {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --window-pad-bottom {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --window-pad-top-display {
+  syntax: "block | none";
+  inherits: false;
+  initial-value: none;
+}
+@property --window-pad-bottom-display {
+  syntax: "block | none";
+  inherits: false;
+  initial-value: none;
+}
+.window-pad::before,
+.window-pad::after {
+  content: "";
+  /* A card grid: the whole row. Ignored in a stacked list. */
+  grid-column: 1 / -1;
+  /* A flex column: never squeezed. */
+  flex: none;
+  pointer-events: none;
+}
+.window-pad::before {
+  --window-pad-top: inherit;
+  --window-pad-top-display: inherit;
+  display: var(--window-pad-top-display);
+  height: var(--window-pad-top);
+}
+.window-pad::after {
+  --window-pad-bottom: inherit;
+  --window-pad-bottom-display: inherit;
+  display: var(--window-pad-bottom-display);
+  height: var(--window-pad-bottom);
+}
+
 /* Now-playing equalizer bars (PlayingIndicator): spans baseline to cap
    height — bottom rests on the text baseline (items-baseline row), top meets
    the capitals. 0.7em approximates cap height where `cap` is unsupported. */
