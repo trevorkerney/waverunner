@@ -1,26 +1,11 @@
 use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
 use std::path::Path;
 
-/// The schema has NO migrations (user's call, 2026-10-15): the CREATE
-/// statements below describe the database in full, and every table shape
-/// change bumps this epoch. A database stamped with another epoch is from
-/// before the change: it is moved aside (never deleted) and a fresh one
-/// starts in its place — libraries get re-imported.
-///
-/// Epoch 1 = the tag-layer schema: waverunner's own tier of every tag
-/// (field_override over the registry in tag_fields.rs), album identity by
-/// grouping key, no staged directives (combines, splits and merges apply on
-/// the spot through a scoped rescan).
-///
-/// Epoch 2 (their OK, 2026-12-19) = a season may hold two episodes with one
-/// number: `episode` lost its UNIQUE(season_id, episode_number). A second
-/// file for an episode — a media server lists both, and so does a folder —
-/// is shown beside the first instead of being skipped.
-///
-/// Epoch 3 (their go, 2026-12-19) = a playlist item is a movie, a track or
-/// an EPISODE: `media_link` points at exactly one of a media entry
-/// (`target_entry_id`) or an episode (`target_episode_id`). A whole show is
-/// no longer something a playlist holds — adding one adds its episodes.
+/// The CREATE statements below describe the database in full; there are no
+/// migrations. This number goes up when a table's shape changes in a way the
+/// code can't work without. A database stamped with another one is moved
+/// aside (never deleted) and a fresh one starts in its place, its libraries
+/// to be added again.
 pub const SCHEMA_EPOCH: i64 = 3;
 
 /// Where each cached cover of a music entry comes in the order they are
@@ -55,7 +40,7 @@ async fn open_pool(db_url: &str) -> Result<SqlitePool, sqlx::Error> {
                 // never corrupts. The scanner commits every statement on
                 // its own (no transaction around an album's rebuild), so
                 // the default FULL made a full rescan one fsync per
-                // statement, tens of thousands of them (2026-10-19).
+                // statement, tens of thousands of them.
                 sqlx::query("PRAGMA synchronous = NORMAL")
                     .execute(&mut *conn)
                     .await?;
@@ -70,7 +55,7 @@ async fn open_pool(db_url: &str) -> Result<SqlitePool, sqlx::Error> {
 }
 
 /// Is this database's schema the current epoch? A database with tables but
-/// no (or another) epoch stamp predates the reset.
+/// no (or another) epoch stamp isn't.
 async fn epoch_matches(pool: &SqlitePool) -> Result<Option<bool>, sqlx::Error> {
     let tables: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -94,7 +79,7 @@ async fn epoch_matches(pool: &SqlitePool) -> Result<Option<bool>, sqlx::Error> {
     Ok(Some(epoch == Some(SCHEMA_EPOCH)))
 }
 
-/// Move a pre-reset database aside: `waverunner.db` → `waverunner.db.pre-epoch-N.bak`
+/// Move a database of another schema aside: `waverunner.db` → `waverunner.db.pre-epoch-N.bak`
 /// (with its -wal/-shm siblings). Nothing is deleted.
 fn move_aside(db_path: &Path) {
     let stamp = chrono_free_stamp();
@@ -111,7 +96,7 @@ fn move_aside(db_path: &Path) {
             db_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
         ));
         match std::fs::rename(&from, &to) {
-            Ok(()) => eprintln!("[db] moved pre-reset database aside: {}", to.display()),
+            Ok(()) => eprintln!("[db] moved the database aside: {}", to.display()),
             Err(e) => eprintln!("[db] WARNING: could not move {} aside: {e}", from.display()),
         }
     }
@@ -129,15 +114,14 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     let db_url = format!("sqlite:{}?mode=rwc", db_path.display());
     let mut pool = open_pool(&db_url).await?;
 
-    // A database from before the schema reset is moved aside and replaced:
-    // its tables no longer match the code, and there is no migration path by
-    // design (see SCHEMA_EPOCH).
+    // A database whose tables don't match the code is moved aside and
+    // replaced (see SCHEMA_EPOCH).
     let mut fresh = match epoch_matches(&pool).await? {
         None => true,
         Some(true) => false,
         Some(false) => {
             eprintln!(
-                "[db] {} predates schema epoch {SCHEMA_EPOCH} — moving it aside and starting fresh",
+                "[db] {} isn't at schema epoch {SCHEMA_EPOCH} — moving it aside and starting fresh",
                 db_path.display()
             );
             pool.close().await;
@@ -176,10 +160,8 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
             name TEXT NOT NULL,
             format TEXT NOT NULL,
             -- source: where the library's content comes from. 'local' reads folders from
-            -- disk; future values ('jellyfin', 'plex', ...) act as a client for a media
-            -- server, configured via source_config (JSON, adapter-specific).
+            -- disk; 'jellyfin' and 'subsonic' mirror a media server (see library_server_view).
             source TEXT NOT NULL DEFAULT 'local',
-            source_config TEXT,
             -- default_sort_mode: library-root sort for video libraries; artist-root sort for music libraries.
             -- movies_sort_mode / shows_sort_mode: per-view sort_mode for the video filtered views, so
             -- movies-only / shows-only / library-root are independent scopes for both the basic sort and presets.
@@ -196,7 +178,7 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .await?;
 
     // A library's source folders, each tagged movie/show so the scanner classifies by the
-    // folder's kind instead of guessing from structure. Replaces the old library.paths JSON blob.
+    // folder's kind instead of guessing from structure.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS library_path (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -579,8 +561,7 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     )
     .execute(&pool)
     .await?;
-    // The lookup the UNIQUE constraint used to give for free: a season's
-    // episodes, in number order.
+    // A season's episodes, in number order.
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_episode_season_number ON episode(season_id, episode_number)")
         .execute(&pool)
         .await?;
@@ -726,37 +707,12 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .await?;
 
     sqlx::query(
-        "CREATE TABLE IF NOT EXISTS artist_genre (
-            artist_id INTEGER NOT NULL,
-            genre_id INTEGER NOT NULL,
-            PRIMARY KEY (artist_id, genre_id),
-            FOREIGN KEY (artist_id) REFERENCES artist(id) ON DELETE CASCADE,
-            FOREIGN KEY (genre_id) REFERENCES genre(id) ON DELETE CASCADE
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    sqlx::query(
         "CREATE TABLE IF NOT EXISTS album_genre (
             album_id INTEGER NOT NULL,
             genre_id INTEGER NOT NULL,
             PRIMARY KEY (album_id, genre_id),
             FOREIGN KEY (album_id) REFERENCES album(id) ON DELETE CASCADE,
             FOREIGN KEY (genre_id) REFERENCES genre(id) ON DELETE CASCADE
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS track_artist (
-            track_id INTEGER NOT NULL,
-            person_id INTEGER NOT NULL,
-            role TEXT NOT NULL DEFAULT 'primary',
-            PRIMARY KEY (track_id, person_id, role),
-            FOREIGN KEY (track_id) REFERENCES track(id) ON DELETE CASCADE,
-            FOREIGN KEY (person_id) REFERENCES person(id) ON DELETE CASCADE
         )",
     )
     .execute(&pool)
@@ -973,8 +929,7 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .await?;
     // By artist: the metadata page's per-artist counts (credits, evidence)
     // and the clusters walk every artist with a correlated lookup here —
-    // 1.7k artists × 13k rows unindexed was most of a 4-second refresh
-    // (2026-10-20).
+    // 1.7k artists × 13k rows unindexed was most of a 4-second refresh.
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_track_credit_artist ON track_credit(artist_id)")
         .execute(&pool)
         .await?;
@@ -1190,21 +1145,6 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
             status TEXT NOT NULL,
             fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
             FOREIGN KEY (album_id) REFERENCES album(id) ON DELETE CASCADE
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    // Artist names that contain a comma and must survive feature-clause
-    // splitting. "(feat. Tyler, The Creator)" is ONE guest, but the splitter
-    // can't know that — MusicBrainz confirms it and the name is recorded here,
-    // so every later scan rejoins the pair instead of inventing an artist.
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS feat_join (
-            library_id TEXT NOT NULL,
-            name TEXT NOT NULL,
-            PRIMARY KEY (library_id, name),
-            FOREIGN KEY (library_id) REFERENCES library(id) ON DELETE CASCADE
         )",
     )
     .execute(&pool)
@@ -1440,7 +1380,7 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     // name) of the matched group/release that failed to prove the artist.
     // The unmatched-artist row turns one unambiguous credit into a yes/no
     // ("MusicBrainz credits this album to X — Accept / Not the same")
-    // instead of a hint to go searching (their ask, 2026-10-25).
+    // instead of a hint to go searching.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS mb_evidence_credit (
             entity_id INTEGER NOT NULL,
@@ -1703,12 +1643,11 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .await?;
 
     // ── Sounds (ambient/rain/etc: a Sounds library's folders) ─────────
-    // library_path.kind has a baked CHECK ('movie','show','music'), so sounds
+    // library_path.kind is 'movie', 'show' or 'music' (its CHECK), so sounds
     // bases are ordinary kind='music' rows plus a row here. The scanner
     // sound-marks everything under these bases (sound_album); music
     // surfaces exclude sound-marked rows the same way they exclude loose
-    // containers. Only a Sounds library has such folders (they were allowed
-    // inside a music library until 2026-12-21).
+    // containers. Only a Sounds library has such folders.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS sound_path (
             library_id TEXT NOT NULL,
@@ -1813,15 +1752,7 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     // end of every scan, read by the Albums page. Keyed on the member set
     // (a digest of the sorted album ids), so a "keep apart" answers exactly
     // that group and a changed group is a new question.
-    // A cache, recomputed whole at every scan (and on the page's first
-    // visit): when its shape is behind the code, it's dropped and rebuilt
-    // rather than altered — nothing in it is the person's.
-    let shape_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
-        sqlx::query_as("PRAGMA table_info(album_shape_hint)").fetch_all(&pool).await?;
-    let shape_current = ["disc_map"].iter().all(|want| shape_cols.iter().any(|c| &c.1 == want));
-    if !shape_cols.is_empty() && !shape_current {
-        sqlx::query("DROP TABLE album_shape_hint").execute(&pool).await?;
-    }
+    // A cache, recomputed whole at every scan (and on the page's first visit).
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS album_shape_hint (
             library_id TEXT NOT NULL,
