@@ -29,6 +29,17 @@ export function libraryRootLabel(library: Pick<Library, "format" | "sounds"> | n
   return library?.format === "music" ? "Artists" : "All";
 }
 
+/** The page a library opens on: Albums for music, All for video, the one
+ *  page of a Sounds library. (Meant to become a setting per library.) */
+export function libraryHome(library: Pick<Library, "id" | "name" | "format" | "sounds">): { view: ViewSpec; title: string } {
+  return library.format === "music" && !library.sounds
+    ? { view: { kind: "albums", libraryId: library.id }, title: `${library.name} - Albums` }
+    : {
+        view: { kind: "library-root", libraryId: library.id },
+        title: `${library.name} - ${libraryRootLabel(library)}`,
+      };
+}
+
 /** A library whose catalogue comes from a media server, not from folders.
  *  It is browsed and played like any other; the tools that change a library
  *  — matching, editing, combining, covers, tag writing, reveal — are not
@@ -199,6 +210,30 @@ export interface MediaEntry {
   /** Full release date (YYYY or YYYY-MM-DD) — client-side date sorting for
    *  music album entries; absent everywhere else. */
   sort_date?: string | null;
+  /** A show opened for one of its episodes (from the Search page): its page
+   *  starts on that season with the episode expanded. */
+  focus_episode?: { season_id: number; episode_id: number };
+}
+
+/** An episode as a video library's Search page lists it. */
+export interface LibraryEpisode {
+  episode_id: number;
+  season_id: number;
+  show_id: number;
+  show_title: string;
+  season_number: number | null;
+  episode_number: number | null;
+  episode_number_end: number | null;
+  title: string;
+  year: string | null;
+}
+
+/** A character someone plays in a movie or show, so the actor is found by it. */
+export interface CastCharacter {
+  person_id: number;
+  character: string;
+  /** The movie or show. */
+  entry_id: number;
 }
 
 /** Refreshed per-entry watch flags (get_watch_flags) — patched into cached
@@ -260,6 +295,13 @@ export interface BreadcrumbItem {
 
 export type PersonRole = "actor" | "director_creator" | "composer" | "all";
 
+/** The kinds of result on a Search page: a music library's, a video one's,
+ *  and what both have. */
+export type SearchSection =
+  | "artists" | "albums" | "tracks"
+  | "movies" | "shows" | "episodes" | "collections" | "actors" | "directors" | "composers"
+  | "genres" | "playlists";
+
 // "Where the user is" — drives what MainContent renders. Sidebar selection
 // always corresponds to a ViewSpec, and so do drill-downs that originate
 // from the main content (e.g. clicking a person on a people-list view).
@@ -268,6 +310,8 @@ export type ViewSpec =
   // pervasive `view.libraryId` accesses type-legal (they see string | undefined).
   | { kind: "home";               libraryId?: undefined }
   | { kind: "library-root";       libraryId: string }
+  /** The library's Search page; `section` = one kind of result on its own. */
+  | { kind: "search";             libraryId: string; section?: SearchSection }
   | { kind: "movies-only";        libraryId: string }
   | { kind: "shows-only";         libraryId: string }
   | { kind: "people-all";         libraryId: string }

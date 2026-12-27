@@ -5,7 +5,8 @@ import { Slider } from "../ui/slider";
 import { MusicPlayerState, MusicPlayerActions, currentMusicItem, useMusicLoading } from "../../hooks/useMusicPlayer";
 import { useLoved } from "../music/LoveButton";
 import { isServerPath } from "@/lib/serverLibrary";
-import type { LoveLevel } from "../../types";
+import type { Library, LoveLevel, MusicQueueItem } from "../../types";
+import { useNowPlayingMenu } from "./NowPlayingMenu";
 import { UpNextPanel } from "./UpNextPanel";
 
 const MARQUEE_PX_PER_SEC = 40;
@@ -196,6 +197,11 @@ interface NowPlayingBarProps {
    *  and the hover button flips to a down arrow. */
   coverDocked?: boolean;
   onToggleCoverDock?: () => void;
+  /** For the track's context menu — see useNowPlayingMenu. */
+  libraries: Library[];
+  onEnqueue: (items: MusicQueueItem[], mode: "next" | "last") => void;
+  onLibraryChanged: (libraryId: string) => void;
+  onPlaylistsChanged: (libraryId: string) => void;
 }
 
 function fmtTime(secs: number): string {
@@ -210,7 +216,19 @@ function fmtTime(secs: number): string {
 
 /** Persistent bottom bar for music playback. Mounts once in the app shell and
  *  shows whenever a queue is loaded — browsing continues above it. */
-export function NowPlayingBar({ state, actions, hidden, onOpenAlbum, onOpenArtist, coverDocked, onToggleCoverDock }: NowPlayingBarProps) {
+export function NowPlayingBar({
+  state,
+  actions,
+  hidden,
+  onOpenAlbum,
+  onOpenArtist,
+  coverDocked,
+  onToggleCoverDock,
+  libraries,
+  onEnqueue,
+  onLibraryChanged,
+  onPlaylistsChanged,
+}: NowPlayingBarProps) {
   const position = useSyncExternalStore(actions.subscribePosition, actions.getPosition);
   // Local drag values keep both sliders glued to the cursor without waiting on
   // the backend round-trip (same pattern as the video player's overlays).
@@ -291,10 +309,21 @@ export function NowPlayingBar({ state, actions, hidden, onOpenAlbum, onOpenArtis
   // once the bar activates, and React throws on the changed hook count.
   const loading = useMusicLoading();
 
-  if (!state.isActive || hidden) return null;
-
+  // Right-click on the track: the same menu its row has on the album and
+  // Tracks pages.
   const current = currentMusicItem(state);
-  if (!current) return null;
+  const menu = useNowPlayingMenu({
+    item: current,
+    loved,
+    libraries,
+    onEnqueue,
+    onLibraryChanged,
+    onPlaylistsChanged,
+  });
+
+  // The menu's dialogs stay when the bar goes (the queue ran out behind an
+  // open one). Same place in the fragment both ways, so they aren't remounted.
+  if (!state.isActive || hidden || !current) return <>{null}{menu.dialogs}</>;
 
   const duration = state.duration > 0 ? state.duration : current.durationSecs ?? 0;
   const shownPosition = seekDragValue ?? position;
@@ -327,7 +356,7 @@ export function NowPlayingBar({ state, actions, hidden, onOpenAlbum, onOpenArtis
 
   const subtitle = [current.artistName, current.albumTitle].filter(Boolean).join(" — ");
 
-  return (
+  const bar = (
     <div
       data-now-playing-bar
       className="relative z-10 flex h-[4.5rem] shrink-0 items-center gap-3 border-t bg-sidebar px-3"
@@ -367,7 +396,10 @@ export function NowPlayingBar({ state, actions, hidden, onOpenAlbum, onOpenArtis
         <div className="min-w-0 flex-1">
           {/* Heart AFTER the marquee container: short titles get it right
               beside the text, overflowing ones keep it pinned at the end
-              while the title scrolls. Indicator only — not a button. */}
+              while the title scrolls. Indicator only — not a button.
+              The track's menu opens from this line alone: the cover and the
+              artist/album line below are not the track (their call). */}
+          {menu.wrap(
           <div className="flex min-w-0 items-center gap-1.5">
             <MarqueeText text={current.title} className="text-sm font-medium">
               {current.albumId != null && onOpenAlbum ? (
@@ -407,7 +439,8 @@ export function NowPlayingBar({ state, actions, hidden, onOpenAlbum, onOpenArtis
                 Opus 128
               </span>
             )}
-          </div>
+          </div>,
+          )}
           {subtitle && (
             <MarqueeText text={subtitle} className="text-xs text-muted-foreground">
               {current.artistName
@@ -584,4 +617,5 @@ export function NowPlayingBar({ state, actions, hidden, onOpenAlbum, onOpenArtis
       {queueOpen && <UpNextPanel state={state} actions={actions} onClose={() => setQueueOpen(false)} />}
     </div>
   );
+  return <>{bar}{menu.dialogs}</>;
 }

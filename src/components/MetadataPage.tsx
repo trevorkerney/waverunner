@@ -3,6 +3,7 @@ import { MetadataCenter, type CenterFocus } from "@/components/music/MetadataCen
 import { VideoMetadataCenterPage } from "@/components/VideoMetadataCenter";
 import { MatchRunStrip } from "@/components/LibraryRunUi";
 import { Spinner } from "@/components/ui/spinner";
+import type { Library } from "@/types";
 
 /** The metadata center as a page — the sidebar's Metadata row under every
  *  library (user's call, 2026-09-10: a page like Sources, not a modal).
@@ -11,7 +12,7 @@ import { Spinner } from "@/components/ui/spinner";
  *  rather than an outer scroller. */
 export function MetadataPage({
   libraryId,
-  format,
+  library,
   focus,
   onChanged,
   onOpenAlbum,
@@ -21,7 +22,7 @@ export function MetadataPage({
   libraryId: string;
   /** null while the library list hasn't caught up (a library the wizard just
    *  created) — the page waits rather than guessing a center. */
-  format: string | null;
+  library: Library | null;
   /** One-shot landing (an album's "N tracks unmatched" → its differ card). */
   focus: CenterFocus | null;
   onChanged: () => void;
@@ -51,7 +52,7 @@ export function MetadataPage({
     const id = requestAnimationFrame(() => setMounted(true));
     return () => cancelAnimationFrame(id);
   }, []);
-  if (format === null) {
+  if (library === null) {
     return (
       <div className="flex flex-1 items-center justify-center">
         <Spinner className="size-6" />
@@ -59,13 +60,13 @@ export function MetadataPage({
     );
   }
   if (!mounted) return <div className="flex-1" />;
-  if (format !== "music") {
+  if (library.format !== "music") {
     return (
       <div className="flex min-h-0 flex-1 flex-col px-4 pt-2">
         {/* A running pass's detail lives here (the sidebar line leads here).
             The music center renders its own, in its banner slot. */}
         <MatchRunStrip libraryId={libraryId} className="-mx-4 -mt-2 mb-2 border-b" />
-        <VideoMetadataCenterPage libraryId={libraryId} onChanged={onChanged} />
+        <VideoMetadataCenterPage library={library} onChanged={onChanged} />
       </div>
     );
   }

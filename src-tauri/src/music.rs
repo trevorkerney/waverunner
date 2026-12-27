@@ -34,6 +34,7 @@ use crate::commands::{
     delete_cached_images_for_entry, generate_sort_title, is_image_file, is_media_file,
     is_scannable_dir, AUDIO_EXTENSIONS,
 };
+use crate::music_covers::{album_covers, cover_rows, folder_covers, sync_music_covers};
 use crate::tag_fields;
 use crate::AppState;
 
@@ -119,6 +120,8 @@ pub struct ScannedTrack {
     /// What the FILE said for every file-backed field, in stored form,
     /// snapshotted before the overlay — the tag tier the store records.
     pub tag_tier: Vec<(&'static str, String)>,
+    /// The pictures in the file's tags (music_covers).
+    pub pictures: Vec<crate::music_covers::TagPicture>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -533,6 +536,7 @@ fn read_track(
         audio_hash,
         content_size: stamp.map(|(s, _)| s),
         content_mtime: stamp.map(|(_, m)| m),
+        pictures: crate::music_covers::tag_pictures(&tagged),
         ..Default::default()
     };
     // The registry's generic fields: genres, the disc name, comment,
@@ -587,7 +591,7 @@ fn audio_files_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Loose image files directly inside `dir`, sorted by name.
-fn image_files_in(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn image_files_in(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -611,7 +615,7 @@ fn rel_of(path: &Path, base: &Path) -> String {
 /// (CD1, Disc 2, …), whose files belong to the PARENT folder with that disc
 /// number. Reserved folders (covers/, extras/, …) are skipped. Folder depth is
 /// otherwise meaningless: grouping into albums/artists is pure tags.
-fn walk_audio(dir: &Path, base: &Path, out: &mut Vec<(PathBuf, String, Option<i64>)>) {
+pub(crate) fn walk_audio(dir: &Path, base: &Path, out: &mut Vec<(PathBuf, String, Option<i64>)>) {
     let rel = rel_of(dir, base);
     let rel = if rel == "." { String::new() } else { rel };
     for abs in audio_files_in(dir) {
@@ -1024,292 +1028,6 @@ fn release_group_id_of(album: &ScannedAlbum) -> Option<String> {
         .releases
         .iter()
         .find_map(|r| r.tracks.iter().find_map(|t| t.mb_release_group_id.clone()))
-}
-
-// ---------------------------------------------------------------------------
-// Cover caching (music-specific: loose folder images + embedded art fallback)
-// ---------------------------------------------------------------------------
-
-/// Desired cover set for an album/artist folder: loose images in the folder;
-/// for albums with none, the default release's folder; else first track's
-/// embedded picture (written to cache as "embedded.jpg" — media folders are
-/// read-only). Returns (source_filename, produce) pairs.
-enum CoverSource {
-    File(PathBuf),
-    Embedded(PathBuf), // audio file to pull the picture from
-}
-
-/// Loose images in `dir` PLUS anything in its `covers/` subfolder (the same
-/// convention video entries use; matched case-insensitively so "Covers"
-/// works on case-sensitive filesystems too), first filename occurrence wins.
-fn folder_cover_files(dir: &Path) -> Vec<(String, CoverSource)> {
-    let covers_dirs: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case("covers"))
-                    .unwrap_or(false)
-        })
-        .collect();
-
-    let mut out: Vec<(String, CoverSource)> = Vec::new();
-    for p in image_files_in(dir)
-        .into_iter()
-        .chain(covers_dirs.iter().flat_map(|d| image_files_in(d)))
-    {
-        if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
-            if !out.iter().any(|(existing, _)| *existing == name) {
-                out.push((name, CoverSource::File(p)));
-            }
-        }
-    }
-    out
-}
-
-/// How likely a filename is to be the album's actual cover: 0 = named as one
-/// (cover/front/folder/album…), 1 = unknown, 2 = named as something else
-/// (booklet pages, photo shoots, back/inlay/tray/disc scans, obi strips).
-/// Negatives are checked FIRST so "back cover" ranks as the back it is.
-fn cover_name_rank(name: &str) -> u8 {
-    let lower = name.to_lowercase();
-    const NEGATIVE: [&str; 12] = [
-        "booklet", "scan", "back", "inlay", "tray", "obi", "foto", "photo", "page", "matrix",
-        "inside", "digipak",
-    ];
-    const POSITIVE: [&str; 4] = ["cover", "front", "folder", "album"];
-    if NEGATIVE.iter().any(|w| lower.contains(w)) {
-        return 2;
-    }
-    if POSITIVE.iter().any(|w| lower.contains(w)) {
-        return 0;
-    }
-    1
-}
-
-/// Cap what a card POOLS (and therefore decodes + thumbnails at build time):
-/// a rip shipping its whole booklet as 148 numbered scans took minutes to
-/// build and buried the cover. Rank by name (stable, so the existing
-/// default-release-first folder order breaks ties), keep every positively
-/// named cover no matter what, and fill to the cap with the rest in order —
-/// a folder of nothing but booklet scans still yields its first pages rather
-/// than a blank card. Files past the cap stay on disk untouched; they're
-/// just not cached.
-const MAX_POOLED_COVERS: usize = 12;
-fn rank_and_cap(mut list: Vec<(String, CoverSource)>) -> Vec<(String, CoverSource)> {
-    list.sort_by_key(|(name, _)| cover_name_rank(name));
-    let mut out: Vec<(String, CoverSource)> = Vec::new();
-    for (name, src) in list {
-        if cover_name_rank(&name) == 0 || out.len() < MAX_POOLED_COVERS {
-            out.push((name, src));
-        }
-    }
-    out
-}
-
-fn desired_covers(folder_abs: &Path, album: Option<&ScannedAlbum>) -> Vec<(String, CoverSource)> {
-    let mut out = folder_cover_files(folder_abs);
-    let Some(album) = album else { return rank_and_cap(out) };
-
-    fn add(out: &mut Vec<(String, CoverSource)>, name: String, src: CoverSource) {
-        if !out.iter().any(|(existing, _)| *existing == name) {
-            out.push((name, src));
-        }
-    }
-
-    // Every release pools its art into the card, default release first so its
-    // bare (unprefixed) names keep matching cover rows cached by earlier
-    // builds. Art is looked for in each release's own folder AND every folder
-    // its tracks actually live in — disc subfolders (CD1/CD2 rips) and
-    // merged/combined-in source folders both surface through the track paths,
-    // which a release-folder-only walk would miss.
-    let mut order: Vec<usize> = (0..album.releases.len()).collect();
-    if album.default_release < order.len() {
-        let d = order.remove(album.default_release);
-        order.insert(0, d);
-    }
-    for idx in order {
-        let release = &album.releases[idx];
-        let mut folders: Vec<PathBuf> = vec![release.folder_abs.clone()];
-        for t in &release.tracks {
-            if let Some(parent) = t.abs.parent() {
-                if !folders.iter().any(|f| f.as_path() == parent) {
-                    folders.push(parent.to_path_buf());
-                }
-            }
-        }
-        for folder in &folders {
-            // The album root and the default release's folder keep bare
-            // filenames; everything else is prefixed with its folder name so
-            // same-named art (folder.jpg everywhere) coexists in the picker
-            // instead of deduping away.
-            let bare = folder.as_path() == folder_abs
-                || (idx == album.default_release && folder == &release.folder_abs);
-            let prefix = if bare {
-                None
-            } else {
-                folder.file_name().map(|n| n.to_string_lossy().to_string())
-            };
-            let files = folder_cover_files(folder);
-            if files.is_empty() {
-                // No file art here: fall back to the embedded picture of the
-                // first track living in this folder, keyed per folder so each
-                // source's art still reaches the picker.
-                let first_here = release
-                    .tracks
-                    .iter()
-                    .find(|t| t.abs.parent() == Some(folder.as_path()));
-                if let Some(t) = first_here {
-                    let name = match &prefix {
-                        Some(p) => format!("{p}_embedded.jpg"),
-                        None => "embedded.jpg".to_string(),
-                    };
-                    add(&mut out, name, CoverSource::Embedded(t.abs.clone()));
-                }
-                continue;
-            }
-            for (name, src) in files {
-                let keyed = match &prefix {
-                    Some(p) => format!("{p}_{name}"),
-                    None => name,
-                };
-                add(&mut out, keyed, src);
-            }
-        }
-    }
-    let mut out = rank_and_cap(out);
-
-    // Art ABOVE the album reaches it too (user rule: a cover applies to
-    // everything beside and below it, folder-wise) — a box-set folder whose
-    // front.jpg sits over per-disc album folders, or art kept at the artist
-    // level. Walked nearest-first up to (not including) the library base,
-    // keyed by the folder's leaf so it can't collide with the album's own
-    // names, and appended AFTER the album's own art so nothing above ever
-    // outranks a cover that lives with the files. Fills only the room left
-    // under the cap.
-    let depth = Path::new(&album.folder_rel).components().count();
-    let mut above: Vec<(String, CoverSource)> = Vec::new();
-    let mut ancestor = album.folder_abs.parent();
-    for _ in 1..depth {
-        let Some(dir) = ancestor else { break };
-        let leaf = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        for (name, src) in folder_cover_files(dir) {
-            let keyed = format!("{leaf}_{name}");
-            if !out.iter().any(|(e, _)| *e == keyed) && !above.iter().any(|(e, _)| *e == keyed) {
-                above.push((keyed, src));
-            }
-        }
-        ancestor = dir.parent();
-    }
-    let room = MAX_POOLED_COVERS.saturating_sub(out.len());
-    out.extend(rank_and_cap(above).into_iter().take(room));
-    out
-}
-
-/// The covers an album's card pools: what its folders hold, or — for an
-/// album synced from a server — exactly the pictures the sync fetched.
-fn album_covers(album: &ScannedAlbum) -> Vec<(String, CoverSource)> {
-    match &album.cover_files {
-        Some(files) => files
-            .iter()
-            .map(|(name, path)| (name.clone(), CoverSource::File(path.clone())))
-            .collect(),
-        None => desired_covers(&album.folder_abs, Some(album)),
-    }
-}
-
-fn produce_cover_bytes(src: &CoverSource) -> Option<Vec<u8>> {
-    match src {
-        CoverSource::File(p) => std::fs::read(p).ok(),
-        CoverSource::Embedded(audio) => {
-            let tagged = Probe::open(audio).ok()?.read().ok()?;
-            let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
-            tag.pictures().first().map(|pic| pic.data().to_vec())
-        }
-    }
-}
-
-/// Diff-aware cover sync for one music entry folder (mirrors the video
-/// sync_cached_images_for_entry conventions: cache under <rel>/covers/ with a
-/// covers_thumb/ sibling the grid loads directly).
-async fn sync_music_covers(
-    pool: &SqlitePool,
-    library_id: &str,
-    cache_base: &Path,
-    entry_rel: &str,
-    desired: &[(String, CoverSource)],
-) -> Result<(), String> {
-    let cache_dir = cache_base.join(entry_rel).join("covers");
-    let thumb_dir = cache_base.join(entry_rel).join("covers_thumb");
-
-    let db_rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT source_filename, cached_path FROM cached_images
-         WHERE library_id = ? AND entry_folder_path = ? AND image_type = 'cover' AND origin = 'library'",
-    )
-    .bind(library_id)
-    .bind(entry_rel)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let want: HashSet<&str> = desired.iter().map(|(n, _)| n.as_str()).collect();
-    for (filename, cached_path) in &db_rows {
-        if !want.contains(filename.as_str()) {
-            let _ = std::fs::remove_file(cached_path);
-            let _ = std::fs::remove_file(thumb_dir.join(filename));
-            sqlx::query(
-                "DELETE FROM cached_images WHERE library_id = ? AND entry_folder_path = ?
-                 AND image_type = 'cover' AND source_filename = ? AND origin = 'library'",
-            )
-            .bind(library_id)
-            .bind(entry_rel)
-            .bind(filename)
-            .execute(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        }
-    }
-
-    let have: HashSet<String> = db_rows.into_iter().map(|(f, _)| f).collect();
-    let _ = std::fs::create_dir_all(&cache_dir);
-    let _ = std::fs::create_dir_all(&thumb_dir);
-    for (filename, source) in desired {
-        if have.contains(filename) {
-            continue;
-        }
-        let Some(bytes) = produce_cover_bytes(source) else { continue };
-        let cached = cache_dir.join(filename);
-        if std::fs::write(&cached, &bytes).is_err() {
-            continue;
-        }
-        // Same undecodable-format fallback as the video pipeline (AVIF et al).
-        let thumbed = image::load_from_memory(&bytes)
-            .ok()
-            .and_then(|img| img.thumbnail(600, 900).save(thumb_dir.join(filename)).ok())
-            .is_some();
-        if !thumbed {
-            let _ = std::fs::copy(&cached, thumb_dir.join(filename));
-        }
-        sqlx::query(
-            "INSERT OR REPLACE INTO cached_images
-                (library_id, entry_folder_path, image_type, source_filename, cached_path, origin)
-             VALUES (?, ?, 'cover', ?, ?, 'library')",
-        )
-        .bind(library_id)
-        .bind(entry_rel)
-        .bind(filename)
-        .bind(cached.to_string_lossy().to_string())
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1851,7 +1569,7 @@ async fn insert_album(
         library_id,
         cache_base,
         &album.folder_rel,
-        &album_covers(album),
+        album_covers(album),
     )
     .await?;
     // The album-level fields (title, date, type) resolve over the tag tier
@@ -2207,6 +1925,7 @@ fn album_stamp(album: &ScannedAlbum, sort_order: i64) -> i64 {
                 release_key,
                 identity_key,
                 tag_tier,
+                pictures,
             } = t;
             // A map lists its entries in no fixed order.
             let mut extra: Vec<(&&str, &String)> = extra.iter().collect();
@@ -2222,6 +1941,11 @@ fn album_stamp(album: &ScannedAlbum, sort_order: i64) -> i64 {
                     (extra, release_key, identity_key, tag_tier),
                 )
             );
+            // Only where there are any: a server's songs have none, and
+            // every stamp stored before this field still says the same.
+            if !pictures.is_empty() {
+                let _ = write!(s, "{pictures:?}");
+            }
         }
     }
     xxhash_rust::xxh3::xxh3_64(s.as_bytes()) as i64
@@ -2407,7 +2131,7 @@ async fn reconcile_album(
         library_id,
         cache_base,
         &album.folder_rel,
-        &album_covers(album),
+        album_covers(album),
     )
     .await?;
     crate::music_edit::resolve_album_fields(pool, album_entry_id, true).await?;
@@ -3365,7 +3089,7 @@ pub(crate) async fn insert_artist_row(
     .await?;
 
     if let Some((rel, abs)) = &parent {
-        sync_music_covers(pool, library_id, cache_base, rel, &desired_covers(abs, None)).await?;
+        sync_music_covers(pool, library_id, cache_base, rel, folder_covers(abs)).await?;
     }
     Ok(artist_entry_id)
 }
@@ -4718,7 +4442,7 @@ pub(crate) async fn reconcile_scanned(
                         .map_err(|e| e.to_string())?;
                 }
                 if let Some((rel, abs)) = &parent {
-                    sync_music_covers(pool, library_id, cache_base, rel, &desired_covers(abs, None))
+                    sync_music_covers(pool, library_id, cache_base, rel, folder_covers(abs))
                         .await?;
                 }
                 id
@@ -5074,6 +4798,15 @@ pub(crate) async fn reconcile_scanned(
     // Match-side rows keyed to entities this scan deleted (no FK to cascade
     // them): suppressions, queue rows, id-keyed suggestion cards.
     crate::music_mb::sweep_dead_match_rows(pool, library_id).await?;
+    // A scan of the whole library rebuilt every album from its tiers, so
+    // whatever a cut-off pass left waiting for that is done.
+    if scope.is_none() {
+        sqlx::query("DELETE FROM mb_regroup WHERE library_id = ?")
+            .bind(library_id)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     // Albums that look like one album — recomputed whole (a few queries over
     // the album rows; cheap next to the scan) so a scoped run that merged or
@@ -5332,22 +5065,12 @@ const ARTIST_ALBUM_ROWS_SQL: &str =
        AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = al.id)
      ORDER BY al.sort_order, al.release_date, al.sort_title COLLATE NOCASE";
 
-async fn covers_for(
+pub(crate) async fn covers_for(
     pool: &SqlitePool,
     library_id: &str,
     folder_path: &str,
 ) -> Result<Vec<String>, String> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT cached_path FROM cached_images
-         WHERE library_id = ? AND entry_folder_path = ? AND image_type = 'cover'
-         ORDER BY source_filename",
-    )
-    .bind(library_id)
-    .bind(folder_path)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(rows.into_iter().map(|(p,)| p).collect())
+    Ok(cover_rows(pool, library_id, folder_path).await?.into_iter().map(|c| c.path).collect())
 }
 
 /// A display credit from a stamped row: the spelling AS CREDITED (what the
@@ -6008,16 +5731,11 @@ pub async fn get_album_detail(
     // files with their source folder's leaf ("{leaf}_{name}") while the album
     // root and the default release keep bare names — so ownership is
     // recoverable from the cached filename alone.
-    let cover_rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT source_filename, cached_path FROM cached_images
-         WHERE library_id = ? AND entry_folder_path = ? AND image_type = 'cover'
-         ORDER BY source_filename",
-    )
-    .bind(&library_id)
-    .bind(&folder_path)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let cover_rows: Vec<(String, String)> = cover_rows(pool, &library_id, &folder_path)
+        .await?
+        .into_iter()
+        .map(|c| (c.filename, c.path))
+        .collect();
     // The user's per-release cover picks, folder-keyed (case-folded).
     let pref_covers: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
         "SELECT folder_path, cover FROM album_release_pref
@@ -6728,10 +6446,11 @@ pub async fn get_track_queue_items(
                 .unwrap_or(rfolder)
                 .to_lowercase();
             sqlx::query_scalar::<_, String>(
-                "SELECT cached_path FROM cached_images
-                 WHERE library_id = ? AND entry_folder_path = ? AND image_type = 'cover'
-                   AND LOWER(source_filename) LIKE ? ESCAPE '^'
-                 ORDER BY source_filename LIMIT 1",
+                "SELECT ci.cached_path FROM cached_images ci
+                 LEFT JOIN cover_place cp ON cp.image_id = ci.id
+                 WHERE ci.library_id = ? AND ci.entry_folder_path = ? AND ci.image_type = 'cover'
+                   AND LOWER(ci.source_filename) LIKE ? ESCAPE '^'
+                 ORDER BY cp.place IS NULL, cp.place, ci.source_filename LIMIT 1",
             )
             .bind(&library_id)
             .bind(folder)
@@ -6866,23 +6585,14 @@ pub(crate) async fn release_covers(
         })
     };
 
-    let cover_rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT source_filename, cached_path, origin FROM cached_images
-         WHERE library_id = ? AND entry_folder_path = ? AND image_type = 'cover'
-         ORDER BY source_filename",
-    )
-    .bind(&library_id)
-    .bind(&album_folder)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    let covers: Vec<crate::commands::CoverInfo> = cover_rows
+    let covers: Vec<crate::commands::CoverInfo> = cover_rows(pool, &library_id, &album_folder)
+        .await?
         .into_iter()
-        .filter(|(name, _, _)| {
-            let lower = name.to_lowercase();
+        .filter(|c| {
+            let lower = c.filename.to_lowercase();
             owns(&my_leaves, &lower) || (is_default != 0 && !owns(&all_leaves, &lower))
         })
-        .map(|(_, path, origin)| crate::commands::CoverInfo { path, origin })
+        .map(|c| crate::commands::CoverInfo { path: c.path, origin: c.origin })
         .collect();
 
     let selected: Option<String> = sqlx::query_scalar(
@@ -7069,6 +6779,127 @@ pub async fn get_artist_loved_counts(
     library_id: String,
 ) -> Result<Vec<(i64, i64, i64)>, String> {
     artist_loved_counts(&state.app_db, &library_id).await
+}
+
+/// What a music library comes down to with its liked-only filter on (the
+/// heart beside its name in the sidebar). Any heart counts, liked or loved.
+#[derive(Serialize)]
+pub struct LikedScope {
+    pub tracks: Vec<LikedTrack>,
+    /// Artists with a hearted track, by the "Most liked" sort's rule: a guest
+    /// on somebody else's album isn't one for it.
+    pub artists: Vec<i64>,
+    /// Genre → how many albums with a hearted track carry it, A–Z.
+    pub genres: Vec<crate::commands::GenreSummary>,
+    /// (playlist, items at its top level): its hearted tracks and its folders.
+    pub playlists: Vec<(i64, i64)>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LikedTrack {
+    pub id: i64,
+    /// None for a loose track.
+    pub album_id: Option<i64>,
+    pub sound: bool,
+    /// Everyone credited on the track who has a page.
+    pub artist_ids: Vec<i64>,
+}
+
+/// The other names a library's artists answer to, for the Search page:
+/// (artist, name) for each.
+#[tauri::command]
+pub async fn get_artist_aliases(
+    state: State<'_, AppState>,
+    library_id: String,
+) -> Result<Vec<(i64, String)>, String> {
+    sqlx::query_as(
+        "SELECT aa.artist_id, aa.name FROM artist_alias aa
+         JOIN media_entry me ON me.id = aa.artist_id
+         WHERE me.library_id = ?
+         ORDER BY aa.artist_id, aa.id",
+    )
+    .bind(&library_id)
+    .fetch_all(&state.app_db)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_liked_scope(
+    state: State<'_, AppState>,
+    library_id: String,
+) -> Result<LikedScope, String> {
+    liked_scope(&state.app_db, &library_id).await
+}
+
+async fn liked_scope(pool: &SqlitePool, library_id: &str) -> Result<LikedScope, String> {
+    let rows: Vec<(i64, Option<i64>, bool, Option<String>)> = sqlx::query_as(
+        "SELECT tl.track_id,
+                (SELECT ar.album_id FROM track_release tr JOIN album_release ar ON ar.id = tr.release_id
+                 WHERE tr.track_id = tl.track_id
+                   AND NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = ar.album_id)),
+                EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = me.parent_id),
+                (SELECT GROUP_CONCAT(tc.artist_id) FROM track_credit tc
+                 WHERE tc.track_id = tl.track_id AND tc.artist_id IS NOT NULL)
+         FROM track_loved tl
+         JOIN media_entry me ON me.id = tl.track_id
+         WHERE me.library_id = ?",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let genres: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT g.name, COUNT(*)
+         FROM genre g
+         JOIN album_genre ag ON ag.genre_id = g.id
+         JOIN media_entry me ON me.id = ag.album_id AND me.library_id = ?
+         WHERE NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = ag.album_id)
+           AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = ag.album_id)
+           AND EXISTS (SELECT 1 FROM album_release ar
+                       JOIN track_release tr ON tr.release_id = ar.id
+                       JOIN track_loved tl ON tl.track_id = tr.track_id
+                       WHERE ar.album_id = ag.album_id)
+         GROUP BY g.id
+         ORDER BY g.name COLLATE NOCASE ASC",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let playlists: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT p.id,
+                (SELECT COUNT(*) FROM media_link ml
+                 JOIN track_loved tl ON tl.track_id = ml.target_entry_id
+                 WHERE ml.parent_playlist_id = p.id)
+              + (SELECT COUNT(*) FROM media_playlist_collection c WHERE c.parent_playlist_id = p.id)
+         FROM media_playlist p WHERE p.library_id = ?",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(LikedScope {
+        tracks: rows
+            .into_iter()
+            .map(|(id, album_id, sound, artists)| LikedTrack {
+                id,
+                album_id,
+                sound,
+                artist_ids: artists
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter_map(|a| a.parse().ok())
+                    .collect(),
+            })
+            .collect(),
+        artists: artist_loved_counts(pool, library_id).await?.into_iter().map(|(id, _, _)| id).collect(),
+        genres: genres
+            .into_iter()
+            .map(|(name, count)| crate::commands::GenreSummary { name, count })
+            .collect(),
+        playlists,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -7957,6 +7788,49 @@ pub(crate) mod tests {
         rescan_scoped(pool, dir, None, files).await;
     }
 
+    /// The liked-only filter keeps what a hearted track is on, and nothing
+    /// else; a guest on the track is its credit, not one of the artists.
+    #[tokio::test]
+    async fn the_liked_filter_keeps_only_what_has_a_heart() {
+        let (dir, pool) = names_library("liked-scope").await;
+        rescan(&pool, &dir, &[("Liked", &["Owner", "Guest"]), ("Not", &["Other"])]).await;
+        let empty = liked_scope(&pool, "lib1").await.unwrap();
+        assert!(empty.tracks.is_empty() && empty.artists.is_empty() && empty.genres.is_empty());
+
+        let id = |sql: &'static str| {
+            let pool = pool.clone();
+            async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await.unwrap() }
+        };
+        let album = id("SELECT id FROM album WHERE title = 'Liked'").await;
+        let track = id("SELECT t.id FROM track t JOIN media_entry me ON me.id = t.id
+                        JOIN album al ON al.id = me.parent_id WHERE al.title = 'Liked'").await;
+        let owner = id("SELECT id FROM artist WHERE title = 'Owner'").await;
+        let guest = id("SELECT id FROM artist WHERE title = 'Guest'").await;
+        sqlx::query("INSERT INTO track_loved (track_id, level) VALUES (?, 'loved')")
+            .bind(track)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for sql in ["INSERT INTO genre (name) VALUES ('Rock')",
+                    "INSERT INTO album_genre (album_id, genre_id) SELECT a.id, g.id FROM album a, genre g WHERE g.name = 'Rock'",
+                    "INSERT INTO media_playlist (library_id, title) VALUES ('lib1', 'P')",
+                    "INSERT INTO media_link (target_entry_id, parent_playlist_id) SELECT t.id, p.id FROM track t, media_playlist p"] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let s = liked_scope(&pool, "lib1").await.unwrap();
+        assert_eq!(s.tracks.len(), 1);
+        assert_eq!((s.tracks[0].id, s.tracks[0].album_id, s.tracks[0].sound), (track, Some(album), false));
+        let mut credits = s.tracks[0].artist_ids.clone();
+        credits.sort();
+        let mut both = vec![owner, guest];
+        both.sort();
+        assert_eq!(credits, both);
+        assert_eq!(s.artists, [owner]);
+        assert_eq!(s.genres.iter().map(|g| (g.name.as_str(), g.count)).collect::<Vec<_>>(), [("Rock", 1)]);
+        assert_eq!(s.playlists.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Every page, oldest first.
     async fn all_pages(pool: &SqlitePool) -> Vec<(i64, String)> {
         sqlx::query_as("SELECT id, title FROM artist ORDER BY id").fetch_all(pool).await.unwrap()
@@ -8475,34 +8349,6 @@ pub(crate) mod tests {
             vec!["Skrillex".to_string(), "The Doors".to_string()],
             "joint credit survives on the collab track"
         );
-    }
-
-    /// Booklet-scan dumps must not bury the cover or blow up the build:
-    /// positively named art always survives, negatives sort last, and the
-    /// pool caps out — but a folder of ONLY scans still yields its first
-    /// pages instead of a blank card.
-    #[test]
-    fn cover_pool_ranks_and_caps() {
-        assert_eq!(cover_name_rank("cover.jpg"), 0);
-        assert_eq!(cover_name_rank("Folder.png"), 0);
-        assert_eq!(cover_name_rank("IMG_4412.jpg"), 1);
-        assert_eq!(cover_name_rank("Bad-25-Booklet-JP-06.jpg"), 2);
-        assert_eq!(cover_name_rank("Back Cover.jpg"), 2, "negatives beat positives");
-
-        let f = |n: &str| (n.to_string(), CoverSource::File(PathBuf::from(n)));
-        // A scan dump plus one real cover: the cover leads, the pool caps.
-        let mut list: Vec<(String, CoverSource)> =
-            (1..=30).map(|i| f(&format!("Booklet-{i:02}.jpg"))).collect();
-        list.push(f("cover.jpg"));
-        let out = rank_and_cap(list);
-        assert_eq!(out[0].0, "cover.jpg");
-        assert_eq!(out.len(), MAX_POOLED_COVERS);
-        // Nothing but scans: first pages survive rather than nothing.
-        let only_scans: Vec<(String, CoverSource)> =
-            (1..=148).map(|i| f(&format!("Booklet-{i:03}.jpg"))).collect();
-        let out = rank_and_cap(only_scans);
-        assert_eq!(out.len(), MAX_POOLED_COVERS);
-        assert_eq!(out[0].0, "Booklet-001.jpg");
     }
 
     /// Tag-read + grouping against a real artist folder from the user's

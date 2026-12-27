@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
@@ -7,15 +7,16 @@ import { Skeleton, useHandoff } from "@/components/ui/skeleton";
 import { TmdbMatchDialog } from "@/components/TmdbMatchDialog";
 import { TmdbShowMatchDialog } from "@/components/TmdbShowMatchDialog";
 import { fetchShowSeasons } from "@/components/tmdbMatchEngine";
-import type { MovieDetail, ShowDetail } from "@/types";
-import { Film, Tv } from "lucide-react";
+import { VideoMatchBanner } from "@/components/LibraryRunUi";
+import { useLibraryRuns } from "@/hooks/libraryRuns";
+import type { Library, MovieDetail, ShowDetail, TmdbBulkTargets } from "@/types";
+import { CircleSlash, Film, Tv } from "lucide-react";
 
-/** The video metadata center — the persistent analog of the music one: how
- *  matched the library is, every unmatched movie/show with its last attempt
- *  status ('notfound' / 'ambiguous' / never tried), each resolvable through
- *  the per-entry match dialogs, and a re-run entry into the bulk matcher.
- *  Rendered inside the import wizard's Review step and as a standalone dialog
- *  from the sidebar. */
+/** The video metadata center — the persistent analog of the music one: the
+ *  bulk matcher's banner, how matched the library is, every unmatched
+ *  movie/show with its last attempt status ('notfound' / 'ambiguous' / never
+ *  tried), each resolvable through the per-entry match dialogs or ignored,
+ *  and the ignored ones at the end. */
 
 interface UnmatchedRow {
   id: number;
@@ -23,7 +24,11 @@ interface UnmatchedRow {
   year: string | null;
   status: string | null;
   detail: string | null;
+  /** Set aside by hand: out of the bulk match and the totals. */
+  ignored: boolean;
 }
+
+type Kind = "movie" | "show";
 
 interface VideoMatchReport {
   movies: UnmatchedRow[];
@@ -41,40 +46,75 @@ function statusLabel(status: string | null): { text: string; className: string }
 }
 
 export function VideoMetadataCenter({
-  libraryId,
-  reloadKey = 0,
+  library,
   onChanged,
 }: {
-  libraryId: string;
-  /** Bump to refetch (e.g. when the hosting dialog reopens). */
-  reloadKey?: number;
+  library: Library;
   /** Metadata changed (a match applied) — the host invalidates caches. */
   onChanged?: () => void;
 }) {
+  const libraryId = library.id;
+  const run = useLibraryRuns().runFor(libraryId);
+  const matching = run?.kind === "match";
   const [report, setReport] = useState<VideoMatchReport | null>(null);
+  // What the banner works from. Cleared as a run starts or ends: it must
+  // come back counting what the run left, not what it started with.
+  const [work, setWork] = useState<{ targets: TmdbBulkTargets; settings: Record<string, string> } | null>(null);
+  useLayoutEffect(() => setWork(null), [matching]);
   const [loading, setLoading] = useState(true);
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const [reviewing, setReviewing] = useState<{ kind: "movie" | "show"; row: UnmatchedRow } | null>(null);
+  const [reviewing, setReviewing] = useState<{ kind: Kind; row: UnmatchedRow } | null>(null);
   const [reviewingDetail, setReviewingDetail] = useState<MovieDetail | ShowDetail | null>(null);
   // Row whose Match… button is fetching its detail — that button shows a spinner.
   const [openingId, setOpeningId] = useState<number | null>(null);
 
+  // The list and the banner are read together so they land together. Only
+  // the latest read counts: one that began before a match or an ignore must
+  // not put the title back.
+  const readRef = useRef(0);
   const refresh = useCallback(async () => {
+    const read = ++readRef.current;
     try {
-      setReport(await invoke<VideoMatchReport>("get_video_match_report", { libraryId }));
+      const [next, targets, settings] = await Promise.all([
+        invoke<VideoMatchReport>("get_video_match_report", { libraryId }),
+        invoke<TmdbBulkTargets>("get_tmdb_bulk_targets", { libraryId }),
+        invoke<Record<string, string>>("get_settings"),
+      ]);
+      if (read !== readRef.current) return;
+      setReport(next);
+      setWork({ targets, settings });
     } catch (e) {
       console.error("Failed to load match report:", e);
     } finally {
-      setLoading(false);
+      if (read === readRef.current) setLoading(false);
     }
   }, [libraryId]);
 
+  // On arrival, and again as a run starts or ends.
   useEffect(() => {
-    setLoading(true);
     void refresh();
-  }, [refresh, reloadKey]);
+  }, [refresh, matching]);
 
-  const openReview = useCallback(async (kind: "movie" | "show", row: UnmatchedRow) => {
+  // Adding the TMDB token (or turning OMDB on) while the banner is up.
+  useEffect(() => {
+    const onSaved = () => void refresh();
+    window.addEventListener("waverunner:settings-saved", onSaved);
+    return () => window.removeEventListener("waverunner:settings-saved", onSaved);
+  }, [refresh]);
+
+  const setIgnored = useCallback(
+    async (row: UnmatchedRow, ignored: boolean) => {
+      try {
+        await invoke("set_tmdb_ignored", { entryId: row.id, ignored });
+      } catch (e) {
+        toast.error(String(e));
+      }
+      await refresh();
+    },
+    [refresh],
+  );
+
+  const openReview = useCallback(async (kind: Kind, row: UnmatchedRow) => {
     setOpeningId(row.id);
     try {
       if (kind === "movie") {
@@ -97,26 +137,45 @@ export function VideoMetadataCenter({
 
   const { stage, skeletonSeen, shown, contentVisible } = useHandoff(!loading && !!report, bodyRef);
 
-  const section = (kind: "movie" | "show", label: string, rows: UnmatchedRow[]) =>
+  const listed = (kind: Kind, ignored: boolean) =>
+    ((kind === "movie" ? report?.movies : report?.shows) ?? [])
+      .filter((row) => row.ignored === ignored)
+      .map((row) => ({ kind, row }));
+  const movies = listed("movie", false);
+  const shows = listed("show", false);
+  const ignored = [...listed("movie", true), ...listed("show", true)];
+
+  const section = (icon: React.ReactNode, label: string, rows: { kind: Kind; row: UnmatchedRow }[]) =>
     rows.length > 0 && (
       <div className="flex flex-col gap-1.5">
         <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          {kind === "movie" ? <Film size={13} /> : <Tv size={13} />}
+          {icon}
           {label}
         </p>
         <div className="flex flex-col gap-1">
-          {rows.map((row) => {
+          {rows.map(({ kind, row }) => {
             const st = statusLabel(row.status);
             return (
               <div
                 key={row.id}
                 className="flex items-center justify-between gap-2 rounded-md border border-border px-3 py-1.5"
               >
-                <span className="min-w-0 flex-1 truncate text-sm">
+                <span className={`min-w-0 flex-1 truncate text-sm ${row.ignored ? "text-muted-foreground" : ""}`}>
                   {row.title}
                   {row.year ? ` (${row.year})` : ""}
                 </span>
-                <span className={`shrink-0 text-xs ${st.className}`}>{st.text}</span>
+                {!row.ignored && <span className={`shrink-0 text-xs ${st.className}`}>{st.text}</span>}
+                {/* Not while a run is on: it already has its list. */}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="gap-1.5"
+                  disabled={matching}
+                  onClick={() => void setIgnored(row, !row.ignored)}
+                >
+                  <CircleSlash size={13} />
+                  {row.ignored ? "Un-ignore" : "Ignore"}
+                </Button>
                 <Button
                   size="sm"
                   variant="outline"
@@ -135,6 +194,16 @@ export function VideoMetadataCenter({
     );
 
   return (
+    <>
+    {shown && work && !matching && (
+      <VideoMatchBanner
+        library={library}
+        targets={work.targets}
+        settings={work.settings}
+        afterScan={run?.kind === "prompt"}
+        className="-mx-4 -mt-2 mb-2 shrink-0"
+      />
+    )}
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden pb-4">
       <div ref={bodyRef} className="relative">
       {/* Skeleton after 500ms, then out / content in — the same hand-off as
@@ -168,20 +237,22 @@ export function VideoMetadataCenter({
               report.total_shows > 0
                 ? `${report.matched_shows} of ${report.total_shows} shows matched`
                 : null,
+              ignored.length > 0 ? `${ignored.length} ignored` : null,
             ]
               .filter(Boolean)
               .join(" · ") || "No movies or shows in this library."}
           </p>
 
-          {report.movies.length === 0 && report.shows.length === 0 && (
+          {movies.length === 0 && shows.length === 0 && (
             <p className="text-sm text-muted-foreground">
-              Everything is matched to TMDB. New files picked up by a rescan will show
-              up here until they're matched.
+              Everything is matched to TMDB{ignored.length > 0 ? " or ignored" : ""}. New files
+              picked up by a rescan will show up here until they're matched.
             </p>
           )}
 
-          {section("movie", "Unmatched movies", report.movies)}
-          {section("show", "Unmatched shows", report.shows)}
+          {section(<Film size={13} />, "Unmatched movies", movies)}
+          {section(<Tv size={13} />, "Unmatched shows", shows)}
+          {section(<CircleSlash size={13} />, "Ignored", ignored)}
         </div>
       )}
       </div>
@@ -234,6 +305,7 @@ export function VideoMetadataCenter({
                   toast.success(`${title}: seasons & episodes updated`, { id: toastId });
                 }
                 onChanged?.();
+                void refresh(); // the banner's season and episode counts
               } catch (e) {
                 toast.error(String(e));
               }
@@ -241,6 +313,7 @@ export function VideoMetadataCenter({
           }}
       />
     </div>
+    </>
   );
 }
 
@@ -248,12 +321,13 @@ export function VideoMetadataCenter({
  *  opt-out: the whole video center is TMDB/OMDB-backed, so an opted-out
  *  library gets the notice (with the way back on) instead. */
 export function VideoMetadataCenterPage({
-  libraryId,
+  library,
   onChanged,
 }: {
-  libraryId: string;
+  library: Library;
   onChanged?: () => void;
 }) {
+  const libraryId = library.id;
   const [online, setOnline] = useState<boolean | null>(null);
   useEffect(() => {
     setOnline(null);
@@ -295,5 +369,5 @@ export function VideoMetadataCenterPage({
       </div>
     );
   }
-  return <VideoMetadataCenter libraryId={libraryId} onChanged={onChanged} />;
+  return <VideoMetadataCenter key={libraryId} library={library} onChanged={onChanged} />;
 }

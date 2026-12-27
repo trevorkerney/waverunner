@@ -23,6 +23,17 @@ use std::path::Path;
 /// no longer something a playlist holds — adding one adds its episodes.
 pub const SCHEMA_EPOCH: i64 = 3;
 
+/// Where each cached cover of a music entry comes in the order they are
+/// shown (0 = the one an album shows until the user picks), and whether it
+/// is a picture from the files' tags. Written by the scan (music_covers.rs);
+/// a row goes with its picture.
+pub(crate) const COVER_PLACE_TABLE: &str = "CREATE TABLE IF NOT EXISTS cover_place (
+    image_id INTEGER PRIMARY KEY,
+    place INTEGER NOT NULL,
+    from_tags INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (image_id) REFERENCES cached_images(id) ON DELETE CASCADE
+)";
+
 async fn open_pool(db_url: &str) -> Result<SqlitePool, sqlx::Error> {
     SqlitePoolOptions::new()
         .max_connections(5)
@@ -1248,10 +1259,11 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     .execute(&pool)
     .await?;
 
-    // The pass's release resolution (music_mb::resolve_releases) for a
-    // version it did NOT pin: how the group's releases fit the files, for
-    // the picker. kind: 'equivalent' (several fit with identical track
-    // lists — one click), 'narrowed' (several fit, ranked), 'none', or
+    // The pass's release resolution (music_mb::resolve_releases) for one
+    // version: how the group's releases fit the files, for the picker.
+    // kind: 'certain' (one fits on everything — one click), 'equivalent'
+    // (several fit with identical track lists — one click), 'narrowed'
+    // (several fit, ranked), 'none', or
     // 'declined' (the person unmatched a release here — the pass leaves
     // the version alone). signature = the files + the group's release
     // list the verdict was reached on; a different one re-resolves.
@@ -1435,6 +1447,31 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
             evidence_key TEXT NOT NULL,
             credits_json TEXT NOT NULL,
             PRIMARY KEY (entity_id, evidence_key)
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Albums a match wrote on whose scoped rescan hasn't run yet: a pass
+    // does them all at its end, and one that was cut off leaves them here
+    // for the next (music_mb::queue_regroup).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS mb_regroup (
+            album_id INTEGER PRIMARY KEY,
+            library_id TEXT NOT NULL,
+            FOREIGN KEY (album_id) REFERENCES album(id) ON DELETE CASCADE
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Releases MusicBrainz merged into another: the id that went away and
+    // the one it answers to now. Tells a file still carrying the old id
+    // from one that names a different release.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS mb_release_merged (
+            old_id TEXT PRIMARY KEY,
+            new_id TEXT NOT NULL
         )",
     )
     .execute(&pool)
@@ -1828,6 +1865,19 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
             status TEXT NOT NULL,
             detail TEXT,
             attempted_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (entry_id) REFERENCES media_entry(id) ON DELETE CASCADE
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Movies and shows a person set aside as never to be matched (the video
+    // side of music's `mb_ignored`): out of the bulk match and its counts.
+    // Matching one by hand removes its row.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS tmdb_match_ignore (
+            entry_id INTEGER PRIMARY KEY,
+            ignored_at TEXT NOT NULL DEFAULT (datetime('now')),
             FOREIGN KEY (entry_id) REFERENCES media_entry(id) ON DELETE CASCADE
         )",
     )
@@ -2276,6 +2326,8 @@ pub async fn create_app_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> 
     )
     .execute(&pool)
     .await?;
+
+    sqlx::query(COVER_PLACE_TABLE).execute(&pool).await?;
 
     // ── Convenience view ──────────────────────────────────────────────
 

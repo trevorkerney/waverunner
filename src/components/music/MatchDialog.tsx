@@ -14,7 +14,7 @@ import {
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Spinner } from "../ui/spinner";
-import { useMbBusy } from "./MbBusy";
+import { MbFailure, mbFailureText, useMbBusy } from "./MbBusy";
 import { enqueueApply } from "@/lib/applyQueue";
 import { useMatchLock } from "@/hooks/libraryRuns";
 import { FadeIn, SkeletonRows, useSkeletonDelay } from "../ui/skeleton";
@@ -87,6 +87,12 @@ export interface MbStatus {
   /** The viewed release carries the user's "no MusicBrainz counterpart"
    *  declaration — resolved, nothing matched, nothing to do. */
   declared_none: boolean;
+  /** Albums: the viewed release's files still carry the id its match had
+   *  before MusicBrainz merged it into the current one. */
+  old_id_in_tags: boolean;
+  /** Albums: a release id in those files that isn't the match and hasn't
+   *  been looked up — a different release, or a merge nobody knows of. */
+  unknown_tag_id: string | null;
 }
 
 interface MbCandidateRow {
@@ -195,14 +201,19 @@ export function mbStateOf(s: MbStatus | null): {
   // An unidentified artist with a matched album: the pass derives ids from
   // matched credits, so say where that stands (their ask, 2026-10-20)
   // instead of a bare "not matched" beside a green album.
-  if (s.kind === "artist" && s.matched_albums > 0) {
+  if (s.kind === "artist" && s.matched_albums > 0 && s.evidence_left) {
     const albums = `${s.matched_albums} ${s.matched_albums === 1 ? "album" : "albums"} matched`;
-    return s.evidence_left
-      ? { state: "partial", label: `${albums} · the next matching pass checks its credits for this name` }
-      : { state: "none", label: `Not matched · ${albums}, crediting other names` };
+    return { state: "partial", label: `${albums} · the next matching pass checks its credits for this name` };
   }
   if (s.searched_not_found) return { state: "notfound", label: "Searched, not found" };
   return { state: "none", label: s.kind === "album" ? "Release group unknown" : "Not matched" };
+}
+
+/** What a search asks for, besides the dialog's kind. */
+interface MbSearch {
+  query: string;
+  context: string | null;
+  artistMbid: string | null;
 }
 
 export function MatchDialog({
@@ -244,6 +255,36 @@ export function MatchDialog({
   const [useEnglish, setUseEnglish] = useState<Record<string, boolean>>({});
   const [searching, setSearching] = useState(false);
   const mbBusy = useMbBusy();
+  // Every search in this dialog goes through here. A failed one is said
+  // where its results would be, and Retry sends the same search again. Only
+  // the latest counts: closing or searching anew drops the one in flight.
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const searchSeq = useRef(0);
+  const lastSearch = useRef<MbSearch | null>(null);
+  const runSearch = useCallback(
+    async (s: MbSearch) => {
+      const seq = ++searchSeq.current;
+      lastSearch.current = s;
+      setSearching(true);
+      setResults(null);
+      setSearchError(null);
+      try {
+        const rows = await invoke<MbCandidateRow[]>("mb_search_entity", { kind, ...s });
+        if (seq === searchSeq.current) setResults(rows);
+      } catch (e) {
+        if (seq === searchSeq.current) setSearchError(String(e));
+      } finally {
+        if (seq === searchSeq.current) setSearching(false);
+      }
+    },
+    [kind],
+  );
+  // The same for the two lists that load on their own, the discography and
+  // the group's releases (never both on screen): why the last read failed,
+  // and a count that reads again.
+  const [listError, setListError] = useState<string | null>(null);
+  const [listTry, setListTry] = useState(0);
+  const retryList = () => setListTry((n) => n + 1);
   const [busy, setBusy] = useState<string | null>(null);
   // A pass on this library holds every decision here (the backend refuses
   // them); the dialog stays open for looking, its actions wait.
@@ -336,6 +377,9 @@ export function MatchDialog({
     if (!open) return;
     let cancelled = false;
     setResults(null);
+    setSearching(false);
+    setSearchError(null);
+    setListError(null);
     setGroupReleases(null);
     setArtistGroups(null);
     setBrowseChip("all");
@@ -362,28 +406,18 @@ export function MatchDialog({
           if (canBrowse) return;
         }
         if (!s.title.trim()) return;
-        setSearching(true);
-        invoke<MbCandidateRow[]>("mb_search_entity", {
-          kind,
+        void runSearch({
           query: s.title,
           context: s.context || null,
           artistMbid: kind === "track" ? (s.context_mbid ?? null) : null,
-        })
-          .then((rows) => {
-            if (!cancelled) setResults(rows);
-          })
-          .catch((e) => {
-            if (!cancelled) toast.error(String(e));
-          })
-          .finally(() => {
-            if (!cancelled) setSearching(false);
-          });
+        });
       })
       .catch((e) => toast.error(String(e)));
     return () => {
       cancelled = true;
+      searchSeq.current++;
     };
-  }, [open, load, kind]);
+  }, [open, load, kind, runSearch]);
 
   // The artist's own unmatched albums — fetched whenever the artist is
   // unmatched so the "match their releases instead" hint can appear the
@@ -429,8 +463,9 @@ export function MatchDialog({
       .then((r) => {
         // Any verdict with a field shows — including one the person
         // unmatched ('declined') and the field behind a pass pin ('pinned'):
-        // the fits are what they are whatever happened since.
-        if (!stale) setResolve(r && r.candidates.length > 0 ? r : null);
+        // the fits are what they are whatever happened since. And 'none':
+        // judged, nothing fits.
+        if (!stale) setResolve(r && (r.candidates.length > 0 || r.kind === "none") ? r : null);
       })
       .catch(() => {
         if (!stale) setResolve(null);
@@ -450,8 +485,7 @@ export function MatchDialog({
         albumId: entityId,
         releaseDbId: releaseId ?? null,
       });
-      setResolve(r && r.candidates.length > 0 ? r : null);
-      if (!r || r.candidates.length === 0) toast.info("No release of this group fits your files.");
+      setResolve(r && (r.candidates.length > 0 || r.kind === "none") ? r : null);
     } catch (e) {
       toast.error(String(e));
     } finally {
@@ -500,22 +534,7 @@ export function MatchDialog({
     if (!q || !target) return;
     setQuery(q);
     setSearchAll(true);
-    setSearching(true);
-    setResults(null);
-    try {
-      setResults(
-        await invoke<MbCandidateRow[]>("mb_search_entity", {
-          kind,
-          query: q,
-          context: null,
-          artistMbid: target.mbid,
-        }),
-      );
-    } catch (e) {
-      toast.error(String(e));
-    } finally {
-      setSearching(false);
-    }
+    await runSearch({ query: q, context: null, artistMbid: target.mbid });
   };
   // The chip's targets: one artist, or all of them. A single identified
   // credit ignores the chip state entirely.
@@ -561,6 +580,8 @@ export function MatchDialog({
     const tag = (rows: ArtistGroup[], name: string): BrowseRow[] =>
       rows.map((g) => ({ ...g, via: [name] }));
 
+    let failed = false;
+    setListError(null);
     setLoadingGroups(true);
     setGroupsNote(null);
     setGroupsTotal(0);
@@ -631,13 +652,14 @@ export function MatchDialog({
       }
     })()
       .catch((e) => {
-        if (!stale) toast.error(String(e));
+        failed = true;
+        if (!stale) setListError(String(e));
       })
       .finally(() => {
         if (!stale) {
           setLoadingGroups(false);
           setGroupsNote(null);
-          if (perArtist.size === 0) setArtistGroups([]);
+          if (perArtist.size === 0) setArtistGroups(failed ? null : []);
         }
       });
     return () => {
@@ -645,13 +667,14 @@ export function MatchDialog({
     };
     // activeKey stands in for activeTargets (derived each render).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, activeKey]);
+  }, [open, activeKey, listTry]);
   useEffect(() => {
     if (!open || !groupId || status?.declared_none) {
       setGroupReleases(null);
       return;
     }
     let stale = false;
+    setListError(null);
     setLoadingReleases(true);
     // The matched release (album kind stores it as status.mbid): the
     // backend pins it into the list if the group pages past it, so the
@@ -670,10 +693,33 @@ export function MatchDialog({
       }
       // Then the fresh list, swapped in whole once it lands.
       const fresh = await invoke<GroupRelease[]>("mb_group_releases", { groupId, currentReleaseId });
-      if (!stale) setGroupReleases(fresh);
+      if (stale) return;
+      setGroupReleases(fresh);
+      // The matched id isn't on the list: MusicBrainz merged that release
+      // into another, and fetching the list just moved the match to the new
+      // id — read it back, so its row is marked.
+      const listed = (id: string) => fresh.some((r) => r.release_id === id);
+      let reread = !!currentReleaseId && !listed(currentReleaseId);
+      // The files name some other release that isn't on the list either: ask
+      // whether that's just the match's old id. Only a note hangs on the
+      // answer, so a failed lookup stays quiet (the next opening asks again).
+      const tagId = status?.unknown_tag_id;
+      if (!reread && tagId && !listed(tagId)) {
+        setLoadingReleases(false);
+        reread = await invoke<boolean>("mb_look_up_file_release", { releaseId: tagId }).catch(() => false);
+        if (stale) return;
+      }
+      if (reread) {
+        const s = await invoke<MbStatus>("mb_status", {
+          kind,
+          entityId,
+          releaseDbId: releaseId ?? null,
+        });
+        if (!stale) setStatus(s);
+      }
     })()
       .catch((e) => {
-        if (!stale) toast.error(String(e));
+        if (!stale) setListError(String(e));
       })
       .finally(() => {
         if (!stale) setLoadingReleases(false);
@@ -683,7 +729,7 @@ export function MatchDialog({
     };
     // status?.mbid: applying/unmatching a release must refetch so the pinned
     // "current" row tracks the actual match, not the one from dialog-open.
-  }, [open, groupId, status?.mbid]);
+  }, [open, groupId, status?.mbid, listTry]);
 
   // A track whose credited artist is matched searches THAT catalogue, not
   // all of MusicBrainz — same certainty move as the album dialog browsing
@@ -694,22 +740,7 @@ export function MatchDialog({
     const q = queryOverride ?? query;
     const scope =
       kind === "track" && !(allOverride ?? searchAll) ? (status?.context_mbid ?? null) : null;
-    setSearching(true);
-    setResults(null);
-    try {
-      setResults(
-        await invoke<MbCandidateRow[]>("mb_search_entity", {
-          kind,
-          query: q,
-          context: context || null,
-          artistMbid: scope,
-        }),
-      );
-    } catch (e) {
-      toast.error(String(e));
-    } finally {
-      setSearching(false);
-    }
+    await runSearch({ query: q, context: context || null, artistMbid: scope });
   };
 
   const apply = async (mbid: string, mbidKind?: string, preferredName?: string | null) => {
@@ -893,13 +924,12 @@ export function MatchDialog({
   const unmatch = async () => {
     setBusy("unmatch");
     try {
+      // No toast either way (their call, 2026-10-21 and 2026-12-26): the
+      // status line flipping and the picker appearing say it.
       if (releaseStage) {
-        // No toast (their call, 2026-10-21): the status line flipping to
-        // "Unknown release" and the picker appearing say it.
         await invoke("mb_unmatch_release", { entityId, releaseDbId: releaseId ?? null });
       } else {
         await invoke("mb_unmatch_entity", { kind, entityId });
-        toast.success("Match forgotten and its changes reverted.");
       }
       await load();
       onChanged?.();
@@ -1370,6 +1400,9 @@ export function MatchDialog({
                 }}
                 onSearchScoped={(q) => void searchScoped(q)}
               />
+              {listError && !artistGroups && !loadingGroups && (
+                <MbFailure error={listError} onRetry={retryList} />
+              )}
             </>
           )}
 
@@ -1390,6 +1423,7 @@ export function MatchDialog({
               onClick={() => {
                 setSearchAll(false);
                 setResults(null);
+                setSearchError(null);
               }}
               className="self-start px-1 text-[11px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
             >
@@ -1461,18 +1495,19 @@ export function MatchDialog({
               </p>
               {/* What the pass worked out from the prints (see
                   mb_release_resolve): identical pressings are a one-click
-                  pick; a ranked set says how far each fits. */}
-              {resolve ? (
-                <p className="px-1 text-[11px] text-primary">
-                  {resolve.kind === "equivalent"
-                    ? `The matching pass narrowed this to ${resolve.candidates.length} releases with identical track lists — any of them gives the same tracks and credits; the earliest official one is first.`
-                    : resolve.kind === "pinned" || resolve.kind === "declined"
-                      ? `By fingerprint, ${resolve.candidates.length} ${resolve.candidates.length === 1 ? "release fits" : "releases fit"} your files — listed first, each with how many tracks the prints place on it.`
-                      : `The matching pass narrowed this to ${resolve.candidates.length} ${resolve.candidates.length === 1 ? "release that fits" : "releases that fit"} your files — listed first, each with how many tracks the fingerprints place on it.`}
+                  pick; for a ranked set the rows say it. Nothing once a
+                  release is matched: there's nothing left to judge. */}
+              {status?.mbid ? null : resolve?.kind === "none" ? (
+                <p className="px-1 text-[11px] text-muted-foreground">
+                  None of these releases fits your files.
                 </p>
-              ) : (
+              ) : resolve?.kind === "equivalent" ? (
+                <p className="px-1 text-[11px] text-primary">
+                  {`The matching pass narrowed this to ${resolve.candidates.length} releases with identical track lists — any of them gives the same tracks and credits; the earliest official one is first.`}
+                </p>
+              ) : resolve ? null : (
                 // Never judged (a tag pin that was unmatched, an album
-                // matched before the stage existed): judge it now — a few
+                // matched by hand since the last pass): judge it now — a few
                 // requests, the verdict stored like the pass's.
                 <div className="flex items-center gap-2 px-1">
                   <p className="text-[11px] text-muted-foreground">
@@ -1500,10 +1535,14 @@ export function MatchDialog({
                 loading={loadingReleases}
                 mbBusy={mbBusy}
                 currentId={status?.mbid ?? null}
+                currentNote={status?.old_id_in_tags ? "old id in your files' tags" : null}
                 held={held}
                 applyingId={applyingId}
                 onApply={(id) => void apply(id, "release")}
               />
+              {listError && !groupReleases && !loadingReleases && (
+                <MbFailure error={listError} onRetry={retryList} />
+              )}
               {/* Deep pressings can be missing from the fetched page (MB
                   lists 25 per request) — a pasted release link covers them.
                   Guarded: the release must belong to THIS group. */}
@@ -1566,6 +1605,11 @@ export function MatchDialog({
                 )}
               </div>
             ) : null
+          ) : searchError ? (
+            <MbFailure
+              error={searchError}
+              onRetry={() => lastSearch.current && void runSearch(lastSearch.current)}
+            />
           ) : (
             results && (
               <FadeIn key={resultsKey} className="rounded-md border">
@@ -1702,6 +1746,19 @@ export function MatchDialog({
             <p className="mr-auto flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
               <Spinner className="size-3 shrink-0" />
               <span className="truncate">{groupsNote}</span>
+            </p>
+          ) : listError && (browseMode ? artistGroups : groupId && groupReleases) ? (
+            // A list is up (a saved copy, or the pages that made it); only
+            // bringing it up to date failed.
+            <p className="mr-auto flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span className="truncate">{mbFailureText(listError)} This list may be out of date.</span>
+              <button
+                type="button"
+                onClick={retryList}
+                className="shrink-0 underline underline-offset-2 hover:text-foreground"
+              >
+                Retry
+              </button>
             </p>
           ) : null}
           <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => onOpenChange(false)}>

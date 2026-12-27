@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { toast } from "@/lib/toast";
+import { TMDB_TOKEN_SETTING, tmdbTokenProblem } from "@/lib/tmdbToken";
 import {
   Dialog,
   DialogContent,
@@ -123,9 +124,22 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
     setDraft((prev) => ({ ...prev, [key]: value }));
   }, []);
 
+  // The wrong kind of TMDB key is shown under its field, saved or not.
+  const tokenProblem = tmdbTokenProblem(view[TMDB_TOKEN_SETTING] ?? "");
+
   const saveAll = useCallback(async () => {
     try {
       const changed = Object.entries(draft).filter(([k, v]) => (settings[k] ?? "") !== v);
+      // Only a token being changed holds up the save: a wrong one saved
+      // earlier doesn't stand in the way of other settings.
+      const newToken = changed.find(([k]) => k === TMDB_TOKEN_SETTING)?.[1];
+      const problem = newToken === undefined ? null : tmdbTokenProblem(newToken);
+      if (problem) {
+        setActiveCategory("tmdb");
+        toast.error(`Settings not saved. ${problem}`, { id: "tmdb-token" });
+        return;
+      }
+      toast.dismiss("tmdb-token");
       await Promise.all(changed.map(([key, value]) => invoke("set_setting", { key, value })));
       // The keydown handler reads binds from a module-level copy — refresh it.
       if (KEYBINDS_SETTING in draft) setRuntimeKeybinds(draft[KEYBINDS_SETTING]);
@@ -133,7 +147,6 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
       setDraft({});
       onOpenChange(false);
       if (changed.length > 0) {
-        toast.success("Settings saved");
         // Live surfaces (the now-playing bar's waveform toggle) re-read
         // settings on this instead of waiting for their next natural refresh.
         // detail.keys lets listeners ignore saves that don't concern them.
@@ -443,10 +456,11 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
                       <div className="relative flex-1">
                         <Input
                           type={showToken ? "text" : "password"}
-                          value={view["tmdb_api_token"] || ""}
+                          value={view[TMDB_TOKEN_SETTING] || ""}
                           onChange={(e) =>
-                            stageSetting("tmdb_api_token", e.target.value)
+                            stageSetting(TMDB_TOKEN_SETTING, e.target.value.trim())
                           }
+                          aria-invalid={tokenProblem !== null}
                           placeholder="Enter your TMDB API read access token"
                           className="pr-9"
                         />
@@ -459,6 +473,9 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
                         </button>
                       </div>
                     </div>
+                    {tokenProblem && (
+                      <p className="mt-1.5 text-xs text-destructive">{tokenProblem}</p>
+                    )}
                   </div>
                 </div>
               </div>

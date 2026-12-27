@@ -4,6 +4,7 @@ import { toast } from "@/lib/toast";
 import { useLibraryRuns } from "@/hooks/libraryRuns";
 import { MATCH_STAGES } from "@/components/LibraryRunUi";
 import { LibraryAttentionBadge } from "@/components/music/PendingWork";
+import { PlayingIndicator } from "@/components/music/PlayingIndicator";
 import { Trash2, RefreshCw, FolderPlus, FolderCog, ChevronRight, Sparkles, Pencil, Home, CircleAlert, Music2, Settings2, Plus, Server, ListChecks } from "lucide-react";
 import { open as openFolderPicker } from "@tauri-apps/plugin-dialog";
 import { Spinner } from "@/components/ui/spinner";
@@ -36,6 +37,7 @@ import { PlayerDock } from "@/components/player/PlayerDock";
 import { PlayerState, PlayerActions } from "@/hooks/usePlayer";
 import { SidebarTree } from "@/components/SidebarTree";
 import { getComplicationsForLibrary } from "@/lib/complications";
+import { likedSidebar, useLikedState } from "@/lib/likedFilter";
 import type { ComplicationNode, GenreSummary, LibraryCounts, PlaylistSummary } from "@/types";
 import { hasServerPlaylists, isServerLibrary, Library, ViewSpec } from "@/types";
 import type { BackgroundJob } from "@/lib/backgroundJobs";
@@ -80,6 +82,9 @@ interface SidebarProps {
    *  nothing playing). coverUrl null = the docked track has no art — the dock
    *  stays up and shows a placeholder instead of collapsing. */
   dockedMusic?: { coverUrl: string | null } | null;
+  /** The library the bar's track belongs to — its title carries the moving
+   *  bars, held still while paused. Null when nothing is loaded. */
+  nowPlaying?: { libraryId: string; paused: boolean } | null;
   /** The Home pseudo-library pinned above the real ones. */
   onOpenHome: () => void;
   homeActive: boolean;
@@ -108,6 +113,7 @@ export function Sidebar({
   playerState,
   playerActions,
   dockedMusic,
+  nowPlaying,
   onOpenHome,
   homeActive,
   onOpenScanning,
@@ -118,6 +124,8 @@ export function Sidebar({
   const [dragging, setDragging] = useState(false);
   // Library runs (scan / prompt / match) — progress lines and locked rows.
   const { runs, rescan } = useLibraryRuns();
+  // Which libraries show only what's liked, and what that comes to.
+  const liked = useLikedState();
   // The Metadata page's apply queue — a line per library while it works.
   const applyQueue = useApplyQueue();
   // Libraries mid-CREATION: hidden from get_libraries until their scan
@@ -157,6 +165,19 @@ export function Sidebar({
   }
   // Track libraries the user has explicitly collapsed; default is expanded.
   const [collapsedLibs, setCollapsedLibs] = useState<Set<string>>(new Set());
+  // The library being browsed is open and its chevron locked, the way the
+  // tree's own groups are around the page they hold (SidebarTree). Entering
+  // a collapsed one opens it, and it's still open once left.
+  const selectedLibraryId = selectedLibrary?.id ?? null;
+  useEffect(() => {
+    if (selectedLibraryId === null) return;
+    setCollapsedLibs((prev) => {
+      if (!prev.has(selectedLibraryId)) return prev;
+      const next = new Set(prev);
+      next.delete(selectedLibraryId);
+      return next;
+    });
+  }, [selectedLibraryId]);
   const isResizing = useRef(false);
 
   const renderNodeMenu = useCallback((node: ComplicationNode) => {
@@ -297,10 +318,29 @@ export function Sidebar({
             </button>
           ) : (
             libraries.map((lib) => {
-              const expanded = !collapsedLibs.has(lib.id);
               const isSelected = selectedLibrary?.id === lib.id;
+              const expanded = isSelected || !collapsedLibs.has(lib.id);
               const run = runs[lib.id];
               const server = isServerLibrary(lib);
+              const likedScope = liked.on.has(lib.id) ? liked.scopes.get(lib.id) : undefined;
+              const tree = likedScope
+                ? likedSidebar(likedScope, sidebarPlaylists[lib.id] ?? [])
+                : {
+                    counts: sidebarCounts[lib.id],
+                    genres: sidebarGenres[lib.id],
+                    playlists: sidebarPlaylists[lib.id] ?? [],
+                  };
+              // The name, with the moving bars right beside it (not flushed
+              // to the row's far edge) while music plays from this library.
+              // On a wrapped name they sit on its first line's baseline.
+              const title = (
+                <span className="flex min-w-0 flex-1 items-baseline gap-2.5">
+                  <span className="min-w-0 break-words">{lib.name}</span>
+                  {nowPlaying?.libraryId === lib.id && (
+                    <PlayingIndicator paused={nowPlaying.paused} className="shrink-0" />
+                  )}
+                </span>
+              );
               // Scan in flight: the row locks (mid-scan the library's data is
               // inconsistent) and shows live progress. Clicking opens the
               // library's page, where the scan view stands in for it.
@@ -320,7 +360,7 @@ export function Sidebar({
                       <span className="flex h-5 w-4 flex-shrink-0 items-center justify-center">
                         <Spinner className="size-2" />
                       </span>
-                      <span className="min-w-0 flex-1 break-words">{lib.name}</span>
+                      {title}
                     </span>
                     {/* The complication tree's spot while scanning. */}
                     <span className="break-words pb-1 pl-6 pr-2 text-xs italic text-muted-foreground">
@@ -385,20 +425,19 @@ export function Sidebar({
                       <span
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (isSelected) return; // locked open while inside it
                           toggleLibExpand(lib.id);
                         }}
-                        className="flex h-5 w-4 flex-shrink-0 items-center justify-center"
+                        className={`flex h-5 w-4 flex-shrink-0 items-center justify-center ${
+                          isSelected ? "cursor-default opacity-35" : ""
+                        }`}
                       >
                         <ChevronRight
                           size={12}
                           className={`transition-transform ${expanded ? "rotate-90" : ""}`}
                         />
                       </span>
-                      {/* Badge rides right beside the name, not flushed to
-                          the row's far edge — the outer span owns flex-1. */}
-                      <span className="flex min-w-0 flex-1 items-start gap-1">
-                        <span className="min-w-0 break-words">{lib.name}</span>
-                      </span>
+                      {title}
                     </ContextMenuTrigger>
                     <ContextMenuContent>
                       <ContextMenuItem onClick={() => setRenameTarget(lib)}>
@@ -527,7 +566,7 @@ export function Sidebar({
                     ))}
                   {expanded && (
                     <SidebarTree
-                      nodes={getComplicationsForLibrary(lib, sidebarPlaylists[lib.id] ?? [], sidebarCounts[lib.id], sidebarGenres[lib.id])}
+                      nodes={getComplicationsForLibrary(lib, tree.playlists, tree.counts, tree.genres)}
                       activeView={isSelected ? activeView : null}
                       onSelectView={(view) => {
                         onSelectView(view);

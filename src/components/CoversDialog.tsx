@@ -708,7 +708,7 @@ export type CoversTarget =
 
 interface CoverInfo {
   path: string;
-  origin: string; // 'library' | 'app' | 'fetched'
+  origin: string; // 'library' | 'tags' | 'app' | 'fetched'
 }
 
 interface CaaImage {
@@ -1068,6 +1068,7 @@ export function CoversDialog({
         {/* Resolution under the tile, like the MusicBrainz browser's. */}
         <p className="mt-1 text-center text-[11px] text-muted-foreground">
           <LocalImageSize src={getCoverUrl(c.path)} />
+          {c.origin === "tags" && " · from tags"}
         </p>
         {/* Badges sit OUTSIDE the transformed button (the trash
             must stay clickable, and buttons can't nest), so they
@@ -1083,6 +1084,8 @@ export function CoversDialog({
             title={
               c.origin === "fetched"
                 ? "Auto-fetched image — replaced by re-fetching, never deleted here"
+                : c.origin === "tags"
+                ? "From the tags of this release's files — waverunner doesn't modify library folders"
                 : "A file in your library folder — waverunner doesn't modify library folders"
             }
           >

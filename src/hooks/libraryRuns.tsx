@@ -61,8 +61,10 @@ export interface ScanRun {
   stopRequested: boolean;
 }
 
-/** The post-scan question. Video only now — music libraries carry their
- *  pass work on the Metadata page's banner instead (see afterScan). */
+/** The post-scan question, still open. Video only — the banner itself is on
+ *  the Metadata page and stays while anything is unmatched (VideoMatchBanner);
+ *  this keeps it up after a scan of a fully matched library too, for the
+ *  elective work (seasons, episodes, ratings). */
 export interface PromptRun {
   kind: "prompt";
   libraryId: string;
@@ -93,6 +95,11 @@ export interface MatchRun {
   /** Null = not known: a pass picked up partway, until its next sweep. */
   sweep: number | null;
   skipRequested: boolean;
+  /** Going back over what failed in this stage, not its whole list. */
+  retrying?: boolean;
+  /** Paused because MusicBrainz is overloaded: minutes until it tries again,
+   *  0 = trying now. Null or absent = not paused. */
+  pausedFor?: number | null;
   /** Requests that failed so far this pass (distinct items) — the strip
    *  counts them live; the finish toast and the queue banner say the rest. */
   failed: number;
@@ -623,41 +630,50 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
         };
       });
     });
-    const unProgress = listen<{ libraryId?: string; phase: string; done: number; total: number; name: string }>(
-      "music-enrich-progress",
-      (e) => {
-        const { libraryId, phase, done, total, name } = e.payload;
-        if (!libraryId) return;
-        // One pass runs at a time, so progress for this library while
-        // another's pass is known isn't a pass here: it's an edit applied by
-        // hand, whose regroup reports through the same event.
-        const passElsewhere = Object.values(runsRef.current).some(
-          (o) => o.kind === "match" && o.format === "music" && o.libraryId !== libraryId,
-        );
-        update(libraryId, (r) => {
-          let run = r;
-          if (!run || run.kind === "prompt") {
-            // A pass is running that this window doesn't know about: it was
-            // reloaded partway and lost its runs. Pick the pass up from here
-            // instead of waiting for the next sweep to announce it. (No meta
-            // = the library list isn't loaded yet; the next item asks again.)
-            const meta = libMeta(libraryId);
-            if (!meta || passElsewhere) return r;
-            run = {
-              kind: "match", libraryId, name: meta.name, format: meta.format,
-              setup: run?.setup ?? meta.setup,
-              progress: null, sub: {}, sweep: null, skipRequested: false, failed: 0,
-            };
-          }
-          if (run.kind !== "match") return r;
-          return {
-            ...run,
-            progress: { done, total, name, phase, etaSecs: null },
-            sub: { ...run.sub, [phase]: { done, total } },
-          };
+    // Something the running pass said about itself, put on its run.
+    const fromPass = (libraryId: string, apply: (run: MatchRun) => MatchRun) => {
+      // One pass runs at a time, so progress for this library while
+      // another's pass is known isn't a pass here: it's an edit applied by
+      // hand, whose regroup reports through the same event.
+      const passElsewhere = Object.values(runsRef.current).some(
+        (o) => o.kind === "match" && o.format === "music" && o.libraryId !== libraryId,
+      );
+      update(libraryId, (r) => {
+        if (r?.kind === "match") return apply(r);
+        if (r?.kind === "scan") return r;
+        // A pass is running that this window doesn't know about: it was
+        // reloaded partway and lost its runs. Pick the pass up from here
+        // instead of waiting for the next sweep to announce it. (No meta
+        // = the library list isn't loaded yet; the next item asks again.)
+        const meta = libMeta(libraryId);
+        if (!meta || passElsewhere) return r;
+        return apply({
+          kind: "match", libraryId, name: meta.name, format: meta.format,
+          setup: r?.setup ?? meta.setup,
+          progress: null, sub: {}, sweep: null, skipRequested: false, failed: 0,
         });
-      },
-    );
+      });
+    };
+    const unProgress = listen<{
+      libraryId?: string; phase: string; done: number; total: number; name: string; retry?: boolean;
+    }>("music-enrich-progress", (e) => {
+      const { libraryId, phase, done, total, name, retry } = e.payload;
+      if (!libraryId) return;
+      fromPass(libraryId, (run) => ({
+        ...run,
+        progress: { done, total, name, phase, etaSecs: null },
+        // A stage's total stays its whole list, not what a retry round has.
+        sub: retry ? run.sub : { ...run.sub, [phase]: { done, total } },
+        retrying: retry ?? false,
+        pausedFor: null,
+      }));
+    });
+    // MusicBrainz is overloaded and the pass is waiting it out: said every
+    // minute, null once it carries on.
+    const unOutage = listen<{ libraryId: string; minutes: number | null }>("music-enrich-outage", (e) => {
+      const { libraryId, minutes } = e.payload;
+      fromPass(libraryId, (run) => ({ ...run, pausedFor: minutes }));
+    });
     // A request failed during the pass: the strip's live count.
     const unFailure = listen<{ libraryId: string; failed: number }>("music-enrich-failure", (e) => {
       const { libraryId, failed } = e.payload;
@@ -672,12 +688,16 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
         toast.info(e.payload.message);
       },
     );
-    const unDone = listen<{ libraryId: string; error?: string; failed?: number }>(
+    const unDone = listen<{ libraryId: string; error?: string; failed?: number; gaveUp?: boolean }>(
       "music-enrich-done",
       (e) => {
-        const { libraryId, error, failed } = e.payload;
+        const { libraryId, error, failed, gaveUp } = e.payload;
         if (error) {
           toast.error(`MusicBrainz matching failed: ${error}. You can retry from the Metadata page.`);
+        } else if (gaveUp) {
+          toast.warning(
+            "Matching pass stopped — MusicBrainz was overloaded for an hour. What it matched is applied; the rest is still queued for the next pass.",
+          );
         } else if ((failed ?? 0) > 0 && runsRef.current[libraryId]?.kind === "match") {
           // Said at the finish (user's call, 2026-09-27): a pass that ended
           // with failures must not look like one that went through. They
@@ -694,6 +714,7 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
     return () => {
       unIteration.then((fn) => fn());
       unProgress.then((fn) => fn());
+      unOutage.then((fn) => fn());
       unFailure.then((fn) => fn());
       unAutoCombine.then((fn) => fn());
       unDone.then((fn) => fn());
@@ -718,7 +739,11 @@ export function LibraryRunsProvider({ children }: { children: ReactNode }) {
       const outcome = await runBulkMatch(opts.cfg, tick, () => flag.cancelled);
       const st = outcome.stats;
       const matched = st.moviesMatched + st.showsMatched;
-      if (matched > 0 || st.failed > 0) {
+      if (outcome.fatal) {
+        toast.error(
+          `Matching stopped. ${outcome.fatal}${matched > 0 ? ` ${matched} matched before that.` : ""}`,
+        );
+      } else if (matched > 0 || st.failed > 0) {
         toast.success(
           `TMDB matching: ${matched} matched${outcome.review.length > 0 ? `, ${outcome.review.length} need review` : ""}${st.failed > 0 ? `, ${st.failed} failed` : ""}`,
         );

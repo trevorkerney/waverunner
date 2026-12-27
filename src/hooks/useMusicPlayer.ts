@@ -932,11 +932,14 @@ export function useMusicPlayer(): [MusicPlayerState, MusicPlayerActions] {
     });
     // A cover add/set/delete re-resolves the queue too, so the next track
     // (and the bar, for the one playing) picks up the new art immediately.
-    const onCovers = () => void revalidateQueueRef.current();
-    window.addEventListener("waverunner:covers-changed", onCovers);
+    // So does an edit or a match: the bar shows the new title and credits.
+    const refresh = () => void revalidateQueueRef.current();
+    window.addEventListener("waverunner:covers-changed", refresh);
+    window.addEventListener("waverunner:library-rescanned", refresh);
     return () => {
       unlisten.then((fn) => fn());
-      window.removeEventListener("waverunner:covers-changed", onCovers);
+      window.removeEventListener("waverunner:covers-changed", refresh);
+      window.removeEventListener("waverunner:library-rescanned", refresh);
     };
   }, []);
 

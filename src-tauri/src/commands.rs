@@ -1468,7 +1468,7 @@ pub(crate) async fn delete_library_inner(
 /// Counts ONLY real seasons (season_number > 0); Specials (Season 0) are never
 /// folded into the headline — mirrors Plex/Jellyfin. A show with nothing but
 /// specials reads "specials". Expects `mef` (media_entry_full) in scope; used by
-/// get_entries and search_entries.
+/// get_entries.
 const SEASON_DISPLAY_EXPR: &str = "\
     CASE WHEN mef.entry_type = 'show' THEN \
       (SELECT CASE \
@@ -2202,261 +2202,6 @@ pub async fn get_entries(
     Ok(result)
 }
 
-#[tauri::command]
-pub async fn search_entries(
-    state: tauri::State<'_, AppState>,
-    library_id: String,
-    parent_id: Option<i64>,
-    query: String,
-) -> Result<Vec<MediaEntry>, String> {
-    let (format, _paths, _default_sort_mode) = get_library_meta(&state.app_db, &library_id).await?;
-
-    let covers_map = get_all_cached_covers(&state.app_db, &library_id)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let like_pattern = format!("%{}%", query);
-    // Music also matches against the folded sort title, so "..." finds an
-    // "…" title and "aenima" finds Ænima (same folding as the sort key).
-    let folded_pattern = format!("%{}%", fold_for_sort(&query));
-
-    let entries = match format.as_str() {
-        "video" => {
-            let collection_child_years = "\
-                WITH RECURSIVE coll_descendants(id) AS ( \
-                  SELECT id FROM media_entry WHERE parent_id = mef.id \
-                  UNION ALL \
-                  SELECT me_d.id FROM media_entry me_d JOIN coll_descendants d ON me_d.parent_id = d.id \
-                ) \
-                SELECT SUBSTR(m2.release_date, 1, 4) as yr FROM movie m2 \
-                  WHERE m2.id IN (SELECT id FROM coll_descendants) AND m2.release_date IS NOT NULL \
-                UNION ALL \
-                SELECT SUBSTR(e.release_date, 1, 4) as yr FROM episode e \
-                  JOIN season s ON e.season_id = s.id \
-                  WHERE s.show_id IN (SELECT id FROM coll_descendants) AND e.release_date IS NOT NULL";
-            let show_episode_years = "\
-                SELECT SUBSTR(e.release_date, 1, 4) as yr FROM episode e \
-                  JOIN season s ON e.season_id = s.id \
-                  WHERE s.show_id = mef.id AND e.release_date IS NOT NULL";
-            let year_expr = format!("\
-                CASE \
-                  WHEN mef.entry_type = 'movie' THEN SUBSTR(mef.release_date, 1, 4) \
-                  WHEN mef.entry_type = 'show' THEN (SELECT MIN(yr) FROM ({show_episode_years})) \
-                  WHEN mef.entry_type = 'collection' THEN (SELECT MIN(yr) FROM ({collection_child_years})) \
-                END");
-            let end_year_expr = format!("\
-                CASE \
-                  WHEN mef.entry_type = 'show' THEN \
-                    NULLIF((SELECT MAX(yr) FROM ({show_episode_years})), (SELECT MIN(yr) FROM ({show_episode_years}))) \
-                  WHEN mef.entry_type = 'collection' THEN \
-                    NULLIF((SELECT MAX(yr) FROM ({collection_child_years})), (SELECT MIN(yr) FROM ({collection_child_years}))) \
-                END");
-            let season_display_expr = SEASON_DISPLAY_EXPR;
-            let query_str = match parent_id {
-                Some(_) => format!("\
-                    WITH RECURSIVE descendants(id) AS ( \
-                        SELECT id FROM media_entry WHERE parent_id = ? \
-                        UNION ALL \
-                        SELECT me.id FROM media_entry me JOIN descendants d ON me.parent_id = d.id \
-                    ) \
-                    SELECT mef.id, mef.title, {year_expr} as year, {end_year_expr} as end_year, mef.folder_path, mef.parent_id, mef.entry_type, mef.selected_cover, \
-                    CASE \
-                      WHEN mef.entry_type = 'movie' THEN (SELECT tmdb_id FROM movie WHERE id = mef.id) \
-                      WHEN mef.entry_type = 'show' THEN (SELECT CAST(tmdb_id AS TEXT) FROM show WHERE id = mef.id) \
-                      ELSE NULL \
-                    END as tmdb_id, \
-                    {season_display_expr} as season_display \
-                    FROM media_entry_full mef \
-                    WHERE mef.library_id = ? AND mef.id IN (SELECT id FROM descendants) AND mef.title LIKE ? \
-                    ORDER BY mef.sort_title COLLATE NOCASE ASC"),
-                None => format!("\
-                    SELECT mef.id, mef.title, {year_expr} as year, {end_year_expr} as end_year, mef.folder_path, mef.parent_id, mef.entry_type, mef.selected_cover, \
-                    CASE \
-                      WHEN mef.entry_type = 'movie' THEN (SELECT tmdb_id FROM movie WHERE id = mef.id) \
-                      WHEN mef.entry_type = 'show' THEN (SELECT CAST(tmdb_id AS TEXT) FROM show WHERE id = mef.id) \
-                      ELSE NULL \
-                    END as tmdb_id, \
-                    {season_display_expr} as season_display \
-                    FROM media_entry_full mef \
-                    WHERE mef.library_id = ? AND mef.title LIKE ? \
-                    ORDER BY mef.sort_title COLLATE NOCASE ASC"),
-            };
-
-            let rows: Vec<(i64, String, Option<String>, Option<String>, String, Option<i64>, String, Option<String>, Option<String>, Option<String>)> = match parent_id {
-                Some(pid) => {
-                    sqlx::query_as(&query_str)
-                        .bind(pid)
-                        .bind(&library_id)
-                        .bind(&like_pattern)
-                        .fetch_all(&state.app_db)
-                        .await
-                }
-                None => {
-                    sqlx::query_as(&query_str)
-                        .bind(&library_id)
-                        .bind(&like_pattern)
-                        .fetch_all(&state.app_db)
-                        .await
-                }
-            }
-            .map_err(|e| e.to_string())?;
-
-            let mut entries: Vec<MediaEntry> = rows.into_iter()
-                .map(|(id, title, year, end_year, folder_path, parent_id, entry_type, selected_cover, tmdb_id, season_display)| {
-                    let covers = covers_map.get(&folder_path).cloned().unwrap_or_default();
-                    MediaEntry { id, title, year, end_year, folder_path, parent_id, entry_type, covers, selected_cover, child_count: 0, season_display, collection_display: None, role_display: None, tmdb_id, link_id: None, interactive: false, watched: false, watch_progress: None, unwatched: false, has_progress: false, sort_date: None, release_count: None, mb_state: None }
-                })
-                .collect();
-
-            for entry in &mut entries {
-                if entry.entry_type == "collection" {
-                    let counts: Option<(i64, i64)> = sqlx::query_as(
-                        "WITH RECURSIVE descendants(id) AS ( \
-                            SELECT id FROM media_entry WHERE parent_id = ? \
-                            UNION ALL \
-                            SELECT me.id FROM media_entry me JOIN descendants d ON me.parent_id = d.id \
-                        ) \
-                        SELECT \
-                            COALESCE(SUM(CASE WHEN met.name = 'movie' THEN 1 ELSE 0 END), 0), \
-                            COALESCE(SUM(CASE WHEN met.name = 'show' THEN 1 ELSE 0 END), 0) \
-                        FROM descendants d \
-                        JOIN media_entry me ON d.id = me.id \
-                        JOIN media_entry_type met ON me.entry_type_id = met.id"
-                    )
-                    .bind(entry.id)
-                    .fetch_optional(&state.app_db)
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                    if let Some((movies, shows)) = counts {
-                        let mut parts = Vec::new();
-                        if movies > 0 {
-                            parts.push(if movies == 1 { "1 movie".to_string() } else { format!("{movies} movies") });
-                        }
-                        if shows > 0 {
-                            parts.push(if shows == 1 { "1 show".to_string() } else { format!("{shows} shows") });
-                        }
-                        // Always label collections; an empty one reads "empty" instead of blank.
-                        entry.collection_display = Some(if parts.is_empty() { "empty".to_string() } else { parts.join(" and ") });
-                    }
-                }
-            }
-
-            entries
-        }
-        "music" => {
-            // Artists and albums both match; albums carry their artist as the
-            // card subtitle so mixed results stay readable.
-            let artist_rows: Vec<(i64, String, String, Option<String>)> =
-                sqlx::query_as(
-                    "SELECT mef.id, mef.title, mef.folder_path, mef.selected_cover \
-                     FROM media_entry_full mef \
-                     WHERE mef.library_id = ? AND mef.entry_type = 'artist' \
-                       AND (mef.title LIKE ? OR mef.sort_title LIKE ?) \
-                       AND (NOT EXISTS (SELECT 1 FROM media_entry ch WHERE ch.parent_id = mef.id) \
-                            OR EXISTS (SELECT 1 FROM media_entry ch WHERE ch.parent_id = mef.id \
-                                       AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = ch.id)) \
-                            OR EXISTS (SELECT 1 FROM album_artist_credit ac WHERE ac.artist_id = mef.id)) \
-                     ORDER BY mef.sort_title COLLATE NOCASE ASC",
-                )
-                .bind(&library_id)
-                .bind(&like_pattern)
-                .bind(&folded_pattern)
-                .fetch_all(&state.app_db)
-                .await
-                .map_err(|e| e.to_string())?;
-            let album_rows: Vec<(i64, String, Option<String>, String, Option<String>)> =
-                sqlx::query_as(
-                    "SELECT al.id, al.title, al.release_date, al.folder_path, al.selected_cover \
-                     FROM album al \
-                     JOIN media_entry me ON me.id = al.id \
-                     WHERE me.library_id = ? AND (al.title LIKE ? OR al.sort_title LIKE ?) \
-                       AND NOT EXISTS (SELECT 1 FROM loose_album la WHERE la.album_id = al.id) \
-                       AND NOT EXISTS (SELECT 1 FROM sound_album sa WHERE sa.album_id = al.id) \
-                     ORDER BY al.sort_title COLLATE NOCASE ASC",
-                )
-                .bind(&library_id)
-                .bind(&like_pattern)
-                .bind(&folded_pattern)
-                .fetch_all(&state.app_db)
-                .await
-                .map_err(|e| e.to_string())?;
-            // Subtitle = the full artist credit, gathered per matched album.
-            let mut search_credits: std::collections::HashMap<i64, Vec<String>> =
-                std::collections::HashMap::new();
-            if !album_rows.is_empty() {
-                let credit_rows: Vec<(i64, String)> = sqlx::query_as(
-                    "SELECT ac.album_id, ac.name FROM album_artist_credit ac \
-                     JOIN media_entry me ON me.id = ac.album_id \
-                     WHERE me.library_id = ? ORDER BY ac.album_id, ac.position",
-                )
-                .bind(&library_id)
-                .fetch_all(&state.app_db)
-                .await
-                .map_err(|e| e.to_string())?;
-                for (aid, name) in credit_rows {
-                    search_credits.entry(aid).or_default().push(name);
-                }
-            }
-
-            let artist_dots = crate::music_mb::artist_dot_states(&state.app_db, &library_id).await?;
-            let mut results: Vec<MediaEntry> = artist_rows
-                .into_iter()
-                .map(|(id, title, folder_path, selected_cover)| {
-                    let mut covers = covers_map.get(&folder_path).cloned().unwrap_or_default();
-                    covers.extend(
-                        covers_map
-                            .get(&crate::music_art::artist_fetch_rel(id))
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
-                    MediaEntry { id, title, year: None, end_year: None, folder_path, parent_id: None, entry_type: "artist".to_string(), covers, selected_cover, child_count: 0, season_display: None, collection_display: None, role_display: None, tmdb_id: None, link_id: None, interactive: false, watched: false, watch_progress: None, unwatched: false, has_progress: false, sort_date: None, release_count: None, mb_state: artist_dots.get(&id).map(|s| s.to_string()) }
-                })
-                .collect();
-            results.extend(album_rows.into_iter().map(
-                    |(id, title, release_date, folder_path, selected_cover)| {
-                        let covers = covers_map.get(&folder_path).cloned().unwrap_or_default();
-                        let artist_title = search_credits
-                            .remove(&id)
-                            .filter(|names| !names.is_empty())
-                            .map(|names| names.join(" · "));
-                        MediaEntry {
-                            id,
-                            title,
-                            year: release_date.as_ref().map(|d| d.chars().take(4).collect()),
-                            end_year: None,
-                            folder_path,
-                            parent_id: None,
-                            entry_type: "album".to_string(),
-                            covers,
-                            selected_cover,
-                            child_count: 0,
-                            season_display: None,
-                            collection_display: artist_title,
-                            role_display: None,
-                            tmdb_id: None,
-                            link_id: None,
-                            interactive: false,
-                            watched: false,
-                            watch_progress: None,
-                            unwatched: false,
-                            has_progress: false,
-                            sort_date: release_date, release_count: None, mb_state: None,
-                        }
-                    },
-                ));
-            results
-        }
-        _ => {
-            return Err(format!("Unsupported library format: {}", format));
-        }
-    };
-
-    let mut entries = entries;
-    mark_entry_flags(&state.app_db, &mut entries).await?;
-    Ok(entries)
-}
-
 /// Per-movie flags batch-filled after the entry list is assembled: interactive
 /// sidecar presence + watch history (watched flag, resume ratio). One batched
 /// query per response instead of JOINs in every entry-listing SQL variant.
@@ -3149,11 +2894,14 @@ pub async fn apply_tmdb_metadata(
     entry_id: i64,
     fields: TmdbFieldSelection,
 ) -> Result<(), String> {
-    // A match settles the entry — drop any recorded failed-attempt status.
-    let _ = sqlx::query("DELETE FROM tmdb_match_attempt WHERE entry_id = ?")
-        .bind(entry_id)
-        .execute(&state.app_db)
-        .await;
+    // A match settles the entry — drop any recorded failed-attempt status,
+    // and the "ignore" it may have been under.
+    for table in ["tmdb_match_attempt", "tmdb_match_ignore"] {
+        let _ = sqlx::query(&format!("DELETE FROM {table} WHERE entry_id = ?"))
+            .bind(entry_id)
+            .execute(&state.app_db)
+            .await;
+    }
 
     // Collect (person_db_id, tmdb_id) for post-apply profile-image fetch.
     let mut new_people: Vec<(i64, i64, Option<String>)> = Vec::new();
@@ -3569,7 +3317,8 @@ pub async fn add_cover(
 pub struct CoverInfo {
     pub path: String,
     /// 'library' = a file in the media folder (undeletable from the app),
-    /// 'app' = added through waverunner, 'fetched' = auto-fetched.
+    /// 'tags' = a picture in the files' tags (undeletable too), 'app' =
+    /// added through waverunner, 'fetched' = auto-fetched.
     pub origin: String,
 }
 
@@ -3605,16 +3354,7 @@ pub(crate) async fn entry_covers(
             .map_err(|e| e.to_string())?;
     let (folder_path,) = entry_row.ok_or("Entry not found")?;
 
-    let mut rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT cached_path, origin FROM cached_images
-         WHERE library_id = ? AND entry_folder_path = ? AND image_type = 'cover'
-         ORDER BY source_filename",
-    )
-    .bind(library_id)
-    .bind(&folder_path)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let mut rows = crate::music_covers::cover_rows(pool, library_id, &folder_path).await?;
     // Artists also carry auto-fetched portraits under their synthetic key.
     let is_artist: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM artist WHERE id = ?")
         .bind(entry_id)
@@ -3622,17 +3362,8 @@ pub(crate) async fn entry_covers(
         .await
         .map_err(|e| e.to_string())?;
     if is_artist.is_some() {
-        let fetched: Vec<(String, String)> = sqlx::query_as(
-            "SELECT cached_path, origin FROM cached_images
-             WHERE library_id = ? AND entry_folder_path = ? AND image_type = 'cover'
-             ORDER BY source_filename",
-        )
-        .bind(library_id)
-        .bind(crate::music_art::artist_fetch_rel(entry_id))
-        .fetch_all(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        rows.extend(fetched);
+        let fetched = crate::music_art::artist_fetch_rel(entry_id);
+        rows.extend(crate::music_covers::cover_rows(pool, library_id, &fetched).await?);
     }
 
     // Selected: blind reads — only the owning table bites.
@@ -3650,7 +3381,7 @@ pub(crate) async fn entry_covers(
         }
     }
     Ok(EntryCovers {
-        covers: rows.into_iter().map(|(path, origin)| CoverInfo { path, origin }).collect(),
+        covers: rows.into_iter().map(|c| CoverInfo { path: c.path, origin: c.origin }).collect(),
         selected: selected.filter(|s| !s.is_empty()),
     })
 }
@@ -3806,15 +3537,9 @@ pub async fn delete_cover(
         }
     };
     let new_selected: Option<String> = if current_selected.as_deref() == Some(cover_path.as_str()) {
-        let remaining: Option<(String,)> = sqlx::query_as(
-            "SELECT cached_path FROM cached_images WHERE library_id = ? AND entry_folder_path = ? AND image_type = 'cover' LIMIT 1",
-        )
-        .bind(&library_id)
-        .bind(&folder_path)
-        .fetch_optional(&state.app_db)
-        .await
-        .map_err(|e| e.to_string())?;
-        let new_val = remaining.map(|(p,)| p);
+        let remaining =
+            crate::music_covers::cover_rows(&state.app_db, &library_id, &folder_path).await?;
+        let new_val = remaining.into_iter().next().map(|c| c.path);
 
         match format.as_str() {
             "video" => {
@@ -3966,6 +3691,86 @@ pub async fn get_show_episodes(
         .collect())
 }
 
+/// An episode as a video library's Search page lists it.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct LibraryEpisode {
+    pub episode_id: i64,
+    pub season_id: i64,
+    pub show_id: i64,
+    pub show_title: String,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
+    pub episode_number_end: Option<i64>,
+    pub title: String,
+    pub year: Option<String>,
+}
+
+#[tauri::command]
+pub async fn get_library_episodes(
+    state: tauri::State<'_, AppState>,
+    library_id: String,
+) -> Result<Vec<LibraryEpisode>, String> {
+    library_episodes(&state.app_db, &library_id).await
+}
+
+async fn library_episodes(db: &SqlitePool, library_id: &str) -> Result<Vec<LibraryEpisode>, String> {
+    sqlx::query_as(
+        "SELECT e.id AS episode_id, s.id AS season_id, sh.id AS show_id, sh.title AS show_title, \
+                s.season_number, e.episode_number, e.episode_number_end, e.title, \
+                SUBSTR(e.release_date, 1, 4) AS year \
+         FROM episode e \
+         JOIN season s ON s.id = e.season_id \
+         JOIN show sh ON sh.id = s.show_id \
+         JOIN media_entry me ON me.id = sh.id AND me.library_id = ? \
+         ORDER BY sh.sort_title COLLATE NOCASE, sh.id, s.season_number IS NULL, s.season_number = 0, \
+                  s.season_number, e.episode_number IS NULL, e.episode_number, e.sort_order",
+    )
+    .bind(library_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// A character someone plays in a movie or a show (its seasons' and
+/// episodes' casts included), so the Search page finds the actor by it.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct CastCharacter {
+    pub person_id: i64,
+    pub character: String,
+    /// The movie or show.
+    pub entry_id: i64,
+}
+
+#[tauri::command]
+pub async fn get_cast_characters(
+    state: tauri::State<'_, AppState>,
+    library_id: String,
+) -> Result<Vec<CastCharacter>, String> {
+    cast_characters(&state.app_db, &library_id).await
+}
+
+/// Movie and show casts first, then seasons', then episodes' guests.
+async fn cast_characters(db: &SqlitePool, library_id: &str) -> Result<Vec<CastCharacter>, String> {
+    sqlx::query_as(
+        "SELECT c.person_id, c.role AS character, c.eid AS entry_id FROM ( \
+           SELECT person_id, role, movie_id AS eid, 0 AS lvl FROM movie_cast \
+           UNION ALL SELECT person_id, role, show_id, 0 FROM show_cast \
+           UNION ALL SELECT sec.person_id, sec.role, s.show_id, 1 \
+             FROM season_cast sec JOIN season s ON s.id = sec.season_id \
+           UNION ALL SELECT ec.person_id, ec.role, s.show_id, 2 \
+             FROM episode_cast ec JOIN episode e ON e.id = ec.episode_id JOIN season s ON s.id = e.season_id \
+         ) c \
+         JOIN media_entry me ON me.id = c.eid AND me.library_id = ? \
+         WHERE TRIM(COALESCE(c.role, '')) <> '' \
+         GROUP BY c.person_id, c.role, c.eid \
+         ORDER BY MIN(c.lvl), c.eid, c.person_id",
+    )
+    .bind(library_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())
+}
+
 // ---------- Sidebar complications: people + custom collections ----------
 
 // Builds the role-works CTE that maps person_id -> distinct (kind, eid) tuples a person contributed to,
@@ -4031,8 +3836,16 @@ fn role_works_body(role: &str) -> Result<&'static str, String> {
     }
 }
 
+/// The CTE `role_works` for ONE library: the movies and shows in it that each
+/// person contributed to. It takes one parameter, the library id, and that
+/// comes before the rest of the query's.
 fn role_works_cte(role: &str) -> Result<String, String> {
-    Ok(format!("WITH role_works AS ( {} )", role_works_body(role)?))
+    Ok(format!(
+        "WITH role_works AS ( \
+           SELECT w.person_id, w.kind, w.eid FROM ( {} ) w \
+           JOIN media_entry lib ON lib.id = w.eid AND lib.library_id = ? )",
+        role_works_body(role)?
+    ))
 }
 
 /// One genre used in a library, with how many movies/shows carry it.
@@ -4243,9 +4056,9 @@ pub async fn get_entries_for_genre(
     Ok(entries)
 }
 
-/// Counts shown in parentheses on the sidebar nodes. Movies/shows are
-/// library-scoped; the people counts mirror the (global) people views exactly,
-/// so the number matches the list you land on when you click the node.
+/// Counts shown in parentheses on the sidebar nodes, all of the one library.
+/// The people counts mirror the people views exactly, so the number matches
+/// the list you land on when you click the node.
 #[derive(serde::Serialize)]
 pub struct LibraryCounts {
     pub movies: i64,
@@ -4258,10 +4071,11 @@ pub struct LibraryCounts {
 }
 
 /// Distinct people contributing in `role`, mirroring `get_people_in_library`.
-async fn count_people_in_role(db: &SqlitePool, role: &str) -> Result<i64, String> {
+async fn count_people_in_role(db: &SqlitePool, library_id: &str, role: &str) -> Result<i64, String> {
     let cte = role_works_cte(role)?;
     let query = format!("{cte} SELECT COUNT(DISTINCT rw.person_id) FROM role_works rw");
     let (n,): (i64,) = sqlx::query_as(&query)
+        .bind(library_id)
         .fetch_one(db)
         .await
         .map_err(|e| e.to_string())?;
@@ -4310,10 +4124,10 @@ pub async fn get_library_counts(
         movies,
         shows,
         genres,
-        people: count_people_in_role(db, "all").await?,
-        actors: count_people_in_role(db, "actor").await?,
-        directors_creators: count_people_in_role(db, "director_creator").await?,
-        composers: count_people_in_role(db, "composer").await?,
+        people: count_people_in_role(db, &library_id, "all").await?,
+        actors: count_people_in_role(db, &library_id, "actor").await?,
+        directors_creators: count_people_in_role(db, &library_id, "director_creator").await?,
+        composers: count_people_in_role(db, &library_id, "composer").await?,
     })
 }
 
@@ -4339,11 +4153,12 @@ async fn get_library_meta(
 /// all-people page (the role pages get the same split from their main query).
 async fn title_counts_for_role(
     db: &SqlitePool,
+    library_id: &str,
     role: &str,
 ) -> Result<std::collections::HashMap<i64, TitleCounts>, String> {
-    let body = role_works_body(role)?;
+    let cte = role_works_cte(role)?;
     let query = format!(
-        "WITH role_works AS ( {body} ) \
+        "{cte} \
          SELECT person_id, \
                 SUM(CASE WHEN kind = 'movie' THEN 1 ELSE 0 END) AS films, \
                 SUM(CASE WHEN kind = 'show' THEN 1 ELSE 0 END) AS shows \
@@ -4351,6 +4166,7 @@ async fn title_counts_for_role(
          GROUP BY person_id"
     );
     let rows: Vec<(i64, i64, i64)> = sqlx::query_as(&query)
+        .bind(library_id)
         .fetch_all(db)
         .await
         .map_err(|e| e.to_string())?;
@@ -4367,13 +4183,17 @@ async fn title_counts_for_role(
 /// scattered episodes. Directed films are their own bucket.
 async fn director_creator_counts(
     db: &SqlitePool,
+    library_id: &str,
 ) -> Result<std::collections::HashMap<i64, DirectorCreatorCounts>, String> {
     let mut map: std::collections::HashMap<i64, DirectorCreatorCounts> =
         std::collections::HashMap::new();
 
     let films: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT person_id, COUNT(DISTINCT movie_id) FROM movie_director GROUP BY person_id",
+        "SELECT md.person_id, COUNT(DISTINCT md.movie_id) FROM movie_director md \
+         JOIN media_entry me ON me.id = md.movie_id AND me.library_id = ? \
+         GROUP BY md.person_id",
     )
+    .bind(library_id)
     .fetch_all(db)
     .await
     .map_err(|e| e.to_string())?;
@@ -4382,8 +4202,11 @@ async fn director_creator_counts(
     }
 
     let created: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT person_id, COUNT(DISTINCT show_id) FROM show_creator GROUP BY person_id",
+        "SELECT sc.person_id, COUNT(DISTINCT sc.show_id) FROM show_creator sc \
+         JOIN media_entry me ON me.id = sc.show_id AND me.library_id = ? \
+         GROUP BY sc.person_id",
     )
+    .bind(library_id)
     .fetch_all(db)
     .await
     .map_err(|e| e.to_string())?;
@@ -4409,8 +4232,10 @@ async fn director_creator_counts(
          FROM episode_director ed \
          JOIN episode e ON ed.episode_id = e.id \
          JOIN season s ON e.season_id = s.id \
+         JOIN media_entry me ON me.id = s.show_id AND me.library_id = ? \
          GROUP BY ed.person_id, s.show_id",
     )
+    .bind(library_id)
     .fetch_all(db)
     .await
     .map_err(|e| e.to_string())?;
@@ -4436,11 +4261,19 @@ pub async fn get_people_in_library(
     library_id: String,
     role: String,
 ) -> Result<Vec<PersonSummary>, String> {
-    let cte = role_works_cte(&role)?;
     let (format, _paths, _default_sort_mode) = get_library_meta(&state.app_db, &library_id).await?;
     if format != "video" {
         return Err("People browsing is only supported for video libraries".to_string());
     }
+    people_in_library(&state.app_db, &library_id, &role).await
+}
+
+async fn people_in_library(
+    db: &SqlitePool,
+    library_id: &str,
+    role: &str,
+) -> Result<Vec<PersonSummary>, String> {
+    let cte = role_works_cte(role)?;
 
     // work_count is role-specific: distinct titles credited in THIS role. The
     // role pages don't all show it directly (their cards may render a richer
@@ -4458,7 +4291,8 @@ pub async fn get_people_in_library(
     );
 
     let rows: Vec<(i64, String, Option<String>, i64, i64, i64)> = sqlx::query_as(&query)
-        .fetch_all(&state.app_db)
+        .bind(library_id)
+        .fetch_all(db)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -4467,17 +4301,17 @@ pub async fn get_people_in_library(
     // maps; role pages need at most the D&C one (actor/composer splits fall
     // out of film_count above).
     let mut dc_map = if role == "director_creator" || role == "all" {
-        Some(director_creator_counts(&state.app_db).await?)
+        Some(director_creator_counts(db, library_id).await?)
     } else {
         None
     };
     let mut acting_map = if role == "all" {
-        Some(title_counts_for_role(&state.app_db, "actor").await?)
+        Some(title_counts_for_role(db, library_id, "actor").await?)
     } else {
         None
     };
     let mut composing_map = if role == "all" {
-        Some(title_counts_for_role(&state.app_db, "composer").await?)
+        Some(title_counts_for_role(db, library_id, "composer").await?)
     } else {
         None
     };
@@ -4492,19 +4326,19 @@ pub async fn get_people_in_library(
             favorite: favorite != 0,
             // On the D&C page every person has D&C credits, so default the
             // missing-entry case; on "all" a person may have none — leave None.
-            dc: match role.as_str() {
+            dc: match role {
                 "director_creator" => {
                     Some(dc_map.as_mut().and_then(|m| m.remove(&id)).unwrap_or_default())
                 }
                 "all" => dc_map.as_mut().and_then(|m| m.remove(&id)),
                 _ => None,
             },
-            acting: match role.as_str() {
+            acting: match role {
                 "actor" => Some(TitleCounts { films: film_count, shows: work_count - film_count }),
                 "all" => acting_map.as_mut().and_then(|m| m.remove(&id)),
                 _ => None,
             },
-            composing: match role.as_str() {
+            composing: match role {
                 "composer" => Some(TitleCounts { films: film_count, shows: work_count - film_count }),
                 "all" => composing_map.as_mut().and_then(|m| m.remove(&id)),
                 _ => None,
@@ -4633,7 +4467,7 @@ pub async fn search_people_by_character(
          WHERE p.id IN ({placeholders}) \
          GROUP BY p.id"
     );
-    let mut pq = sqlx::query_as::<_, (i64, String, Option<String>, i64, i64)>(&pquery);
+    let mut pq = sqlx::query_as::<_, (i64, String, Option<String>, i64, i64)>(&pquery).bind(&library_id);
     for (pid, _) in &ranked {
         pq = pq.bind(pid);
     }
@@ -5117,6 +4951,8 @@ pub async fn get_entries_for_person(
 
     let rows: Vec<(i64, String, Option<String>, Option<String>, String, Option<i64>, String, Option<String>, Option<String>)> =
         sqlx::query_as(&query)
+            // Once for the works, once for the entries.
+            .bind(&library_id)
             .bind(&library_id)
             .bind(person_id)
             .fetch_all(&state.app_db)
@@ -7735,7 +7571,13 @@ pub async fn populate_extras_metadata(
     let client = reqwest::Client::new();
     let specials = crate::tmdb::get_season_detail(&client, &token, tmdb_id, 0)
         .await
-        .map_err(|e| format!("This show has no Specials season on TMDB ({e})"))?;
+        .map_err(|e| {
+            if e == crate::tmdb::TOKEN_REJECTED {
+                e
+            } else {
+                format!("This show has no Specials season on TMDB ({e})")
+            }
+        })?;
 
     let mut matched: i64 = 0;
     for (id, title) in &extras {
@@ -9475,7 +9317,10 @@ async fn insert_cached_images(
 
 pub(crate) async fn get_all_cached_covers(pool: &sqlx::SqlitePool, library_id: &str) -> Result<HashMap<String, Vec<String>>, sqlx::Error> {
     let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT entry_folder_path, cached_path, source_filename FROM cached_images WHERE library_id = ? AND image_type = 'cover' ORDER BY entry_folder_path, source_filename",
+        "SELECT ci.entry_folder_path, ci.cached_path, ci.source_filename
+         FROM cached_images ci LEFT JOIN cover_place cp ON cp.image_id = ci.id
+         WHERE ci.library_id = ? AND ci.image_type = 'cover'
+         ORDER BY ci.entry_folder_path, cp.place IS NULL, cp.place, ci.source_filename",
     )
     .bind(library_id)
     .fetch_all(pool)
@@ -11009,14 +10854,19 @@ pub async fn get_tmdb_bulk_targets(
     state: tauri::State<'_, AppState>,
     library_id: String,
 ) -> Result<TmdbBulkTargets, String> {
+    tmdb_bulk_targets(&state.app_db, &library_id).await
+}
+
+async fn tmdb_bulk_targets(pool: &sqlx::SqlitePool, library_id: &str) -> Result<TmdbBulkTargets, String> {
     let movies: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT m.id, m.title, SUBSTR(m.release_date, 1, 4) \
          FROM movie m JOIN media_entry me ON me.id = m.id \
          WHERE me.library_id = ? AND (m.tmdb_id IS NULL OR m.tmdb_id = '') \
+           AND NOT EXISTS (SELECT 1 FROM tmdb_match_ignore ig WHERE ig.entry_id = m.id) \
          ORDER BY m.sort_title COLLATE NOCASE",
     )
-    .bind(&library_id)
-    .fetch_all(&state.app_db)
+    .bind(library_id)
+    .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -11028,10 +10878,12 @@ pub async fn get_tmdb_bulk_targets(
                 CAST(s.tmdb_id AS TEXT) \
          FROM show s JOIN media_entry me ON me.id = s.id \
          WHERE me.library_id = ? \
+           AND NOT ((s.tmdb_id IS NULL OR s.tmdb_id = '') \
+                    AND EXISTS (SELECT 1 FROM tmdb_match_ignore ig WHERE ig.entry_id = s.id)) \
          ORDER BY s.sort_title COLLATE NOCASE",
     )
-    .bind(&library_id)
-    .fetch_all(&state.app_db)
+    .bind(library_id)
+    .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -11053,8 +10905,8 @@ pub async fn get_tmdb_bulk_targets(
          WHERE me.library_id = ? AND se.season_number IS NOT NULL \
          ORDER BY se.show_id, se.season_number",
     )
-    .bind(&library_id)
-    .fetch_all(&state.app_db)
+    .bind(library_id)
+    .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -11064,8 +10916,8 @@ pub async fn get_tmdb_bulk_targets(
          WHERE me.library_id = ? AND e.kind = 'webisodes' \
          GROUP BY e.owner_id",
     )
-    .bind(&library_id)
-    .fetch_all(&state.app_db)
+    .bind(library_id)
+    .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -11075,8 +10927,8 @@ pub async fn get_tmdb_bulk_targets(
          WHERE me.library_id = ? \
          ORDER BY m.sort_title COLLATE NOCASE",
     )
-    .bind(&library_id)
-    .fetch_all(&state.app_db)
+    .bind(library_id)
+    .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -11089,8 +10941,8 @@ pub async fn get_tmdb_bulk_targets(
          WHERE me.library_id = ? \
          ORDER BY sh.sort_title COLLATE NOCASE",
     )
-    .bind(&library_id)
-    .fetch_all(&state.app_db)
+    .bind(library_id)
+    .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -11183,16 +11035,41 @@ pub struct VideoUnmatchedRow {
     /// None = never attempted; "notfound" | "ambiguous" otherwise.
     pub status: Option<String>,
     pub detail: Option<String>,
+    /// Set aside by hand (`set_tmdb_ignored`).
+    pub ignored: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct VideoMatchReport {
     pub movies: Vec<VideoUnmatchedRow>,
     pub shows: Vec<VideoUnmatchedRow>,
+    /// The totals leave ignored titles out, as the music counts do.
     pub total_movies: i64,
     pub matched_movies: i64,
     pub total_shows: i64,
     pub matched_shows: i64,
+}
+
+/// Ignore a movie or show for TMDB matching (or take that back): the bulk
+/// match skips it and the counts leave it out. Matching it by hand still
+/// works, and clears this.
+#[tauri::command]
+pub async fn set_tmdb_ignored(
+    state: tauri::State<'_, AppState>,
+    entry_id: i64,
+    ignored: bool,
+) -> Result<(), String> {
+    tmdb_ignore(&state.app_db, entry_id, ignored).await
+}
+
+async fn tmdb_ignore(pool: &sqlx::SqlitePool, entry_id: i64, ignored: bool) -> Result<(), String> {
+    let sql = if ignored {
+        "INSERT OR IGNORE INTO tmdb_match_ignore (entry_id) VALUES (?)"
+    } else {
+        "DELETE FROM tmdb_match_ignore WHERE entry_id = ?"
+    };
+    sqlx::query(sql).bind(entry_id).execute(pool).await.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// The video metadata center's summary: every unmatched movie/show with its
@@ -11202,54 +11079,70 @@ pub async fn get_video_match_report(
     state: tauri::State<'_, AppState>,
     library_id: String,
 ) -> Result<VideoMatchReport, String> {
-    let movies: Vec<(i64, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT m.id, m.title, SUBSTR(m.release_date, 1, 4), ma.status, ma.detail \
+    video_match_report(&state.app_db, &library_id).await
+}
+
+async fn video_match_report(pool: &sqlx::SqlitePool, library_id: &str) -> Result<VideoMatchReport, String> {
+    type Row = (i64, String, Option<String>, Option<String>, Option<String>, bool);
+    let movies: Vec<Row> = sqlx::query_as(
+        "SELECT m.id, m.title, SUBSTR(m.release_date, 1, 4), ma.status, ma.detail, ig.entry_id IS NOT NULL \
          FROM movie m JOIN media_entry me ON me.id = m.id \
          LEFT JOIN tmdb_match_attempt ma ON ma.entry_id = m.id \
+         LEFT JOIN tmdb_match_ignore ig ON ig.entry_id = m.id \
          WHERE me.library_id = ? AND (m.tmdb_id IS NULL OR m.tmdb_id = '') \
          ORDER BY m.sort_title COLLATE NOCASE",
     )
-    .bind(&library_id)
-    .fetch_all(&state.app_db)
+    .bind(library_id)
+    .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    let shows: Vec<(i64, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+    let shows: Vec<Row> = sqlx::query_as(
         "SELECT s.id, s.title, \
                 (SELECT MIN(SUBSTR(e.release_date, 1, 4)) FROM episode e \
                  JOIN season se ON e.season_id = se.id \
                  WHERE se.show_id = s.id AND e.release_date IS NOT NULL), \
-                ma.status, ma.detail \
+                ma.status, ma.detail, ig.entry_id IS NOT NULL \
          FROM show s JOIN media_entry me ON me.id = s.id \
          LEFT JOIN tmdb_match_attempt ma ON ma.entry_id = s.id \
+         LEFT JOIN tmdb_match_ignore ig ON ig.entry_id = s.id \
          WHERE me.library_id = ? AND (s.tmdb_id IS NULL OR s.tmdb_id = '') \
          ORDER BY s.sort_title COLLATE NOCASE",
     )
-    .bind(&library_id)
-    .fetch_all(&state.app_db)
+    .bind(library_id)
+    .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
 
     let (total_movies, matched_movies): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN m.tmdb_id IS NOT NULL AND m.tmdb_id != '' THEN 1 ELSE 0 END), 0) \
-         FROM movie m JOIN media_entry me ON me.id = m.id WHERE me.library_id = ?",
+         FROM movie m JOIN media_entry me ON me.id = m.id WHERE me.library_id = ? \
+           AND NOT ((m.tmdb_id IS NULL OR m.tmdb_id = '') \
+                    AND EXISTS (SELECT 1 FROM tmdb_match_ignore ig WHERE ig.entry_id = m.id))",
     )
-    .bind(&library_id)
-    .fetch_one(&state.app_db)
+    .bind(library_id)
+    .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())?;
 
     let (total_shows, matched_shows): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN s.tmdb_id IS NOT NULL AND s.tmdb_id != '' THEN 1 ELSE 0 END), 0) \
-         FROM show s JOIN media_entry me ON me.id = s.id WHERE me.library_id = ?",
+         FROM show s JOIN media_entry me ON me.id = s.id WHERE me.library_id = ? \
+           AND NOT ((s.tmdb_id IS NULL OR s.tmdb_id = '') \
+                    AND EXISTS (SELECT 1 FROM tmdb_match_ignore ig WHERE ig.entry_id = s.id))",
     )
-    .bind(&library_id)
-    .fetch_one(&state.app_db)
+    .bind(library_id)
+    .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    let to_row = |(id, title, year, status, detail): (i64, String, Option<String>, Option<String>, Option<String>)| {
-        VideoUnmatchedRow { id, title, year: year.filter(|y| !y.is_empty()), status, detail }
+    let to_row = |(id, title, year, status, detail, ignored): Row| VideoUnmatchedRow {
+        id,
+        title,
+        year: year.filter(|y| !y.is_empty()),
+        status,
+        detail,
+        ignored,
     };
     Ok(VideoMatchReport {
         movies: movies.into_iter().map(to_row).collect(),
@@ -11284,11 +11177,14 @@ pub async fn apply_tmdb_show_metadata(
     show_id: i64,
     fields: TmdbShowFieldSelection,
 ) -> Result<(), String> {
-    // A match settles the entry — drop any recorded failed-attempt status.
-    let _ = sqlx::query("DELETE FROM tmdb_match_attempt WHERE entry_id = ?")
-        .bind(show_id)
-        .execute(&state.app_db)
-        .await;
+    // A match settles the entry — drop any recorded failed-attempt status,
+    // and the "ignore" it may have been under.
+    for table in ["tmdb_match_attempt", "tmdb_match_ignore"] {
+        let _ = sqlx::query(&format!("DELETE FROM {table} WHERE entry_id = ?"))
+            .bind(show_id)
+            .execute(&state.app_db)
+            .await;
+    }
 
     let mut new_people: Vec<(i64, i64, Option<String>)> = Vec::new();
 
@@ -11672,4 +11568,114 @@ pub async fn apply_tmdb_season_episodes(
         .await
         .map_err(|e| e.to_string())?;
     Ok(applied_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two libraries, each with a movie and a show; one actor is in both.
+    /// People, their counts, episodes and characters are the library's own.
+    #[tokio::test]
+    async fn people_episodes_and_characters_stay_in_their_library() {
+        let dir = std::env::temp_dir().join(format!("wr-people-test-{}", std::process::id()));
+        let pool = crate::remote::tests::test_library(&dir, crate::remote::SOURCE_JELLYFIN, "video").await;
+        sqlx::raw_sql(
+            "INSERT INTO library (id, name, format) VALUES ('lib2', 'Other', 'video');
+             INSERT OR IGNORE INTO media_entry_type (name) VALUES ('movie'), ('show');
+             INSERT INTO media_entry (id, library_id, entry_type_id)
+               SELECT v.id, v.lib, t.id FROM (SELECT 101 AS id, 'lib1' AS lib, 'movie' AS kind
+                 UNION SELECT 102, 'lib1', 'show' UNION SELECT 201, 'lib2', 'movie' UNION SELECT 202, 'lib2', 'show') v
+               JOIN media_entry_type t ON t.name = v.kind;
+             INSERT INTO movie (id, title) VALUES (101, 'Heat'), (201, 'Collateral');
+             INSERT INTO show (id, title) VALUES (102, 'The Wire'), (202, 'Luck');
+             INSERT INTO season (id, show_id, season_number, folder_path)
+               VALUES (11, 102, 1, 'a'), (12, 102, 0, 'b'), (21, 202, 1, 'c');
+             INSERT INTO episode (id, season_id, title, episode_number, file_path, release_date)
+               VALUES (1, 12, 'Extra', 1, 'x', NULL), (2, 11, 'The Detail', 2, 'y', '2002-06-09'),
+                      (3, 11, 'The Target', 1, 'z', '2002-06-02'), (4, 21, 'Pilot', 1, 'w', NULL);
+             INSERT INTO person (id, name) VALUES (1, 'Both'), (2, 'First'), (3, 'Second'), (4, 'Guest');
+             INSERT INTO movie_cast (movie_id, person_id, role) VALUES (101, 1, 'Neil'), (201, 1, 'Vincent'), (201, 3, ' ');
+             INSERT INTO episode_cast (episode_id, person_id, role) VALUES (2, 4, 'Bubbles'), (3, 4, 'Bubbles'), (3, 1, 'Omar');
+             INSERT INTO movie_director (movie_id, person_id) VALUES (101, 2), (201, 2);
+             INSERT INTO show_creator (show_id, person_id) VALUES (202, 3);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut seen = Vec::new();
+        for library in ["lib1", "lib2"] {
+            for role in ["all", "actor", "director_creator", "composer"] {
+                let people = people_in_library(&pool, library, role).await.unwrap();
+                assert_eq!(count_people_in_role(&pool, library, role).await.unwrap(), people.len() as i64, "{library} {role}");
+                seen.push(people.iter().map(|p| format!("{} {}", p.name, p.work_count)).collect::<Vec<_>>().join(", "));
+            }
+        }
+        assert_eq!(
+            seen,
+            ["Both 2, First 1, Guest 1", "Both 2, Guest 1", "First 1", "", "Both 1, First 1, Second 2", "Both 1, Second 1", "First 1, Second 1", ""]
+        );
+        let both = people_in_library(&pool, "lib1", "all").await.unwrap().remove(0);
+        let acting = both.acting.unwrap();
+        assert_eq!((acting.films, acting.shows), (1, 1), "the other library's movie isn't counted");
+        let first = people_in_library(&pool, "lib2", "director_creator").await.unwrap().remove(0);
+        assert_eq!(first.dc.unwrap().films, 1);
+
+        let episodes = library_episodes(&pool, "lib1").await.unwrap();
+        let listed: Vec<_> = episodes.iter().map(|e| (e.title.as_str(), e.season_number, e.year.as_deref())).collect();
+        assert_eq!(
+            listed,
+            [("The Target", Some(1), Some("2002")), ("The Detail", Some(1), Some("2002")), ("Extra", Some(0), None)],
+            "in airing order, specials last"
+        );
+        assert_eq!((episodes[0].show_id, episodes[0].show_title.as_str(), episodes[0].season_id), (102, "The Wire", 11));
+
+        let characters = cast_characters(&pool, "lib1").await.unwrap();
+        let listed: Vec<_> = characters.iter().map(|c| (c.person_id, c.character.as_str(), c.entry_id)).collect();
+        assert_eq!(listed, [(1, "Neil", 101), (1, "Omar", 102), (4, "Bubbles", 102)], "once per title, blanks left out");
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An ignored movie or show is out of the bulk match and the counts, and
+    /// still listed (flagged) so it can be taken back. A matched title's
+    /// leftover flag changes nothing.
+    #[tokio::test]
+    async fn ignored_titles_leave_the_tmdb_match() {
+        let dir = std::env::temp_dir().join(format!("wr-tmdb-ignore-test-{}", std::process::id()));
+        let pool = crate::remote::tests::test_library(&dir, crate::remote::SOURCE_JELLYFIN, "video").await;
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO media_entry_type (name) VALUES ('movie'), ('show');
+             INSERT INTO media_entry (id, library_id, entry_type_id)
+               SELECT v.id, 'lib1', t.id FROM (SELECT 101 AS id, 'movie' AS kind UNION SELECT 102, 'movie'
+                 UNION SELECT 103, 'movie' UNION SELECT 201, 'show' UNION SELECT 202, 'show') v
+               JOIN media_entry_type t ON t.name = v.kind;
+             INSERT INTO movie (id, title, sort_title, tmdb_id) VALUES (101, 'Heat', 'heat', NULL),
+               (102, 'Home Video', 'home video', NULL), (103, 'Alien', 'alien', '348');
+             INSERT INTO show (id, title, sort_title, tmdb_id) VALUES (201, 'Luck', 'luck', NULL), (202, 'Tapes', 'tapes', NULL);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for id in [102, 102, 103, 202] {
+            tmdb_ignore(&pool, id, true).await.unwrap();
+        }
+
+        let t = tmdb_bulk_targets(&pool, "lib1").await.unwrap();
+        assert_eq!(t.movies.iter().map(|m| m.id).collect::<Vec<_>>(), [101]);
+        assert_eq!(t.shows.iter().map(|s| s.id).collect::<Vec<_>>(), [201]);
+        let r = video_match_report(&pool, "lib1").await.unwrap();
+        assert_eq!((r.matched_movies, r.total_movies, r.matched_shows, r.total_shows), (1, 2, 0, 1));
+        assert_eq!(r.movies.iter().map(|m| (m.id, m.ignored)).collect::<Vec<_>>(), [(101, false), (102, true)]);
+        assert_eq!(r.shows.iter().map(|m| (m.id, m.ignored)).collect::<Vec<_>>(), [(201, false), (202, true)]);
+
+        tmdb_ignore(&pool, 202, false).await.unwrap();
+        assert_eq!(tmdb_bulk_targets(&pool, "lib1").await.unwrap().shows.len(), 2);
+        assert_eq!(video_match_report(&pool, "lib1").await.unwrap().total_shows, 2);
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

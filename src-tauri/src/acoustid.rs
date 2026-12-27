@@ -901,16 +901,6 @@ pub(crate) async fn start_job(
                 if job.cancelled() {
                     break;
                 }
-                // The prints just landed can answer open "which album is
-                // this?" cards without a request — unless a pass is on,
-                // which does the same as it reaches them.
-                if !crate::music_mb::pass_running() {
-                    if let Err(e) =
-                        crate::music_mb::settle_cards_by_fingerprints(&app, &pool, &library_id).await
-                    {
-                        eprintln!("[acoustid] settling cards: {e}");
-                    }
-                }
                 items = work_list(&pool, &library_id, work).await?;
                 items.retain(|i| !been.contains(&i.audio_hash));
             }

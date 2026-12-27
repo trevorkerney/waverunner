@@ -5,6 +5,7 @@
 // tmdb_match_attempt ('notfound' | 'ambiguous') so unmatched entries persist
 // into the metadata center instead of evaporating with the run.
 import { invoke } from "@tauri-apps/api/core";
+import { isTmdbTokenError } from "@/lib/tmdbToken";
 import type {
   CastUpdateInfo,
   PersonUpdateInfo,
@@ -196,6 +197,9 @@ export interface BulkRunOutcome {
   ratingsMissing: { title: string; year: string | null }[];
   ratingsNoId: { title: string; year: string | null }[];
   ratingsFatal: string | null;
+  /** Why the whole run stopped early (TMDB refused the token); null when it
+   *  ran through or was cancelled. */
+  fatal: string | null;
 }
 
 /** Record a failed auto-match outcome so it persists into the metadata
@@ -223,6 +227,15 @@ export async function runBulkMatch(
   const noRatings: { title: string; year: string | null }[] = [];
   const noId: { title: string; year: string | null }[] = [];
   let ratingsAborted: string | null = null;
+  // A refused token fails every title the same way, so the first one ends
+  // the whole run (user's call, 2026-12-26).
+  let fatal: string | null = null;
+  const halted = () => isCancelled() || fatal !== null;
+  const fail = (err: unknown) => {
+    const msg = String(err);
+    if (isTmdbTokenError(msg)) fatal = msg;
+    else s.failed++;
+  };
   // Live tmdb ids for shows: pre-matched ones plus those matched this run.
   const showTmdb = new Map<number, number>();
   const showTitle = new Map<number, string>();
@@ -233,7 +246,7 @@ export async function runBulkMatch(
 
   if (cfg.doMovies) {
     for (const m of targets.movies) {
-      if (isCancelled()) break;
+      if (halted()) break;
       tick(m.title);
       try {
         const results = await invoke<TmdbSearchResult[]>("search_tmdb_movie", {
@@ -256,15 +269,15 @@ export async function runBulkMatch(
         });
         await invoke("apply_tmdb_metadata", { entryId: m.id, fields: movieFields(detail) });
         s.moviesMatched++;
-      } catch {
-        s.failed++;
+      } catch (err) {
+        fail(err);
       }
     }
   }
 
-  if (cfg.doShows && !isCancelled()) {
+  if (cfg.doShows && !halted()) {
     for (const sh of cfg.unmatchedShows) {
-      if (isCancelled()) break;
+      if (halted()) break;
       tick(sh.title);
       try {
         const results = await invoke<TmdbTvSearchResult[]>("search_tmdb_show", {
@@ -288,8 +301,8 @@ export async function runBulkMatch(
         await invoke("apply_tmdb_show_metadata", { showId: sh.id, fields: showFields(detail) });
         showTmdb.set(sh.id, detail.id);
         s.showsMatched++;
-      } catch {
-        s.failed++;
+      } catch (err) {
+        fail(err);
       }
     }
   }
@@ -298,9 +311,9 @@ export async function runBulkMatch(
   // when both the seasons and episodes passes skip them.
   const skippedSeasonIds = new Set<number>();
 
-  if (cfg.doSeasons && !isCancelled()) {
+  if (cfg.doSeasons && !halted()) {
     for (const se of cfg.seasonsNeeding) {
-      if (isCancelled()) break;
+      if (halted()) break;
       const title = showTitle.get(se.show_id);
       tick(title ? `Season ${se.season_number} - ${title}` : `Season ${se.season_number}`);
       const tmdbId = showTmdb.get(se.show_id);
@@ -318,15 +331,15 @@ export async function runBulkMatch(
           fields: seasonFields(detail),
         });
         s.seasonsApplied++;
-      } catch {
-        s.failed++;
+      } catch (err) {
+        fail(err);
       }
     }
   }
 
-  if (cfg.doEpisodes && !isCancelled()) {
+  if (cfg.doEpisodes && !halted()) {
     for (const se of cfg.episodeSeasonsNeeding) {
-      if (isCancelled()) break;
+      if (halted()) break;
       const title = showTitle.get(se.show_id);
       tick(title ? `Season ${se.season_number} episodes - ${title}` : `Season ${se.season_number} episodes`);
       const tmdbId = showTmdb.get(se.show_id);
@@ -341,16 +354,16 @@ export async function runBulkMatch(
           seasonNumber: se.season_number,
         });
         s.episodeSeasonsApplied++;
-      } catch {
-        s.failed++;
+      } catch (err) {
+        fail(err);
       }
     }
   }
   s.skipped = skippedSeasonIds.size;
 
-  if (cfg.doWebisodes && !isCancelled()) {
+  if (cfg.doWebisodes && !halted()) {
     for (const w of cfg.eligibleWebisodeShows) {
-      if (isCancelled()) break;
+      if (halted()) break;
       const title = showTitle.get(w.show_id) ?? "Webisodes";
       tick(`${title} webisodes`);
       if (!showTmdb.has(w.show_id)) continue;
@@ -360,16 +373,16 @@ export async function runBulkMatch(
           extraId: null,
         });
         s.webisodesMatched += matched;
-      } catch {
-        s.failed++;
+      } catch (err) {
+        fail(err);
       }
     }
   }
 
-  if (cfg.doRatings && !isCancelled()) {
+  if (cfg.doRatings && !halted()) {
     let consecutiveNetFails = 0;
     for (const m of [...targets.all_movies, ...targets.all_shows]) {
-      if (isCancelled()) break;
+      if (halted()) break;
       tick(`${m.title} ratings`);
       try {
         const fetched = await invoke<unknown[]>("fetch_ratings", { entryId: m.id });
@@ -413,6 +426,7 @@ export async function runBulkMatch(
     ratingsMissing: noRatings,
     ratingsNoId: noId,
     ratingsFatal: ratingsAborted,
+    fatal,
   };
 }
 

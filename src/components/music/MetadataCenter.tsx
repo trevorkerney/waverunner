@@ -22,7 +22,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { useMbBusy } from "./MbBusy";
 import { setMbHidden, useMbHidden } from "@/lib/mbVisibility";
-import { Search, Undo2, GitMerge, Equal, CircleAlert, CircleCheck, CircleSlash, Combine, RefreshCw, FileWarning, TriangleAlert, ChevronRight, Scissors, VenetianMask, Disc3, Check, X, Fingerprint } from "lucide-react";
+import { Search, Undo2, GitMerge, Equal, CircleAlert, CircleCheck, CircleSlash, Combine, RefreshCw, FileWarning, TriangleAlert, ChevronRight, Scissors, VenetianMask, Disc3, X, Fingerprint } from "lucide-react";
 import {
   Tooltip,
   TooltipTrigger,
@@ -83,8 +83,7 @@ interface MbSuggestion {
     /** Per-version track counts, default first — present when versions > 1. */
     library_version_tracks?: number[];
     /** The fingerprints put (some of) the candidates here — their titles
-     *  aren't this album's, which is why the pass offered rather than
-     *  applied. */
+     *  aren't this album's, and the card says so. */
     by_fingerprints?: boolean;
     /** The fingerprints' side, injected at read time by mb_get_review:
      *  tracks they identified, tracks still being printed, and each
@@ -95,6 +94,9 @@ interface MbSuggestion {
       identified: number;
       support: Record<string, number>;
     };
+    /** The candidate the card leads with, already picked (read-time, from
+     *  mb_get_review): its only one, or the one the fingerprints decide on. */
+    suggested?: string | null;
     /** Candidate release groups — the pass no longer guesses a pressing. */
     groups?: {
       group_id: string;
@@ -164,8 +166,9 @@ interface MbAlbumRow {
   /** Another separate album on the same release group — they combine on
    *  their own once both hold a release match; until then, the chip. */
   same_group: { album_id: number; title: string } | null;
-  /** The pass's release verdict for the focus release: 'equivalent'
-   *  (identical pressings — `resolve_preselect` applies in one click),
+  /** The pass's release verdict for the focus release: 'certain' (one
+   *  release, everything agrees) or 'equivalent' (identical pressings) —
+   *  `resolve_preselect` applies in one click —
    *  'narrowed' (a short list, first in the picker), 'none', or null when
    *  unjudged. `resolve_count` = releases that fit. */
   resolve_kind: string | null;
@@ -229,12 +232,19 @@ interface MbArtistRow {
   matched_albums: number;
   /** Matched evidence the pass hasn't walked yet for this name; false with
    *  matched albums = every walk came back empty (the credits name other
-   *  artists — Split or "Is really" is the fix). */
+   *  artists). */
   evidence_left: boolean;
   /** Dead-end rows where the evidence names exactly ONE other artist for an
-   *  album this one is credited on alone: the row's yes/no. Accept matches
-   *  the page to that id; Not the same drops the question. */
-  credit_hint: { mbid: string; name: string; album_id: number; album_title: string } | null;
+   *  album this one is credited on alone: asked in the row's card, beside
+   *  any artists that share the name. `group_id` is that album's
+   *  MusicBrainz release group. */
+  credit_hint: {
+    mbid: string;
+    name: string;
+    album_id: number;
+    album_title: string;
+    group_id: string;
+  } | null;
 }
 
 interface MbReview {
@@ -979,17 +989,11 @@ function ClusterCard({
             <Scissors size={12} />
             Merge & split…
           </Button>
-          {applying ? (
+          {applying && (
             <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
               <Spinner className="size-3" />
               applying…
             </span>
-          ) : (
-            identityKnown && (
-              <span className="text-[11px] text-muted-foreground">
-                already matched — one click finishes it
-              </span>
-            )
           )}
         </div>
       )}
@@ -1019,6 +1023,10 @@ function sortGroupCandidates<
   );
 }
 
+/** A name that reads like several artists. Only ever offers a Split — plenty
+ *  of single artists read like that too ("Earth, Wind & Fire"). */
+const JOINT_NAME = /[,;&/+]|\s(?:and|x|with|vs\.?|feat\.?|ft\.?|featuring)\s/i;
+
 const ArtistRow = memo(function ArtistRow({
   a,
   first,
@@ -1028,8 +1036,6 @@ const ArtistRow = memo(function ArtistRow({
   onIgnore,
   onPersona,
   onOpen,
-  onAcceptCredit,
-  onDismissCredit,
   disabled,
   odd,
   locked,
@@ -1040,11 +1046,6 @@ const ArtistRow = memo(function ArtistRow({
   a: MbArtistRow;
   first: boolean;
   onMatch: (id: number) => void;
-  /** Rows with a credit_hint: Accept = match to the credited artist; Not
-   *  the same = drop the question. With both given, the hint row shows
-   *  only these and Ignore — the yes/no IS the decision. */
-  onAcceptCredit?: (a: MbArtistRow) => void;
-  onDismissCredit?: (a: MbArtistRow) => void;
   /** The page is busy (an apply, its refresh, a pass): every decision
    *  control greys out, with `lockTitle` as the hover text — unlike
    *  `disabled`, which is this row's own reason (its cluster card first). */
@@ -1076,9 +1077,10 @@ const ArtistRow = memo(function ArtistRow({
 }) {
   const off = disabled || locked;
   const lockHint = locked && !disabled ? lockTitle ?? PAGE_BUSY_TITLE : undefined;
-  // The yes/no row: Accept / Not the same / Ignore, nothing else — the
-  // search, alias, persona and split routes come back after "Not the same".
-  const hintRow = a.state !== "matched" && !!a.credit_hint && !!onAcceptCredit && !!onDismissCredit;
+  // The card under the row asks whether they are the artist their album is
+  // credited to: only Ignore stays here, and the search, alias, persona and
+  // split routes come back once it's dismissed.
+  const hintRow = a.state !== "matched" && !!a.credit_hint && !disabled;
   // Disabled buttons swallow pointer events, so the hover hint rides a
   // wrapper span around each one.
   const withHint = (btn: React.ReactNode, key: string) =>
@@ -1086,7 +1088,7 @@ const ArtistRow = memo(function ArtistRow({
       <TooltipProvider key={key}>
         <Tooltip>
           <TooltipTrigger render={<span className="shrink-0" />}>{btn}</TooltipTrigger>
-          <TooltipContent>answer the “one artist, N spellings?” card first</TooltipContent>
+          <TooltipContent>answer the suggestion below first</TooltipContent>
         </Tooltip>
       </TooltipProvider>
     ) : (
@@ -1117,24 +1119,15 @@ const ArtistRow = memo(function ArtistRow({
         {/* Where the artist stands with the pass's evidence walk (their ask,
             2026-10-20). A matched album with unwalked credits: the next
             pass may identify them from it. Every walk done and still no
-            id: the matched credits name OTHER artists, so the fix is a
-            Split (several in one tag) or an "Is really" (one under another
-            name) — not another album match. Neither: the name search was
-            the dead end, so point at the album route. */}
-        {a.state !== "matched" && a.credit_hint ? (
-          // The yes/no state (their ask, 2026-10-25): the evidence names
-          // one artist for an album this name is credited on alone — say
-          // who, and let Accept / Not the same answer it.
-          <span className="ml-1.5 text-[11px] text-primary/90">
-            MusicBrainz credits “{a.credit_hint.album_title}” to{" "}
-            <span className="font-medium">{a.credit_hint.name}</span>, not this name
-          </span>
-        ) : a.state !== "matched" && a.matched_albums > 0 ? (
-          <span className="ml-1.5 text-[11px] text-primary/90">
-            {a.evidence_left
-              ? `${a.matched_albums} ${a.matched_albums === 1 ? "album" : "albums"} matched — the next matching pass checks its credits for this name`
-              : `its matched ${a.matched_albums === 1 ? "album credits" : "albums credit"} other names — won't resolve on its own: Split if this is several artists, Is really… if it's one under another name`}
-          </span>
+            id: nothing to say, since a match sets its album's artist
+            (their call, 2026-12-26). Neither: the name search was the dead
+            end, so point at the album route. */}
+        {a.state !== "matched" && (a.credit_hint || a.matched_albums > 0) ? (
+          !a.credit_hint /* the card says it */ && a.evidence_left && (
+            <span className="ml-1.5 text-[11px] text-primary/90">
+              {`${a.matched_albums} ${a.matched_albums === 1 ? "album" : "albums"} matched — the next matching pass checks its credits for this name`}
+            </span>
+          )
         ) : (
           a.state === "notfound" &&
           a.album_count > 0 && (
@@ -1162,38 +1155,6 @@ const ArtistRow = memo(function ArtistRow({
           </Button>,
           "match-album",
         )}
-      {hintRow && (
-        <>
-          {withHint(
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-6 shrink-0 gap-1 px-2 text-xs text-primary hover:text-primary"
-              disabled={off}
-              title={lockHint ?? `Match this page to ${a.credit_hint!.name} on MusicBrainz`}
-              onClick={() => onAcceptCredit!(a)}
-            >
-              <Check size={12} />
-              Accept
-            </Button>,
-            "accept-credit",
-          )}
-          {withHint(
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-6 shrink-0 gap-1 px-2 text-xs"
-              disabled={off}
-              title={lockHint ?? "Keep this as its own, unmatched artist"}
-              onClick={() => onDismissCredit!(a)}
-            >
-              <X size={12} />
-              Not the same
-            </Button>,
-            "dismiss-credit",
-          )}
-        </>
-      )}
       {/* An identified artist's button states the fact rather than repeating
           the invitation — it still opens the dialog, where you can look at
           the id or unmatch. */}
@@ -1327,7 +1288,7 @@ const AlbumRow = memo(function AlbumRow({
   onOpen?: (a: MbAlbumRow) => void;
   /** The same-group chip's sibling link. */
   onOpenSibling?: (albumId: number, title: string) => void;
-  /** 'equivalent' rows only: apply the pass's preselected pressing — the
+  /** 'certain' and 'equivalent' rows: apply the pass's preselected release — the
    *  one click the verdict leaves (their bar, 2026-10-21). */
   onApplySuggested?: (a: MbAlbumRow) => void;
   /** The page is busy — a pass running, or an apply / its refresh in
@@ -1404,9 +1365,14 @@ const AlbumRow = memo(function AlbumRow({
           </span>
         )}
         {/* The pass's release verdict (their bar, 2026-10-21: the list must
-            say what the prints found, not only the dialog). Identical
-            pressings = one click (the button beside); a short list = the
+            say what the prints found, not only the dialog). One sure
+            release, or identical ones = one click (the button beside); a short list = the
             picker leads with it; none = the group holds nothing that fits. */}
+        {a.state === "album" && a.resolve_kind === "certain" && (
+          <span className="ml-1.5 text-[11px] text-primary">
+            one release fits — every fingerprint, title and length agrees
+          </span>
+        )}
         {a.state === "album" && a.resolve_kind === "equivalent" && (
           <span className="ml-1.5 text-[11px] text-primary">
             {a.resolve_count} identical {a.resolve_count === 1 ? "release fits" : "releases fit"} — same
@@ -1424,11 +1390,12 @@ const AlbumRow = memo(function AlbumRow({
           </span>
         )}
       </span>
-      {/* Identical pressings: the one click, right here — applies the
-          earliest official one the pass preselected. */}
+      {/* The one click, right here — applies the release the pass
+          preselected: the sure one, or the earliest official of the
+          identical ones. */}
       {onApplySuggested &&
         a.state === "album" &&
-        a.resolve_kind === "equivalent" &&
+        (a.resolve_kind === "certain" || a.resolve_kind === "equivalent") &&
         a.resolve_preselect &&
         withHint(
           <Button
@@ -1436,7 +1403,12 @@ const AlbumRow = memo(function AlbumRow({
             variant="ghost"
             className="h-6 shrink-0 gap-1 px-2 text-xs text-primary hover:text-primary"
             disabled={off}
-            title={lockTitle ?? "Apply the earliest official of the identical releases"}
+            title={
+              lockTitle ??
+              (a.resolve_kind === "certain"
+                ? "Match to the release that fits"
+                : "Apply the earliest official of the identical releases")
+            }
             onClick={() => onApplySuggested(a)}
           >
             <CircleCheck size={12} className="-translate-y-px" />
@@ -1997,8 +1969,9 @@ export function MetadataCenter({
         })),
     });
   };
-  // "Apply suggested" on an unmatched-release row: the pass found several
-  // identical pressings and preselected the earliest official one — this
+  // "Apply suggested" on an unmatched-release row: the pass found the one
+  // release that fits, or several identical ones and preselected the earliest
+  // official — this
   // applies it to the focus release, queued and in place like every other
   // decision. The row reads matched (or one version closer to it).
   const applySuggestedRelease = (a: MbAlbumRow) => {
@@ -2237,68 +2210,6 @@ export function MetadataCenter({
     },
     [libraryId],
   );
-  // The yes/no on a dead-end artist row (their ask, 2026-10-25). Accept =
-  // the ordinary artist match to the credited id (same command the Match
-  // dialog uses: a page already holding that id absorbs this one; else this
-  // page takes the id and MusicBrainz's name, the tag spelling living on as
-  // an alias). In place: the row reads matched at once; the canonical name
-  // lands on the silent refetch.
-  const acceptCredit = useCallback(
-    (row: MbArtistRow) => {
-      const hint = row.credit_hint;
-      if (!hint) return;
-      if (lockedRef.current) {
-        toast.error(MATCH_LOCK_TITLE);
-        return;
-      }
-      enqueueApply({
-        libraryId,
-        label: `Match \u{201c}${row.title}\u{201d} \u{2192} ${hint.name}`,
-        target: { artistId: row.artist_id },
-        run: () =>
-          invoke("mb_apply_entity_match", { kind: "artist", entityId: row.artist_id, mbid: hint.mbid }),
-        refresh: false,
-        onApplied: () => {
-          const mark = (r: MbReview): MbReview => ({
-            ...r,
-            artists: r.artists.map((a) =>
-              a.artist_id === row.artist_id ? { ...a, state: "matched" as const, credit_hint: null } : a,
-            ),
-          });
-          setReview((r) => (r ? mark(r) : r));
-          const snap = centerCache.get(libraryId);
-          if (snap?.review) centerCache.set(libraryId, { ...snap, review: mark(snap.review) });
-        },
-      });
-    },
-    [libraryId],
-  );
-  // "Not the same": the question goes, the ordinary actions come back.
-  const dismissCredit = useCallback(
-    (row: MbArtistRow) => {
-      if (lockedRef.current) {
-        toast.error(MATCH_LOCK_TITLE);
-        return;
-      }
-      enqueueApply({
-        libraryId,
-        label: `\u{201c}${row.title}\u{201d} is not ${row.credit_hint?.name ?? "that artist"}`,
-        target: { artistId: row.artist_id },
-        run: () => invoke("mb_dismiss_credit_identity", { entityId: row.artist_id }),
-        refresh: false,
-        onApplied: () => {
-          const mark = (r: MbReview): MbReview => ({
-            ...r,
-            artists: r.artists.map((a) => (a.artist_id === row.artist_id ? { ...a, credit_hint: null } : a)),
-          });
-          setReview((r) => (r ? mark(r) : r));
-          const snap = centerCache.get(libraryId);
-          if (snap?.review) centerCache.set(libraryId, { ...snap, review: mark(snap.review) });
-        },
-      });
-    },
-    [libraryId],
-  );
   const ignoreArtist = useCallback(
     (row: MbArtistRow) => {
       if (lockedRef.current) {
@@ -2452,6 +2363,17 @@ export function MetadataCenter({
     review?.suggestions.filter(
       (s) => s.kind === "artist_match" && !queuedSuggestionIds.has(s.id),
     ) ?? [];
+  // The cards that come from an album's credit alone, with no name
+  // suggestion beside it — counted wherever the others are.
+  const nameAsked = new Set(artistSuggestions.map((s) => s.payload.artist_id));
+  const creditCards = artists.filter(
+    (a) =>
+      a.credit_hint &&
+      a.state !== "matched" &&
+      !a.ignored &&
+      !queuedArtistIds.has(a.artist_id) &&
+      !nameAsked.has(a.artist_id),
+  );
 
   // Identity clusters split along the same owner/feature boundary as the
   // artist lists: a cluster with any member owning albums is an owner
@@ -2460,13 +2382,20 @@ export function MetadataCenter({
   // below the owners — usually settled once albums are matched).
   const clusterOwners = clusters.filter((c) => c.members.some((m) => m.albums > 0));
   const clusterFeatures = clusters.filter((c) => !c.members.some((m) => m.albums > 0));
+  // What the Artists pane shows of them: any spelling matching its filter
+  // keeps the card. The guide counts the unfiltered lists above.
+  const clusterMatches = (c: IdentityCluster) =>
+    artistFilter.trim() === "" ||
+    c.members.some((m) => m.name.toLowerCase().includes(artistFilter.trim().toLowerCase()));
+  const clusterOwnersShown = clusterOwners.filter(clusterMatches);
+  const clusterFeaturesShown = clusterFeatures.filter(clusterMatches);
 
   // No gate: decisions lead the nav and their count nags, but every pane
   // stays open — the user decided required-answering wasn't worth the wall.
   // Pairwise merge suggestions became identity clusters (live-computed, one
   // card per suspected identity) — each cluster counts as one decision.
   const decisionsPending =
-    albumSuggestions.length + clusters.length + artistSuggestions.length;
+    albumSuggestions.length + clusters.length + artistSuggestions.length + creditCards.length;
   useEffect(() => {
     // Only report once real data is in, not the initial empty state.
     if (review) onDecisionsChange?.(decisionsPending);
@@ -2727,8 +2656,8 @@ export function MetadataCenter({
   );
   // Rows with a ready answer float to the top of their list — they're the
   // cheapest clicks in the stage.
-  const readyFirst = (a: MbArtistRow, b: MbArtistRow) =>
-    Number(suggestionByArtist.has(b.artist_id)) - Number(suggestionByArtist.has(a.artist_id));
+  const hasCard = (a: MbArtistRow) => suggestionByArtist.has(a.artist_id) || !!a.credit_hint;
+  const readyFirst = (a: MbArtistRow, b: MbArtistRow) => Number(hasCard(b)) - Number(hasCard(a));
   // The album side of the same shape (their call, 2026-10-20: the album
   // cards used to sit in an "Uncertain matches" pile above the list, with
   // the album listed again below).
@@ -2741,10 +2670,20 @@ export function MetadataCenter({
   // The "Which album is this?" suggestion, rendered INSIDE the album's own
   // row in the unmatched list — same as the artist rows: the question lives
   // on the album it's about.
-  const renderAlbumSuggestionBody = (s: MbSuggestion) => (
+  //
+  // Everything the pass finds without a MusicBrainz id in the files comes
+  // through here, however sure it is (their call, 2026-12-26).
+  const renderAlbumSuggestionBody = (s: MbSuggestion) => {
+    // The suggested one leads, already picked; the rest by type and year.
+    const sorted = sortGroupCandidates(s.payload.groups ?? []);
+    const suggested = sorted.find((g) => g.group_id === s.payload.suggested);
+    const groups = suggested ? [suggested, ...sorted.filter((g) => g !== suggested)] : sorted;
+    const single = groups.length === 1;
+    const chosen = single ? groups[0].group_id : (picked[s.id] ?? suggested?.group_id);
+    // See the artist card: no radio, no <label>.
+    const Row = single ? "div" : "label";
+    return (
     <div className="px-3 pb-2.5">
-      {/* More than one album on MusicBrainz answers to this name, which is
-          exactly when a machine should not choose. */}
       <p className="text-xs text-muted-foreground">
         <span className="mr-1.5 text-[11px] font-semibold uppercase tracking-wide text-primary">
           Suggestion:
@@ -2754,8 +2693,10 @@ export function MetadataCenter({
             that aren't this album's, so the pass offered instead of
             applying. */}
         {s.payload.by_fingerprints
-          ? `the fingerprints point at ${(s.payload.groups ?? []).length === 1 ? "this album" : "these albums"} on MusicBrainz — ${(s.payload.groups ?? []).length === 1 ? "its title isn't" : "their titles aren't"} this one's`
-          : `${(s.payload.groups ?? []).length} albums share this name on MusicBrainz`}
+          ? `the fingerprints point at ${single ? "this album" : "these albums"} on MusicBrainz — ${single ? "its title isn't" : "their titles aren't"} this one's`
+          : single
+            ? "Is this it? One album on MusicBrainz matches this name"
+            : `${groups.length} albums share this name on MusicBrainz${suggested ? " — the fingerprints point at the first" : ""}`}
       </p>
       {/* The library side of the question. A fused album (two bodies of work
           sharing one tag pair) shows a track count matching NEITHER candidate
@@ -2791,6 +2732,8 @@ export function MetadataCenter({
               ? "AcoustID doesn't know these tracks"
               : top === 0
                 ? `${fp.identified} of ${fp.printable} tracks identified, none on these albums`
+                : s.payload.suggested && fp.support[s.payload.suggested] === top
+                  ? `${top} of ${fp.printable} tracks are on ${single ? "it" : "the first"}`
                 : second > 0 && second * 2 > top
                   ? `${fp.identified} of ${fp.printable} tracks identified — they fit more than one of these`
                   : `${fp.identified} of ${fp.printable} tracks identified — not enough of them agree to settle it`;
@@ -2828,18 +2771,22 @@ export function MetadataCenter({
         </p>
       )}
       <div className="mt-2 space-y-1">
-        {sortGroupCandidates(s.payload.groups ?? []).map((g) => (
-          <label
+        {groups.map((g) => (
+          <Row
             key={g.group_id}
-            className="flex cursor-pointer items-start gap-2 rounded px-1.5 py-1 text-sm hover:bg-accent/50"
+            className={`flex items-start gap-2 rounded px-1.5 py-1 text-sm ${
+              single ? "" : "cursor-pointer hover:bg-accent/50"
+            }`}
           >
-            <input
-              type="radio"
-              name={`cand-${s.id}`}
-              className="mt-1"
-              checked={picked[s.id] === g.group_id}
-              onChange={() => setPicked((p) => ({ ...p, [s.id]: g.group_id }))}
-            />
+            {!single && (
+              <input
+                type="radio"
+                name={`cand-${s.id}`}
+                className="mt-1"
+                checked={chosen === g.group_id}
+                onChange={() => setPicked((p) => ({ ...p, [s.id]: g.group_id }))}
+              />
+            )}
             <span className="min-w-0 flex-1">
               {/* Two candidates can render identically — MusicBrainz has
                   genuine near-duplicate groups — so every row carries a way
@@ -2875,17 +2822,17 @@ export function MetadataCenter({
                 )}
               </span>
             </span>
-          </label>
+          </Row>
         ))}
       </div>
       <div className="mt-2 flex gap-2">
         <Button
           size="sm"
           className="gap-1.5"
-          disabled={busy || !picked[s.id]}
-          onClick={() => queueAlbumMatch(s, picked[s.id])}
+          disabled={busy || !chosen}
+          onClick={() => chosen && queueAlbumMatch(s, chosen)}
         >
-          Apply
+          {single ? "Yes, this is it" : "This one"}
         </Button>
         <Button
           size="sm"
@@ -2894,25 +2841,73 @@ export function MetadataCenter({
           disabled={busy}
           onClick={() => resolve(s.id, false)}
         >
-          {busyKey === `resolve:${s.id}:false` && <Spinner className="size-3" />}
           Dismiss suggestion
         </Button>
       </div>
     </div>
-  );
+    );
+  };
 
   // The "Which artist is this?" suggestion, rendered INSIDE the artist's own
   // row in the unidentified lists — the question lives on the artist it's
   // about, not in a pile of cards somewhere else.
-  const renderArtistSuggestionBody = (s: MbSuggestion) => {
-    const candidates = s.payload.candidates ?? [];
+  //
+  // Two things can suggest an artist, and one card asks about both (their
+  // call, 2026-12-25; the second used to be a line in the row): artists on
+  // MusicBrainz answering to this NAME (`s`), and the one their matched
+  // album is CREDITED to there (`a.credit_hint`) — first, since it comes
+  // from the album they actually have.
+  const renderArtistCard = (a: MbArtistRow, s: MbSuggestion | undefined) => {
+    const hint = a.credit_hint;
+    const artistId = a.artist_id;
+    const named = s?.payload.candidates ?? [];
+    const credited =
+      hint &&
+      (named.find((c) => c.mbid === hint.mbid) ?? {
+        mbid: hint.mbid,
+        title: hint.name,
+        subtitle: null,
+        detail: null,
+        en_name: null,
+      });
+    const candidates = credited ? [credited, ...named.filter((c) => c.mbid !== credited.mbid)] : named;
+    if (candidates.length === 0) return null;
+    // Suggestion ids are positive; a card without one goes by its artist.
+    const cardKey = s?.id ?? -artistId;
     // ONE candidate is a yes/no question, not a pick — no radio to parse,
     // and the buttons say what they mean. Uniqueness on MusicBrainz still
     // isn't identity (your artist may not be on MB at all while a same-named
     // stranger is), hence the ask.
     const single = candidates.length === 1;
     const Row = single ? "div" : "label";
-    const chosen = picked[s.id] ?? (single ? candidates[0].mbid : undefined);
+    const chosen = picked[cardKey] ?? (single ? candidates[0].mbid : undefined);
+    const dismiss = () => {
+      if (!hint) {
+        if (s) resolve(s.id, false);
+        return;
+      }
+      if (runs.isMatching(libraryId)) {
+        toast.error(MATCH_LOCK_TITLE);
+        return;
+      }
+      // The one no answers both questions.
+      enqueueApply({
+        libraryId,
+        label: `Dismiss \u{201c}${a.title}\u{201d}`,
+        target: { artistId, suggestionId: s?.id },
+        run: async () => {
+          if (s) await invoke("mb_resolve_suggestion", { libraryId, suggestionId: s.id, accept: false });
+          await invoke("mb_dismiss_credit_identity", { entityId: artistId });
+        },
+        refresh: false,
+        onApplied: () =>
+          patchReview((r) => ({
+            ...r,
+            suggestions: r.suggestions.filter((x) => x.id !== s?.id),
+            artists: r.artists.map((x) => (x.artist_id === artistId ? { ...x, credit_hint: null } : x)),
+          })),
+      });
+    };
     return (
       <div className="px-3 pb-2.5">
         <p className="text-xs text-muted-foreground">
@@ -2920,10 +2915,14 @@ export function MetadataCenter({
             Suggestion:
           </span>
           {single
-            ? "Is this them? One MusicBrainz artist answers to this name"
-            : `${candidates.length} MusicBrainz artists answer to this name`}
+            ? hint
+              ? "Is this them? MusicBrainz credits their album to this artist"
+              : "Is this them? One MusicBrainz artist answers to this name"
+            : hint
+              ? "Is this one of them? MusicBrainz credits their album to the first"
+              : `${candidates.length} MusicBrainz artists answer to this name`}
         </p>
-        {(s.payload.appearances?.length ?? 0) > 0 && (
+        {s && (s.payload.appearances?.length ?? 0) > 0 && (
           <p className="mt-0.5 text-xs text-muted-foreground">
             In your library:{" "}
             {s.payload.appearances!.map((a, i) => (
@@ -2971,10 +2970,10 @@ export function MetadataCenter({
               {!single && (
                 <input
                   type="radio"
-                  name={`artist-cand-${s.id}`}
+                  name={`artist-cand-${cardKey}`}
                   className="mt-1"
                   checked={chosen === c.mbid}
-                  onChange={() => setPicked((p) => ({ ...p, [s.id]: c.mbid }))}
+                  onChange={() => setPicked((p) => ({ ...p, [cardKey]: c.mbid }))}
                 />
               )}
               <span className="min-w-0 flex-1">
@@ -2994,8 +2993,28 @@ export function MetadataCenter({
                     view
                   </button>
                 </span>
+                {hint && c.mbid === hint.mbid && (
+                  <span className="block text-xs text-muted-foreground">
+                    credited on <span className="text-foreground/80">“{hint.album_title}”</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        void openUrl(`https://musicbrainz.org/release-group/${hint.group_id}`);
+                      }}
+                      className="ml-1 text-[11px] underline-offset-2 hover:text-foreground hover:underline"
+                    >
+                      view
+                    </button>
+                  </span>
+                )}
+                {/* With a credited artist beside them, the others say what
+                    they are there for. */}
                 <span className="block text-xs text-muted-foreground">
-                  {[c.subtitle, c.detail].filter(Boolean).join(" · ")}
+                  {[hint && named.some((n) => n.mbid === c.mbid) && "same name", c.subtitle, c.detail]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </span>
                 {/* MB's English alias, adoptable instead of the canonical
                     script. Disabled until this option is the pick. */}
@@ -3013,10 +3032,10 @@ export function MetadataCenter({
                         clicked, so it needn't wait out the page's lock. */}
                     <input
                       type="checkbox"
-                      checked={!!useEnglish[`${s.id}|${c.mbid}`]}
+                      checked={!!useEnglish[`${cardKey}|${c.mbid}`]}
                       onChange={(e) => {
-                        setPicked((p) => ({ ...p, [s.id]: c.mbid }));
-                        setUseEnglish((m) => ({ ...m, [`${s.id}|${c.mbid}`]: e.target.checked }));
+                        setPicked((p) => ({ ...p, [cardKey]: c.mbid }));
+                        setUseEnglish((m) => ({ ...m, [`${cardKey}|${c.mbid}`]: e.target.checked }));
                       }}
                     />
                     {/* The text toggles the box too (and picks the radio the
@@ -3028,10 +3047,10 @@ export function MetadataCenter({
                       className="cursor-pointer select-none"
                       onClick={(e) => {
                         e.preventDefault();
-                        setPicked((p) => ({ ...p, [s.id]: c.mbid }));
+                        setPicked((p) => ({ ...p, [cardKey]: c.mbid }));
                         setUseEnglish((m) => ({
                           ...m,
-                          [`${s.id}|${c.mbid}`]: chosen !== c.mbid ? true : !m[`${s.id}|${c.mbid}`],
+                          [`${cardKey}|${c.mbid}`]: chosen !== c.mbid ? true : !m[`${cardKey}|${c.mbid}`],
                         }));
                       }}
                     >
@@ -3047,25 +3066,22 @@ export function MetadataCenter({
           <Button
             size="sm"
             className="gap-1.5"
-            disabled={busy || chosen == null || s.payload.artist_id == null}
+            disabled={busy || chosen == null}
             onClick={() => {
               // Queued, not run: the row leaves now and the apply lands in
               // the background (see applyQueue.ts).
-              const artistId = s.payload.artist_id;
-              if (artistId == null || !chosen) return;
+              if (!chosen) return;
               if (runs.isMatching(libraryId)) {
                 toast.error(MATCH_LOCK_TITLE);
                 return;
               }
               const c = candidates.find((x) => x.mbid === chosen);
               const preferredName =
-                (useEnglish[`${s.id}|${chosen}`] && c?.en_name) || null;
+                (useEnglish[`${cardKey}|${chosen}`] && c?.en_name) || null;
               enqueueApply({
                 libraryId,
-                label: `Match \u{201c}${s.payload.artist_name ?? ""}\u{201d} \u{2192} ${
-                  preferredName ?? c?.title ?? "artist"
-                }`,
-                target: { suggestionId: s.id, artistId },
+                label: `Match \u{201c}${a.title}\u{201d} \u{2192} ${preferredName ?? c?.title ?? "artist"}`,
+                target: { suggestionId: s?.id, artistId },
                 run: () =>
                   invoke("mb_apply_entity_match", {
                     kind: "artist",
@@ -3081,9 +3097,9 @@ export function MetadataCenter({
                 onApplied: () =>
                   patchReview((r) => ({
                     ...r,
-                    suggestions: r.suggestions.filter((x) => x.id !== s.id),
-                    artists: r.artists.map((a) =>
-                      a.artist_id === artistId ? { ...a, state: "matched" as const } : a,
+                    suggestions: r.suggestions.filter((x) => x.id !== s?.id),
+                    artists: r.artists.map((x) =>
+                      x.artist_id === artistId ? { ...x, state: "matched" as const, credit_hint: null } : x,
                     ),
                   })),
               });
@@ -3096,14 +3112,28 @@ export function MetadataCenter({
             variant="outline"
             className="gap-1.5"
             disabled={busy}
-            onClick={() => resolve(s.id, false)}
+            onClick={dismiss}
           >
             {/* One label for single and multi: what the click DOES (artist
                 stays unidentified) rather than a certainty claim ("not
                 them") the user may not be able to make. */}
-            {busyKey === `resolve:${s.id}:false` && <Spinner className="size-3" />}
             Dismiss suggestion
           </Button>
+          {/* "Just Blaze & Jay Electronica" is neither of the two on its
+              own: a name that reads like several artists has a third answer. */}
+          {JOINT_NAME.test(a.title) && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="gap-1.5"
+              disabled={busy}
+              title="This name is several artists: split it into each of them"
+              onClick={() => setSplitArtist(a)}
+            >
+              <Scissors size={12} />
+              Split…
+            </Button>
+          )}
         </div>
       </div>
     );
@@ -3111,8 +3141,8 @@ export function MetadataCenter({
 
   // The library map's tree, flattened one level: albums grouped under their
   // CREDITED artists (containment instead of edges — a joint album chips
-  // under every member), feature-only artists as a dot grid below. "Done" is
-  // NOTHING RED — every node matched, group-matched (albums), or gray.
+  // under every member), feature-only artists as a dot grid below. Red =
+  // nothing matched yet; "done" also takes every release (see mapLeft).
   // Memoized on the review: the wall and the feature strip are memo
   // components, and they can only skip a render if the arrays they're
   // handed are the same objects as last time. Rebuilding these every
@@ -3144,17 +3174,25 @@ export function MetadataCenter({
   const albumChip = (al: MbAlbumRow) => (
     <AlbumChip key={al.album_id} al={al} onOpen={setMatchAlbum} />
   );
-  const mapReds = artists.filter(artistRed).length + albums.filter(albumRed).length;
-  // Completion share over the same population the map colors (ignored
-  // entities are out of both sides, per doctrine). One decimal (his ask,
-  // 2026-10-05), floored at that place so 100 can only ever mean literally
-  // nothing red — 99.97% done still reads 99.9% — and plain "100" then.
-  const mapTotal =
-    artists.filter((a) => !a.ignored).length + albums.filter((a) => !a.ignored).length;
+  // Completion in points (their call, 2026-12-25): an artist is 1, an
+  // album's release group 1, and its releases 2 more, all of them matched or
+  // declared not on MusicBrainz — the hardest part, and it used to count for
+  // nothing. Ignored entities are out of both sides, per doctrine. One
+  // decimal (their ask, 2026-10-05), floored at that place so 100 can only
+  // ever mean literally nothing left — 99.97% done still reads 99.9% — and
+  // plain "100" then.
+  const RELEASE_POINTS = 2;
+  const mapArtists = artists.filter((a) => !a.ignored);
+  const mapAlbums = albums.filter((a) => !a.ignored);
+  const mapTotal = mapArtists.length + mapAlbums.length * (1 + RELEASE_POINTS);
+  const mapLeft =
+    mapArtists.filter(artistRed).length +
+    mapAlbums.reduce(
+      (n, a) => n + (albumRed(a) ? 1 + RELEASE_POINTS : a.state === "release" ? 0 : RELEASE_POINTS),
+      0,
+    );
   const mapPct =
-    mapTotal === 0 || mapReds === 0
-      ? "100"
-      : (Math.floor(((mapTotal - mapReds) / mapTotal) * 1000) / 10).toFixed(1);
+    mapLeft === 0 ? "100" : (Math.floor(((mapTotal - mapLeft) / mapTotal) * 1000) / 10).toFixed(1);
 
   // FLIP for the decision cards: resolving one slides the rest up into the
   // gap instead of snapping (shared recipe — see useFlipList).
@@ -3331,7 +3369,7 @@ export function MetadataCenter({
             <span className="flex shrink-0 items-center gap-1">
               {n.id === "map" ? (
                 <span
-                  className={`text-xs tabular-nums ${mapReds > 0 ? "text-primary" : "text-emerald-400"}`}
+                  className={`text-xs tabular-nums ${mapLeft > 0 ? "text-primary" : "text-emerald-400"}`}
                 >
                   {mapPct}%
                 </span>
@@ -3635,11 +3673,11 @@ export function MetadataCenter({
               </p>
             </div>
           </div>
-          {mapReds === 0 ? (
+          {mapLeft === 0 ? (
             <div className="flex items-center gap-3 rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2">
               <CircleCheck size={16} className="shrink-0 text-emerald-400" />
               <p className="text-sm text-emerald-200/90">
-                Nothing left to match — every artist and album is matched or ignored.
+                Nothing left to match — every artist, album and release is matched or ignored.
               </p>
             </div>
           ) : (
@@ -3806,9 +3844,10 @@ export function MetadataCenter({
                     1,
                     "Match your artists",
                     guideOwnerLeft,
-                    clusterOwners.length + artistSuggestionsOwners.length,
+                    // (An album's credit is only asked about for its owner.)
+                    clusterOwners.length + artistSuggestionsOwners.length + creditCards.length,
                     "artists",
-                    "Every artist credited on an album or a loose track, one album or twenty — each one identified unlocks their whole discography for automatic matching on the next pass, and narrows step 2 to their release groups.",
+                    "Every artist credited on an album or a loose track, one album or twenty — each one identified lets the next pass look for their albums in their own discography, and narrows step 2 to their release groups.",
                   ],
                   [
                     2,
@@ -4209,11 +4248,11 @@ export function MetadataCenter({
               high-leverage answers, features usually resolve themselves once
               albums are matched. Matched ones are reference — below, cut
               short. */}
-          {clusterOwners.length > 0 && (
+          {clusterOwnersShown.length > 0 && (
             <div className="mb-8" id="sec-artists-clusters">
               <h4 className="mb-0.5 flex items-center gap-1.5 text-sm font-semibold uppercase tracking-wide text-red-400">
                 <GitMerge size={14} />
-                Resolve identities ({clusterOwners.length})
+                Resolve identities ({clusterOwnersShown.length})
               </h4>
               <p className="mb-1.5 text-xs text-muted-foreground">
                 Names that look like one artist spelled differently, with albums here. Match settles
@@ -4221,7 +4260,7 @@ export function MetadataCenter({
                 unlocks first.
               </p>
               <div className="space-y-2">
-                {clusterOwners.map((c) => (
+                {clusterOwnersShown.map((c) => (
                   <ClusterCard
                     key={c.key}
                     cluster={c}
@@ -4248,8 +4287,8 @@ export function MetadataCenter({
               </h4>
               <p className="mb-0.5 text-xs text-muted-foreground">
                 Every artist credited on an album or a loose track and not yet identified — one
-                album or twenty. Each one identified unlocks their whole discography for automatic
-                matching on the next pass.
+                album or twenty. Each one identified lets the next pass look for their albums in
+                their own discography.
               </p>
               <p className="mb-1.5 text-xs text-muted-foreground">
                 Occasionally, it’s easier to match an artist’s album first and let its credits
@@ -4277,28 +4316,26 @@ export function MetadataCenter({
                         onLink={openIdentitySame}
                         onPersona={openIdentityPersona}
                         onIgnore={ignoreArtist}
-                        onAcceptCredit={acceptCredit}
-                        onDismissCredit={dismissCredit}
                       />
-                      {sug && renderArtistSuggestionBody(sug)}
+                      {renderArtistCard(a, sug)}
                     </div>
                   );
                 }}
               />
             </div>
           )}
-          {clusterFeatures.length > 0 && (
+          {clusterFeaturesShown.length > 0 && (
             <div className="mb-8" id="sec-artists-clusters-features">
               <h4 className="mb-0.5 flex items-center gap-1.5 text-sm font-semibold uppercase tracking-wide text-primary">
                 <GitMerge size={14} />
-                Resolve identities — features only ({clusterFeatures.length})
+                Resolve identities — features only ({clusterFeaturesShown.length})
               </h4>
               <p className="mb-1.5 text-xs text-muted-foreground">
                 Lookalike spellings that only appear as track credits. No need to worry about most
                 of these: matched releases settle them on their own.
               </p>
               <div className="space-y-2">
-                {clusterFeatures.map((c) => (
+                {clusterFeaturesShown.map((c) => (
                   <ClusterCard
                     key={c.key}
                     cluster={c}
@@ -4348,10 +4385,8 @@ export function MetadataCenter({
                         onLink={openIdentitySame}
                         onPersona={openIdentityPersona}
                         onIgnore={ignoreArtist}
-                        onAcceptCredit={acceptCredit}
-                        onDismissCredit={dismissCredit}
                       />
-                      {sug && renderArtistSuggestionBody(sug)}
+                      {renderArtistCard(a, sug)}
                     </div>
                   );
                 }}
@@ -4385,9 +4420,12 @@ export function MetadataCenter({
               />
             </>
           )}
-          {artistsUnmatched.length === 0 && artistsIdentified.length === 0 && (
-            <p className="px-1 py-2 text-xs text-muted-foreground">Nothing here.</p>
-          )}
+          {clusterOwnersShown.length === 0 &&
+            clusterFeaturesShown.length === 0 &&
+            artistsUnmatched.length === 0 &&
+            artistsIdentified.length === 0 && (
+              <p className="px-1 py-2 text-xs text-muted-foreground">Nothing here.</p>
+            )}
         </section>
       )}
 

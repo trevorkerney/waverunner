@@ -79,9 +79,10 @@ function MemberName({
 }
 import { PersonaDialog } from "./PersonaDialog";
 import { PlayingIndicator } from "./PlayingIndicator";
-import { LoveButton, LoveMenuItem } from "./LoveButton";
+import { LoveButton, LoveMenuItem, currentLoved } from "./LoveButton";
 import { RevealMenuItem } from "./RevealMenuItem";
 import { useMbHidden } from "@/lib/mbVisibility";
+import { isLiked, releaseWithLikes, useLikedOnly, useLovedVersion } from "@/lib/likedFilter";
 import { MbDot } from "./MbDot";
 import { useTagWriting } from "@/lib/tagWriting";
 import { useServerLibrary } from "@/lib/serverLibrary";
@@ -217,6 +218,10 @@ export function ArtistDetailPage({
     cachedHeartFilter = f;
     setHeartFilterState(f);
   };
+  // The library's liked-only filter (its heart in the sidebar): only albums
+  // with a hearted track, and only those tracks — in either view.
+  const { likedOnly, scope: likedScope } = useLikedOnly(libraryId);
+  useLovedVersion(likedOnly);
   // List view: per-release full details (tracks, type, genres), fetched when
   // the view is first shown and rebuilt after edits (detail changes).
   const [releaseDetails, setReleaseDetails] = useState<Map<number, MusicAlbumDetail> | null>(null);
@@ -371,7 +376,8 @@ export function ArtistDetailPage({
   const playAlbum = async (albumId: number) => {
     try {
       const album = await invoke<MusicAlbumDetail>("get_album_detail", { entryId: albumId });
-      const release = defaultRelease(album);
+      const full = likedOnly ? releaseWithLikes(album, defaultRelease(album)) : defaultRelease(album);
+      const release = likedOnly && full ? { ...full, tracks: full.tracks.filter(isLiked) } : full;
       if (!release || release.tracks.length === 0) return;
       onPlayQueue(queueFromRelease(album, release), 0);
     } catch (e) {
@@ -412,15 +418,23 @@ export function ArtistDetailPage({
   // (A server library has one heart tier, and the filter is remembered
   // across pages — "Loved" left on elsewhere means "Liked" here, or it
   // would empty this page.)
-  const heartShown: HeartFilter = server && heartFilter === "loved" ? "hearts" : heartFilter;
+  // Under the library's own liked-only filter "All" is what's liked.
+  const heartShown: HeartFilter =
+    (server && heartFilter === "loved") || (likedOnly && heartFilter === "all") ? "hearts" : heartFilter;
   const heartOn = viewMode === "list" && heartShown !== "all";
-  const passesHeart = (t: { loved: LoveLevel }) =>
-    !heartOn || (heartShown === "loved" ? t.loved === "loved" : t.loved != null);
+  const passesHeart = (t: { id: number; loved: LoveLevel }) => {
+    if (likedOnly && !isLiked(t)) return false;
+    if (!heartOn) return true;
+    const level = likedOnly ? currentLoved(t.id, t.loved) : t.loved;
+    return heartShown === "loved" ? level === "loved" : level != null;
+  };
   // Rows a release block shows: appears-on blocks list only the tracks this
   // artist is credited on, own releases list everything — then the hearts.
   const shownRelease = (d: MusicAlbumDetail) => {
     const picked = pickedRelease.get(d.id);
-    return (picked != null ? d.releases.find((r) => r.id === picked) : null) ?? defaultRelease(d);
+    const chosen = picked != null ? d.releases.find((r) => r.id === picked) : null;
+    if (chosen) return chosen;
+    return likedOnly ? releaseWithLikes(d, defaultRelease(d)) : defaultRelease(d);
   };
   const blockTracks = (album: MusicAlbumCard, onlyCredited: boolean): MusicTrack[] => {
     const d = releaseDetails?.get(album.id);
@@ -431,14 +445,20 @@ export function ArtistDetailPage({
       : release.tracks;
     return base.filter(passesHeart);
   };
+  // The library filter knows its albums without their track lists: it works
+  // on the grid, and on the detail view before those have loaded.
+  const inScope = (cards: MusicAlbumCard[], ids: Set<number> | undefined) =>
+    likedOnly ? cards.filter((a) => ids?.has(a.id)) : cards;
+  const albumsInScope = inScope(albumsSorted, likedScope?.albums);
+  const appearsInScope = inScope(appearsSorted, likedScope?.creditedAlbums.get(entryId));
   const albumsListed =
-    heartOn && releaseDetails ? albumsSorted.filter((a) => blockTracks(a, false).length > 0) : albumsSorted;
+    heartOn && releaseDetails ? albumsInScope.filter((a) => blockTracks(a, false).length > 0) : albumsInScope;
   const appearsListed =
-    heartOn && releaseDetails ? appearsSorted.filter((a) => blockTracks(a, true).length > 0) : appearsSorted;
+    heartOn && releaseDetails ? appearsInScope.filter((a) => blockTracks(a, true).length > 0) : appearsInScope;
   const looseListed = detail.loose_tracks.filter(passesHeart);
   const heartEmpty =
-    heartOn &&
-    releaseDetails !== null &&
+    (heartOn ? releaseDetails !== null : likedOnly) &&
+    (!likedOnly || likedScope !== null) &&
     albumsListed.length === 0 &&
     appearsListed.length === 0 &&
     looseListed.length === 0;
@@ -455,11 +475,14 @@ export function ArtistDetailPage({
               // look until then.
               const albumCoverPath =
                 d && release ? releaseCover(d, release) : displayCover(album.covers, album.selected_cover);
-              const queue = d && release ? queueFromRelease(d, release) : [];
-              const totalSecs = release
-                ? release.tracks.reduce((s, t) => s + (t.runtime_secs ?? 0), 0)
-                : 0;
               const shownTracks = blockTracks(album, onlyCredited);
+              // What plays: the whole release, or under the library's
+              // liked-only filter just the rows on show.
+              const played = release && likedOnly ? { ...release, tracks: shownTracks } : release;
+              const queue = d && played ? queueFromRelease(d, played) : [];
+              const totalSecs = played
+                ? played.tracks.reduce((s, t) => s + (t.runtime_secs ?? 0), 0)
+                : 0;
               return (
                 <section
                   key={album.id}
@@ -560,7 +583,7 @@ export function ArtistDetailPage({
                         {[
                           release?.year ?? album.year,
                           release
-                            ? `${release.tracks.length} ${release.tracks.length === 1 ? "track" : "tracks"}`
+                            ? `${likedOnly ? `${shownTracks.length} of ` : ""}${release.tracks.length} ${release.tracks.length === 1 ? "track" : "tracks"}`
                             : null,
                           totalSecs > 0 ? fmtAlbumRuntime(totalSecs) : null,
                         ]
@@ -638,7 +661,7 @@ export function ArtistDetailPage({
                                 </p>
                               )}
                               {tracks.map((t) => {
-                                const queueIndex = release.tracks.indexOf(t);
+                                const queueIndex = played!.tracks.indexOf(t);
                                 const trackArtist = t.artist_name ?? detail.title;
                                 const isCurrent = currentTrackId === t.id;
                                 return (
@@ -915,6 +938,8 @@ export function ArtistDetailPage({
         <div className="ml-auto flex shrink-0 items-center gap-2 self-start">
           {/* Heart filter — detail view only; the grid has no rows to filter. */}
           {viewMode === "list" &&
+            // A server library under the liked-only filter has one choice left.
+            !(server && likedOnly) &&
             (detail.albums.length > 0 || detail.appears_on.length > 0 || detail.loose_tracks.length > 0) && (
               <div className="flex h-8 items-center gap-0.5 rounded-md border p-0.5 text-xs">
                 {(
@@ -925,11 +950,13 @@ export function ArtistDetailPage({
                   ] as const
                 )
                   // One heart tier on a server library: no Loved to filter by.
-                  .filter(([id]) => !(server && id === "loved"))
+                  .filter(([id]) => !(server && id === "loved") && !(likedOnly && id === "all"))
                   .map(([id, label, title]) => (
                   <button
                     key={id}
-                    onClick={() => setHeartFilter(id)}
+                    // "Liked" under the library's filter is its plain state,
+                    // not a choice to carry on once that goes off.
+                    onClick={() => setHeartFilter(likedOnly && id === "hearts" ? "all" : id)}
                     className={`rounded px-2 py-1 transition-colors ${
                       heartShown === id
                         ? "bg-accent text-foreground"
@@ -1008,9 +1035,9 @@ export function ArtistDetailPage({
         // padding makes up the distance to the next row of covers.
         style={{ gridTemplateColumns: "repeat(auto-fill, minmax(224px, 1fr))" }}
       >
-        {/* albumsSorted, NOT detail.albums — the date sort toggle was being
+        {/* The sorted list, NOT detail.albums — the date sort toggle was being
             computed and then ignored by this view. */}
-        {albumsSorted.map((album) => {
+        {albumsListed.map((album) => {
           const albumCoverPath = displayCover(album.covers, album.selected_cover);
           return (
             <div
@@ -1181,9 +1208,11 @@ export function ArtistDetailPage({
           <div>
             {looseListed.map((t) => {
               // Queue = every loose track (the heart filter narrows what's
-              // listed, not what plays), so index into the full list.
-              const i = detail.loose_tracks.indexOf(t);
-              const queue: MusicQueueItem[] = detail.loose_tracks.map((lt) => ({
+              // listed, not what plays), so index into the full list. The
+              // library's liked-only filter narrows both.
+              const playable = likedOnly ? looseListed : detail.loose_tracks;
+              const i = playable.indexOf(t);
+              const queue: MusicQueueItem[] = playable.map((lt) => ({
                 trackId: lt.id,
                 title: trackDisplayTitle(lt.title, lt.file_path),
                 artistName:
@@ -1313,7 +1342,7 @@ export function ArtistDetailPage({
             // Same subgrid rows and spacing as the Releases grid above.
             style={{ gridTemplateColumns: "repeat(auto-fill, minmax(224px, 1fr))" }}
           >
-            {appearsSorted.map((album) => {
+            {appearsListed.map((album) => {
               const albumCoverPath = displayCover(album.covers, album.selected_cover);
               return (
                 <div
@@ -1454,6 +1483,7 @@ export function ArtistDetailPage({
           works on the sections above. */}
       {!heartOn &&
         detail.member_of
+          .map((g) => ({ ...g, albums: inScope(g.albums, likedScope?.albums) }))
           .filter((g) => g.albums.length > 0)
           .map((g) => (
             <div key={g.group.mbid}>

@@ -73,6 +73,12 @@ function musicComplications(
 
   const nodes: ComplicationNode[] = [
     {
+      id: "search",
+      label: "Search",
+      iconName: "Search",
+      view: { kind: "search", libraryId },
+    },
+    {
       id: "artists",
       label: "Artists",
       iconName: "Users",
@@ -197,6 +203,12 @@ function videoComplications(
 
   return [
     {
+      id: "search",
+      label: "Search",
+      iconName: "Search",
+      view: { kind: "search", libraryId },
+    },
+    {
       id: "all",
       label: "All",
       iconName: "Library",
@@ -252,6 +264,7 @@ export function viewCacheKey(view: ViewSpec): string {
   switch (view.kind) {
     case "home":               return "home";
     case "library-root":       return `${view.libraryId}:root`;
+    case "search":             return `${view.libraryId}:search`;
     case "movies-only":        return `${view.libraryId}:movies`;
     case "shows-only":         return `${view.libraryId}:shows`;
     case "playlists":           return `${view.libraryId}:playlists`;
@@ -278,7 +291,8 @@ export function viewCacheKey(view: ViewSpec): string {
 // which the UI uses to gate the save-preset button.
 export function scopeKeyFor(view: ViewSpec, parentId: number | null): string | null {
   switch (view.kind) {
-    case "home":             return null;
+    case "home":
+    case "search":           return null;
     case "library-root":
       return parentId !== null
         ? `lib-coll:${parentId}`

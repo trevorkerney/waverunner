@@ -20,6 +20,7 @@ import { CodecBadge } from "./CodecBadge";
 import { LibraryTrackRow, MusicQueueItem } from "../../types";
 import { fmtTrackTime, trackDisplayTitle } from "./musicQueue";
 import { usePlaylistsOffered, useServerLibrary } from "@/lib/serverLibrary";
+import { useLikedOnly, useLikedRows } from "@/lib/likedFilter";
 
 interface SoundsLibraryPageProps {
   libraryId: string;
@@ -155,7 +156,11 @@ export function SoundsLibraryPage({
   onPlaylistsChanged,
   onEnqueue,
 }: SoundsLibraryPageProps) {
-  const [rows, setRows] = useState<LibraryTrackRow[] | null>(null);
+  const [allRows, setRows] = useState<LibraryTrackRow[] | null>(null);
+  // The library's liked-only filter (its heart in the sidebar) comes first,
+  // categories and their counts included.
+  const { likedOnly } = useLikedOnly(libraryId);
+  const rows = useLikedRows(libraryId, allRows);
   const [filter, setFilter] = useState("");
   const [category, setCategoryState] = useState<string>(() => chosenCategory.get(libraryId) ?? "");
   const setCategory = useCallback(
@@ -281,7 +286,7 @@ export function SoundsLibraryPage({
   orderRef.current = useMemo(() => filtered.map((r) => r.id), [filtered]);
   // A new filter or category drops the selection — rows it hid shouldn't
   // stay selected out of sight.
-  useEffect(() => clearSelection(), [filter, activeCategory, clearSelection]);
+  useEffect(() => clearSelection(), [filter, activeCategory, likedOnly, clearSelection]);
   const handleSelect = useCallback((trackId: number, e: ReactMouseEvent) => {
     const order = orderRef.current;
     const anchor = anchorRef.current;
@@ -393,7 +398,11 @@ export function SoundsLibraryPage({
 
       {filtered.length === 0 ? (
         <p className="py-8 text-center text-sm text-muted-foreground">
-          {rows.length === 0 ? "No sounds in this library." : "No sounds match the filter."}
+          {rows.length > 0
+            ? "No sounds match the filter."
+            : likedOnly
+              ? "No liked sounds in this library."
+              : "No sounds in this library."}
         </p>
       ) : (
         <ContextMenu>

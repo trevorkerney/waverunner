@@ -20,9 +20,22 @@ import { toast } from "@/lib/toast";
 const overrides = new Map<number, LoveLevel>();
 const listeners = new Set<() => void>();
 
+let version = 0;
+
 function notify() {
+  version += 1;
   listeners.forEach((l) => l());
 }
+
+/** For lists that filter by heart (likedFilter.ts): told of any change, and
+ *  a number that moves with each. */
+export function subscribeLoved(cb: () => void): () => void {
+  listeners.add(cb);
+  return () => {
+    listeners.delete(cb);
+  };
+}
+export const lovedVersion = () => version;
 
 export function currentLoved(trackId: number, fallback: LoveLevel): LoveLevel {
   return overrides.has(trackId) ? overrides.get(trackId)! : fallback;

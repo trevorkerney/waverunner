@@ -20,6 +20,7 @@ import { CodecBadge } from "./CodecBadge";
 import { LibraryTrackRow, MusicQueueItem } from "../../types";
 import { fmtTrackTime, fmtAlbumRuntime, trackDisplayTitle } from "./musicQueue";
 import { useMbHidden } from "@/lib/mbVisibility";
+import { useLikedOnly, useLikedRows } from "@/lib/likedFilter";
 import { usePlaylistsOffered, useServerLibrary } from "@/lib/serverLibrary";
 
 interface LooseTracksPageProps {
@@ -174,7 +175,10 @@ export function LooseTracksPage({
   onNavigateToArtist,
   focusRequest,
 }: LooseTracksPageProps) {
-  const [rows, setRows] = useState<LibraryTrackRow[] | null>(null);
+  const [allRows, setRows] = useState<LibraryTrackRow[] | null>(null);
+  // Down to the hearted ones under the library's liked-only filter.
+  const { likedOnly } = useLikedOnly(libraryId);
+  const rows = useLikedRows(libraryId, allRows);
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null);
   // Document-level so "background" includes the page space BELOW a short
   // track list — a container-scoped handler ends where the content does.
@@ -320,7 +324,9 @@ export function LooseTracksPage({
           serves the whole list. */}
       <div className="mb-4">
         {rows.length === 0 && (
-          <p className="px-2 py-6 text-sm text-muted-foreground">No loose tracks.</p>
+          <p className="px-2 py-6 text-sm text-muted-foreground">
+            {likedOnly ? "No liked loose tracks." : "No loose tracks."}
+          </p>
         )}
         {rows.length > 0 && (
           <ContextMenu>

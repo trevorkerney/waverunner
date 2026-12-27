@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { toast } from "@/lib/toast";
+import { useState } from "react";
+import { TMDB_TOKEN_SETTING, isTmdbReadToken } from "@/lib/tmdbToken";
 import { Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Spinner } from "@/components/ui/spinner";
-import { fmtEta, useLibraryRuns, type MatchRun, type PromptRun, type ScanRun } from "@/hooks/libraryRuns";
+import { fmtEta, useLibraryRuns, type MatchRun, type ScanRun } from "@/hooks/libraryRuns";
 import type { Library, TmdbBulkTargets } from "@/types";
 
 /** The in-page faces of a library run (see hooks/libraryRuns): the scan
@@ -174,17 +173,6 @@ export function LibraryScanView({ run }: { run: ScanRun }) {
 // Match banner
 // ---------------------------------------------------------------------------
 
-/** The match QUESTION, over the library page — the one interactive moment,
- *  shown until answered. The running pass is not a banner: it's a sidebar
- *  line (like the waveform preload) and the strip below on the Metadata page. */
-/** The post-scan question. Video only: TMDB matching is elective (pass
- *  checkboxes, a token). Music libraries no longer get one — the Metadata
- *  page's pass banner lists the work and stays until a pass runs. */
-export function LibraryRunBanner({ run, library }: { run: PromptRun; library: Library }) {
-  if (run.format === "music") return null;
-  return <VideoPrompt run={run} library={library} />;
-}
-
 /** The running pass's detail — stage bar, sweep, Skip remaining — at
  *  the top of the library's Metadata page (where the sidebar line leads). */
 export function MatchRunStrip({ libraryId, className }: { libraryId: string; className?: string }) {
@@ -198,15 +186,34 @@ function bannerClass(extra = "") {
   return `flex flex-col gap-2 border-b border-primary/25 bg-primary/5 px-4 py-2 ${extra}`;
 }
 
-/** Elective TMDB matching: the pass checkboxes + request estimate. The run
- *  itself is the shared engine (tmdbMatchEngine), hosted by the controller. */
-function VideoPrompt({ run, library }: { run: PromptRun; library: Library }) {
+/** TMDB matching for a video library: the pass checkboxes + request estimate,
+ *  at the top of its Metadata page. Up for as long as a movie or show is
+ *  unmatched and not ignored (user's call, 2026-12-26 — it used to come up
+ *  only after a scan). `afterScan` is that post-scan question still being
+ *  open: with everything matched it still offers the elective work (seasons,
+ *  episodes, ratings), and can be declined. The run itself is the shared
+ *  engine (tmdbMatchEngine), hosted by the controller; the host fetches
+ *  `targets` and `settings`, so the counts follow its matches and ignores. */
+export function VideoMatchBanner({
+  library,
+  targets,
+  settings,
+  afterScan,
+  className = "",
+}: {
+  library: Library;
+  targets: TmdbBulkTargets;
+  settings: Record<string, string>;
+  afterScan: boolean;
+  className?: string;
+}) {
   const { startMatch, skipMatch } = useLibraryRuns();
   const [busy, setBusy] = useState<"start" | "skip" | null>(null);
-  const [targets, setTargets] = useState<TmdbBulkTargets | null>(null);
-  const [hasToken, setHasToken] = useState(true);
-  const [omdbEnabled, setOmdbEnabled] = useState(false);
-  const [rtEnabled, setRtEnabled] = useState(false);
+  const savedToken = settings[TMDB_TOKEN_SETTING]?.trim() ?? "";
+  // "wrong" = something is saved, but it isn't the long token.
+  const token = !savedToken ? "none" : isTmdbReadToken(savedToken) ? "ok" : "wrong";
+  const omdbEnabled = settings["omdb_enabled"] === "true" && Boolean(settings["omdb_api_key"]?.trim());
+  const rtEnabled = settings["rt_scraper_enabled"] === "true";
   const [doMovies, setDoMovies] = useState(true);
   const [doShows, setDoShows] = useState(true);
   const [doSeasons, setDoSeasons] = useState(true);
@@ -214,74 +221,42 @@ function VideoPrompt({ run, library }: { run: PromptRun; library: Library }) {
   const [doWebisodes, setDoWebisodes] = useState(false);
   const [doRatings, setDoRatings] = useState(false);
 
-  // The token and OMDB flags come from Settings — re-read on every save so
-  // adding a key while the banner is up clears the warning at once.
-  const readSettings = useCallback(async () => {
-    const settings = await invoke<Record<string, string>>("get_settings");
-    setHasToken(Boolean(settings["tmdb_api_token"]?.trim()));
-    setOmdbEnabled(settings["omdb_enabled"] === "true" && Boolean(settings["omdb_api_key"]?.trim()));
-    setRtEnabled(settings["rt_scraper_enabled"] === "true");
-  }, []);
-  useEffect(() => {
-    const onSaved = () => {
-      readSettings().catch((e) => toast.error(String(e)));
-    };
-    window.addEventListener("waverunner:settings-saved", onSaved);
-    return () => window.removeEventListener("waverunner:settings-saved", onSaved);
-  }, [readSettings]);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const [t] = await Promise.all([
-          invoke<TmdbBulkTargets>("get_tmdb_bulk_targets", { libraryId: run.libraryId }),
-          readSettings(),
-        ]);
-        if (cancelled) return;
-        setTargets(t);
-        const willDoShows = t.shows.some((s) => !s.tmdb_id);
-        setDoMovies(t.movies.length > 0);
-        setDoShows(willDoShows);
-        setDoSeasons(t.seasons.some((se) => !se.season_done));
-        setDoEpisodes(t.seasons.some((se) => !se.episodes_done));
-      } catch (e) {
-        toast.error(String(e));
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [run.libraryId, readSettings]);
-
-  const unmatchedShows = targets?.shows.filter((s) => !s.tmdb_id) ?? [];
+  const unmatchedShows = targets.shows.filter((s) => !s.tmdb_id);
   const matchableShowIds = new Set(
-    (targets?.shows ?? []).filter((s) => s.tmdb_id != null || doShows).map((s) => s.id),
+    targets.shows.filter((s) => s.tmdb_id != null || doShows).map((s) => s.id),
   );
-  const seasonsNeeding = (targets?.seasons ?? []).filter(
+  const seasonsNeeding = targets.seasons.filter(
     (se) => !se.season_done && matchableShowIds.has(se.show_id),
   );
-  const episodeSeasonsNeeding = (targets?.seasons ?? []).filter(
+  const episodeSeasonsNeeding = targets.seasons.filter(
     (se) => !se.episodes_done && matchableShowIds.has(se.show_id),
   );
-  const eligibleWebisodeShows = (targets?.webisodes ?? []).filter((w) => matchableShowIds.has(w.show_id));
-  const ratingsCount = (targets?.all_movies.length ?? 0) + (targets?.all_shows.length ?? 0);
+  const eligibleWebisodeShows = targets.webisodes.filter((w) => matchableShowIds.has(w.show_id));
+  const ratingsCount = targets.all_movies.length + targets.all_shows.length;
+
+  const unmatched = targets.movies.length + unmatchedShows.length;
+  const elective =
+    seasonsNeeding.length +
+    episodeSeasonsNeeding.length +
+    eligibleWebisodeShows.length +
+    (omdbEnabled ? ratingsCount : 0);
+  if (unmatched === 0 && !(afterScan && elective > 0)) return null;
 
   const workCount =
-    (doMovies ? targets?.movies.length ?? 0 : 0) +
+    (doMovies ? targets.movies.length : 0) +
     (doShows ? unmatchedShows.length : 0) +
     (doSeasons ? seasonsNeeding.length : 0) +
     (doEpisodes ? episodeSeasonsNeeding.length : 0) +
     (doWebisodes ? eligibleWebisodeShows.length : 0) +
     (doRatings ? ratingsCount : 0);
   const apiHits =
-    (doMovies ? (targets?.movies.length ?? 0) * 2 : 0) +
+    (doMovies ? targets.movies.length * 2 : 0) +
     (doShows ? unmatchedShows.length * 2 : 0) +
     (doSeasons ? seasonsNeeding.length : 0) +
     (doEpisodes ? episodeSeasonsNeeding.length : 0) +
     (doWebisodes ? eligibleWebisodeShows.length : 0) +
     (doRatings ? ratingsCount * (rtEnabled ? 3 : 1) : 0);
-  const canStart = hasToken && !!targets && workCount > 0;
+  const canStart = token === "ok" && workCount > 0;
 
   const box = (label: string, count: number, checked: boolean, onChange: (v: boolean) => void, note?: string) => {
     const inert = count === 0;
@@ -291,7 +266,7 @@ function VideoPrompt({ run, library }: { run: PromptRun; library: Library }) {
           inert ? "cursor-not-allowed opacity-50" : "cursor-pointer hover:bg-accent/40"
         }`}
       >
-        <Checkbox checked={checked} onCheckedChange={(v) => onChange(v === true)} disabled={inert} />
+        <Checkbox checked={checked && !inert} onCheckedChange={(v) => onChange(v === true)} disabled={inert} />
         <span className={count === 0 ? "text-muted-foreground" : ""}>{label}</span>
         <span className="text-muted-foreground">
           {count}
@@ -302,44 +277,43 @@ function VideoPrompt({ run, library }: { run: PromptRun; library: Library }) {
   };
 
   return (
-    <div className={bannerClass()}>
+    <div className={bannerClass(className)}>
       <div className="flex items-center gap-3">
         <Sparkles size={14} className="shrink-0 text-primary" />
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium">Match against TMDB?</p>
+          <p className="text-sm font-medium">Match against TMDB</p>
           <p className="text-xs text-muted-foreground">
             Fills in posters, plots, cast, genres and more. Only confident matches are applied
-            automatically; anything ambiguous is set aside for your review.
-            {targets ? (
-              <>
-                {" "}Estimated API requests: <span className="font-medium text-foreground">{apiHits}</span>
-              </>
-            ) : null}
+            automatically; anything ambiguous is set aside for your review. Estimated API
+            requests: <span className="font-medium text-foreground">{apiHits}</span>
           </p>
-          {!hasToken && (
+          {token !== "ok" && (
             <p className="mt-1 text-xs text-destructive">
-              No TMDB API token configured. Add one in Settings first, or skip for now.
+              {token === "none"
+                ? "No TMDB API token configured. Add one in Settings first."
+                : "The TMDB key in Settings isn't the long API Read Access Token. Replace it there first."}
             </p>
           )}
         </div>
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-7 shrink-0 text-xs"
-          disabled={busy !== null}
-          onClick={async () => {
-            setBusy("skip");
-            await skipMatch(run.libraryId);
-          }}
-        >
-          {busy === "skip" ? <Spinner className="size-3.5" /> : "Not now"}
-        </Button>
+        {unmatched === 0 && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 shrink-0 text-xs"
+            disabled={busy !== null}
+            onClick={async () => {
+              setBusy("skip");
+              await skipMatch(library.id);
+            }}
+          >
+            {busy === "skip" ? <Spinner className="size-3.5" /> : "Not now"}
+          </Button>
+        )}
         <Button
           size="sm"
           className="h-7 shrink-0 text-xs"
           disabled={busy !== null || !canStart}
           onClick={async () => {
-            if (!targets) return;
             setBusy("start");
             await startMatch(library, {
               total: workCount,
@@ -363,29 +337,22 @@ function VideoPrompt({ run, library }: { run: PromptRun; library: Library }) {
           {busy === "start" ? <Spinner className="size-3.5" /> : "Start matching"}
         </Button>
       </div>
-      {targets == null ? (
-        <div className="flex items-center gap-2 pl-7 text-xs text-muted-foreground">
-          <Spinner className="size-3" />
-          Counting unmatched media…
-        </div>
-      ) : (
-        <div className="flex flex-wrap gap-2 pl-7">
-          {box("Movies", targets.movies.length, doMovies, setDoMovies, "unmatched")}
-          {box("TV shows", unmatchedShows.length, doShows, (v) => {
-            setDoShows(v);
-            if (!v) {
-              setDoSeasons(false);
-              setDoEpisodes(false);
-              setDoWebisodes(false);
-            }
-          }, "unmatched")}
-          {box("Seasons", seasonsNeeding.length, doSeasons, setDoSeasons, "to fetch")}
-          {box("Episodes", episodeSeasonsNeeding.length, doEpisodes, setDoEpisodes, "season fetches")}
-          {omdbEnabled && box("Ratings", ratingsCount, doRatings, setDoRatings, "titles")}
-          {targets.webisodes.length > 0 &&
-            box("Webisodes", eligibleWebisodeShows.length, doWebisodes, setDoWebisodes, "shows (fuzzy)")}
-        </div>
-      )}
+      <div className="flex flex-wrap gap-2 pl-7">
+        {box("Movies", targets.movies.length, doMovies, setDoMovies, "unmatched")}
+        {box("TV shows", unmatchedShows.length, doShows, (v) => {
+          setDoShows(v);
+          if (!v) {
+            setDoSeasons(false);
+            setDoEpisodes(false);
+            setDoWebisodes(false);
+          }
+        }, "unmatched")}
+        {box("Seasons", seasonsNeeding.length, doSeasons, setDoSeasons, "to fetch")}
+        {box("Episodes", episodeSeasonsNeeding.length, doEpisodes, setDoEpisodes, "season fetches")}
+        {omdbEnabled && box("Ratings", ratingsCount, doRatings, setDoRatings, "titles")}
+        {targets.webisodes.length > 0 &&
+          box("Webisodes", eligibleWebisodeShows.length, doWebisodes, setDoWebisodes, "shows (fuzzy)")}
+      </div>
     </div>
   );
 }
@@ -434,18 +401,32 @@ function MatchRunning({ run, className = "" }: { run: MatchRun; className?: stri
                 sweep {run.sweep} of up to 3
               </span>
             )}
+            {run.retrying && (
+              <span className="ml-2 text-xs font-normal text-muted-foreground">retrying what failed</span>
+            )}
             {/* Live: requests that failed so far — the queue banner lists
-                them once the pass ends. */}
+                them once the pass ends. "Will be retried" without saying
+                when (their call, 2026-12-24): at the stage's end, on a later
+                sweep or on a later pass. */}
             {music && run.failed > 0 && (
               <span className="ml-2 text-xs font-normal text-red-300">
-                {run.failed} failed
+                {run.failed} failed · will be retried
               </span>
             )}
           </p>
-          <p className="truncate text-xs text-muted-foreground">
-            {p?.name ?? "Starting…"}
-            {p?.etaSecs != null ? ` · ${fmtEta(p.etaSecs)}` : ""}
-          </p>
+          {run.pausedFor != null ? (
+            <p className="truncate text-xs text-primary">
+              MusicBrainz is overloaded, trying again{" "}
+              {run.pausedFor === 0
+                ? "now…"
+                : `in ${run.pausedFor} ${run.pausedFor === 1 ? "minute" : "minutes"}`}
+            </p>
+          ) : (
+            <p className="truncate text-xs text-muted-foreground">
+              {p?.name ?? "Starting…"}
+              {p?.etaSecs != null ? ` · ${fmtEta(p.etaSecs)}` : ""}
+            </p>
+          )}
         </div>
         {music && (
           // A column centred on the row, so the bar + two-line label sit

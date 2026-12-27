@@ -261,16 +261,6 @@ html.player-active #root {
   }
 }
 
-/* Now-playing equalizer bars (PlayingIndicator) */
-@keyframes eq-bar {
-  0%,
-  100% {
-    transform: scaleY(0.3);
-  }
-  50% {
-    transform: scaleY(1);
-  }
-}
 /* Clickable things get the hand. Browsers default buttons to the arrow
    cursor; here anything that acts on click shows pointer unless it's
    disabled (or marked aria-disabled, which the "not yet" cards use with

@@ -7,10 +7,11 @@ import { Titlebar } from "@/components/Titlebar";
 import { Sidebar } from "@/components/Sidebar";
 import { MainContent } from "@/components/MainContent";
 import { useLibraryRunsHost } from "@/hooks/libraryRuns";
-import { LibraryRunBanner, LibraryScanView } from "@/components/LibraryRunUi";
+import { LibraryScanView } from "@/components/LibraryRunUi";
 import { PlayerView } from "@/components/PlayerView";
 import { usePlayer, type PlayPlaylistArgs } from "@/hooks/usePlayer";
 import { useMusicPlayer, currentMusicItem } from "@/hooks/useMusicPlayer";
+import { useTrackLibrary } from "@/hooks/useTrackLibrary";
 import { NowPlayingBar } from "@/components/player/NowPlayingBar";
 import type { CenterFocus } from "@/components/music/MetadataCenter";
 import { collectPageState, requestPageRestore, type MetadataPageState } from "@/lib/pageState";
@@ -21,7 +22,7 @@ import { toast } from "@/lib/toast";
 import { describeOutcome, type TagWriteOutcome } from "@/components/music/TagWriteDialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { isServerLibrary, libraryHasPlaylists, libraryRootLabel, hasServerPlaylists, PlaylistSync, Library, MediaEntry, EntriesResponse, BreadcrumbItem, ViewSpec, PersonInfo, PersonSummary, PersonRole, PlaylistSummary, PlaylistsResponse, PlaylistContents, SortPreset, LibraryCounts, GenreSummary, EntryWatchFlags, MusicQueueItem, ShapeHintLite } from "@/types";
+import { isServerLibrary, libraryHasPlaylists, libraryRootLabel, hasServerPlaylists, PlaylistSync, Library, MediaEntry, EntriesResponse, BreadcrumbItem, ViewSpec, PersonInfo, PersonSummary, PersonRole, PlaylistSummary, PlaylistsResponse, PlaylistContents, SortPreset, LibraryCounts, GenreSummary, EntryWatchFlags, MusicQueueItem, ShapeHintLite, SearchSection, libraryHome } from "@/types";
 import { KEYBINDS_SETTING, actionForKey, setRuntimeKeybinds } from "@/lib/playerKeybinds";
 import { viewCacheKey, scopeKeyFor } from "@/lib/complications";
 import { PlaylistsOfferedContext, ServerLibraryContext } from "@/lib/serverLibrary";
@@ -126,11 +127,13 @@ function App() {
   const [coverSize, setCoverSize] = useState(200);
   const coverSizeTimerRef = useRef<number | null>(null);
   const [search, setSearch] = useState("");
-  const [searchResults, setSearchResults] = useState<MediaEntry[] | null>(null);
   const [selectedEntry, setSelectedEntry] = useState<MediaEntry | null>(null);
   const [loading, setLoading] = useState(false);
   const [playerState, playerActions] = usePlayer();
   const [musicState, musicActions] = useMusicPlayer();
+  const musicLibrary = useTrackLibrary(
+    musicState.isActive ? currentMusicItem(musicState)?.trackId ?? null : null,
+  );
 
   // Background jobs (waveform preload, MusicBrainz prefetches): the live list
   // from the registry. The sidebar draws a line per job; the waveform preload
@@ -372,13 +375,9 @@ function App() {
   // AND every cached view. One batched query re-derives them and patches all
   // copies in place — no view refetch, no flash.
   const entriesStateRef = useRef<MediaEntry[]>([]);
-  const searchResultsStateRef = useRef<MediaEntry[] | null>(null);
   useEffect(() => {
     entriesStateRef.current = entries;
   }, [entries]);
-  useEffect(() => {
-    searchResultsStateRef.current = searchResults;
-  }, [searchResults]);
   refreshWatchFlagsRef.current = async () => {
     const ids = new Set<number>();
     const gather = (list?: MediaEntry[] | null) => {
@@ -387,7 +386,6 @@ function App() {
       });
     };
     gather(entriesStateRef.current);
-    gather(searchResultsStateRef.current);
     entryCacheRef.current.forEach((v) => gather(v.entries));
     viewEntriesCacheRef.current.forEach((v) => gather(v.entries));
     if (ids.size === 0) return;
@@ -401,7 +399,6 @@ function App() {
           : e;
       };
       setEntries((prev) => prev.map(apply));
-      setSearchResults((prev) => (prev ? prev.map(apply) : prev));
       entryCacheRef.current.forEach((v) => {
         v.entries = v.entries.map(apply);
       });
@@ -655,35 +652,6 @@ function App() {
       }
     })();
   }, []);
-
-  useEffect(() => {
-    if (!selectedLibrary || !search.trim()) {
-      setSearchResults(null);
-      return;
-    }
-    const timer = setTimeout(async () => {
-      try {
-        const parentId = breadcrumbs[breadcrumbs.length - 1]?.id ?? null;
-        const results = await invoke<MediaEntry[]>("search_entries", {
-          libraryId: selectedLibrary.id,
-          parentId,
-          query: search.trim(),
-        });
-        // Scope results to the active sidebar view. In movies-only/shows-only the user
-        // expects search to honor that scope; All (library-root) searches everything.
-        const filtered =
-          activeView?.kind === "movies-only" ? results.filter((r) => r.entry_type === "movie")
-          : activeView?.kind === "shows-only" ? results.filter((r) => r.entry_type === "show")
-          : results;
-        await preloadCovers(filtered);
-        setSearchResults(filtered);
-      } catch (e) {
-        console.error("Search failed:", e);
-        setSearchResults(null);
-      }
-    }, 200);
-    return () => clearTimeout(timer);
-  }, [search, selectedLibrary, breadcrumbs, activeView, preloadCovers]);
 
   // Load the persisted playlists-list sort mode for the selected library.
   useEffect(() => {
@@ -947,7 +915,7 @@ function App() {
       // (HomePage / MusicIssuesPage / TracksPage) — just clear grid state.
       // Scroll restores like any grid (the restore waits out the self-fetch);
       // Home is libraryless and keys under a fixed "home" prefix.
-      if (view.kind === "home" || view.kind === "music-issues" || view.kind === "tracks" || view.kind === "loose-tracks" || view.kind === "combines" || view.kind === "metadata") {
+      if (view.kind === "home" || view.kind === "search" || view.kind === "music-issues" || view.kind === "tracks" || view.kind === "loose-tracks" || view.kind === "combines" || view.kind === "metadata") {
         setEntries([]);
         setPeople(null);
         setPlaylists(null);
@@ -1297,9 +1265,23 @@ function App() {
     const view = activeView;
     // With a detail page open, the grid behind it belongs to the breadcrumb one
     // above the detail entry; when browsing, the last breadcrumb IS the parent.
-    const gridParentId = selectedEntry
-      ? (breadcrumbs.length >= 2 ? breadcrumbs[breadcrumbs.length - 2]?.id ?? null : null)
-      : breadcrumbs[breadcrumbs.length - 1]?.id ?? null;
+    const parentOf = (entry: MediaEntry | null, crumbs: BreadcrumbItem[]) =>
+      entry
+        ? (crumbs.length >= 2 ? crumbs[crumbs.length - 2]?.id ?? null : null)
+        : crumbs[crumbs.length - 1]?.id ?? null;
+    const gridParentId = parentOf(selectedEntry, breadcrumbs);
+    // Another page's grid came up while this one was being fetched: the
+    // result belongs in the cache only. (A server rescan ends on Albums with
+    // the refresh of the page before it still in flight, and that one used
+    // to fill the Albums page with artists, 2026-12-26.)
+    const movedOn = () => {
+      const cur = navStateRef.current;
+      return (
+        !cur.view ||
+        viewCacheKey(cur.view) !== viewCacheKey(view) ||
+        parentOf(cur.entry, cur.crumbs) !== gridParentId
+      );
+    };
     try {
       let fresh: MediaEntry[] = [];
       let fresh_sort = sortMode;
@@ -1337,6 +1319,7 @@ function App() {
           loose_count: res.loose_count ?? null,
           shape_hints: res.shape_hints ?? null,
         });
+        if (movedOn()) return;
         setLooseCount(res.loose_count ?? null);
         setShapeHints(res.shape_hints ?? null);
       } else if (view.kind === "person-detail") {
@@ -1384,6 +1367,7 @@ function App() {
         return; // people-list doesn't render a media entry grid
       }
       await preloadCovers(fresh);
+      if (movedOn()) return;
       setEntries(fresh);
       setSortMode(fresh_sort);
       setSelectedPresetId(fresh_selected_preset_id);
@@ -1398,13 +1382,6 @@ function App() {
           const updated = c.entry ? fresh.find((e) => e.id === c.entry!.id) : undefined;
           return updated ? { ...c, entry: updated } : c;
         }),
-      );
-      // Search results are a parallel list over the same entries — refresh their
-      // copies too (skipping link-backed rows, whose covers are pinned per link).
-      setSearchResults((prev) =>
-        prev
-          ? prev.map((e) => fresh.find((f) => f.id === e.id && f.link_id == null) ?? e)
-          : prev,
       );
     } catch (e) {
       console.error("Failed to refresh grid:", e);
@@ -1431,18 +1408,15 @@ function App() {
       // question ARE browsable; the question rides their page as a banner.
       if (library.setup_stage === "scan") return;
       // Sidebar library clicks land at the top like other sidebar switches.
-      const view: ViewSpec = { kind: "library-root", libraryId: library.id };
+      const { view, title } = libraryHome(library);
       if (alreadyAtRoot(view)) return;
       setActiveView(view);
       setSelectedEntry(null);
       setSearch("");
       pushHistory();
-      // Clicking the library header lands on library-root. The top-level breadcrumb
-      // always bakes the library name into its label so the user sees "<lib> - All".
-      const libRoot: ViewSpec = { kind: "library-root", libraryId: library.id };
-      loadView(view, null, [
-        { id: null, title: `${library.name} - ${libraryRootLabel(library)}`, view: libRoot },
-      ], false);
+      // The top-level breadcrumb always bakes the library name into its label
+      // so the user sees "<lib> - All".
+      loadView(view, null, [{ id: null, title, view }], false);
     },
     [loadView, alreadyAtRoot]
   );
@@ -1466,12 +1440,12 @@ function App() {
   // navigation helpers it calls exist.
   const openScanning = useCallback((libraryId: string, name?: string) => {
     saveScrollPosition();
-    const view: ViewSpec = { kind: "library-root", libraryId };
+    const lib = libraries.find((l) => l.id === libraryId);
+    const view: ViewSpec = lib ? libraryHome(lib).view : { kind: "library-root", libraryId };
     setActiveView(view);
     setSelectedEntry(null);
     setSearch("");
     pushHistory();
-    const lib = libraries.find((l) => l.id === libraryId);
     setBreadcrumbs([{ id: null, title: name ?? lib?.name ?? "New library", view }]);
   }, [libraries, saveScrollPosition]);
 
@@ -1529,13 +1503,11 @@ function App() {
           // the library itself. Loaded outright: the scan view stood on
           // this same view without ever loading it, so "already there"
           // doesn't hold.
-          const root: ViewSpec = { kind: "library-root", libraryId };
+          const { view: root, title } = libraryHome(lib);
           setActiveView(root);
           setSelectedEntry(null);
           setSearch("");
-          void loadView(root, null, [
-            { id: null, title: `${lib.name} - ${libraryRootLabel(lib)}`, view: root },
-          ], false);
+          void loadView(root, null, [{ id: null, title, view: root }], false);
         } else {
           // Land on the Metadata page (user's call, 2026-09-26): after a
           // scan — the first one or any rescan — the work is there: the
@@ -1697,6 +1669,7 @@ function App() {
       const rootLabel = (kind: ViewSpec["kind"]): string => {
         const section =
           kind === "library-root" ? libraryRootLabel(lib)
+          : kind === "search" ? "Search"
           : kind === "movies-only" ? "Movies"
           : kind === "shows-only" ? "TV"
           : kind === "people-all" || kind === "people-list" || kind === "person-detail" ? "People"
@@ -2105,11 +2078,16 @@ function App() {
         // at the library root so the detail page actually renders.
         if (
           activeView &&
-          ["people-list", "people-all", "genres", "playlists", "tracks", "loose-tracks", "music-issues", "combines", "metadata"].includes(
+          ["search", "people-list", "people-all", "genres", "playlists", "tracks", "loose-tracks", "music-issues", "combines", "metadata"].includes(
             activeView.kind,
           )
         ) {
-          setActiveView({ kind: "library-root", libraryId: selectedLibrary.id });
+          setActiveView({
+            kind: entry.entry_type === "album" ? "albums" : "library-root",
+            libraryId: selectedLibrary.id,
+          });
+          // The Search page's query stays with that page (its history entry).
+          if (activeView.kind === "search") setSearch("");
         }
         // Opening a detail page RESETS the chain to the current location's canonical
         // path: drop all history before the current view's crumb, re-root that crumb
@@ -2134,6 +2112,11 @@ function App() {
         if (dupIndex !== -1 && dupIndex === breadcrumbs.length - 1) return; // already here
         const base = dupIndex === -1 ? breadcrumbs : collapseLoop(breadcrumbs, dupIndex, selectedLibrary.id);
         setSelectedEntry(null);
+        // Its grid is the library's, not the Search page it was found on.
+        if (activeView?.kind === "search") {
+          setActiveView({ kind: "library-root", libraryId: selectedLibrary.id });
+          setSearch("");
+        }
         loadEntries(selectedLibrary, entry.id, [...base, { id: entry.id, title: entry.title }]);
       }
     },
@@ -2263,7 +2246,74 @@ function App() {
     applySnapshot(snap);
   }, [saveScrollPosition, applySnapshot, snapshotNow]);
 
+  // The Search page's artists and albums, or movies, shows and collections:
+  // what the grids have cached, else a fetch the grids can use after (once
+  // its first covers are decoded, as they expect of their cache, and unless
+  // the caches were dropped since). Collections have no grid of their own;
+  // they are kept beside the others.
+  const cacheEpochRef = useRef(0);
+  const loadSearchEntries = useCallback(
+    async (
+      libraryId: string,
+      what: "artists" | "albums" | "movies" | "shows" | "collections",
+    ): Promise<MediaEntry[]> => {
+      const cache = what === "artists" ? entryCacheRef.current : viewEntriesCacheRef.current;
+      const [key, type] =
+        what === "artists" ? [`${libraryId}:null`, null]
+        : what === "albums" ? [viewCacheKey({ kind: "albums", libraryId }), "album"]
+        : what === "movies" ? [viewCacheKey({ kind: "movies-only", libraryId }), "movie"]
+        : what === "shows" ? [viewCacheKey({ kind: "shows-only", libraryId }), "show"]
+        : [`${libraryId}:search-collections`, "collection"];
+      const hit = cache.get(key);
+      if (hit) return hit.entries;
+      const epoch = cacheEpochRef.current;
+      const res = await invoke<EntriesResponse>("get_entries", {
+        libraryId,
+        parentId: null,
+        ...(type ? { entryTypeFilter: type } : {}),
+      });
+      void preloadCovers(res.entries).then(() => {
+        if (cacheEpochRef.current !== epoch || cache.has(key)) return;
+        cache.set(key, {
+          entries: res.entries,
+          sort_mode: res.sort_mode,
+          selected_preset_id: res.selected_preset_id,
+          presets: res.presets,
+          loose_count: res.loose_count ?? null,
+          shape_hints: res.shape_hints ?? null,
+        });
+      });
+      return res.entries;
+    },
+    [preloadCovers],
+  );
+  // One role's people, the same way (the people pages want their first faces
+  // decoded too).
+  const loadSearchPeople = useCallback(
+    async (libraryId: string, role: PersonRole): Promise<PersonSummary[]> => {
+      const key = viewCacheKey({ kind: "people-list", libraryId, role });
+      const hit = peopleCacheRef.current.get(key);
+      if (hit) return hit;
+      const epoch = cacheEpochRef.current;
+      const res = await invoke<PersonSummary[]>("get_people_in_library", { libraryId, role });
+      const topFaces = [...res]
+        .sort((a, b) => b.work_count - a.work_count)
+        .slice(0, 100)
+        .map((p) => p.image_path);
+      void preloadImages(topFaces, "wrimg").then(() => {
+        if (cacheEpochRef.current !== epoch || peopleCacheRef.current.has(key)) return;
+        peopleCacheRef.current.set(key, res);
+      });
+      return res;
+    },
+    [preloadImages],
+  );
+  const setSearchSection = useCallback((section: SearchSection | null) => {
+    setActiveView((v) => (v?.kind === "search" ? { ...v, section: section ?? undefined } : v));
+  }, []);
+
   const invalidateCache = useCallback((libraryId?: string, parentId?: number | null) => {
+    cacheEpochRef.current += 1;
     if (libraryId != null && parentId !== undefined) {
       entryCacheRef.current.delete(`${libraryId}:${parentId}`);
       // Filtered views (movies-only/shows-only/person-detail) flatten across the library,
@@ -2984,9 +3034,6 @@ function App() {
         return updated;
       });
       setSelectedEntry((prev) => (prev ? guarded(prev) : prev));
-      // The search grid renders searchResults, a parallel list over the same
-      // entries — patch its copy too or the change only shows after re-searching.
-      setSearchResults((prev) => (prev ? prev.map(guarded) : prev));
     },
     [selectedLibrary, activeView, sortMode, updateCache, cacheSetMerging],
   );
@@ -3301,18 +3348,17 @@ function App() {
                 })()
               : null
           }
+          nowPlaying={
+            musicLibrary && { libraryId: musicLibrary.libraryId, paused: !musicState.isPlaying }
+          }
         />
         {/* The library's page — or, while its scan runs, the scan view in
-            its place. The match question rides above the Metadata page
-            only (where the sidebar's attention icon leads), not over the
-            library's browsing pages. */}
+            its place. The match question and a running pass live on the
+            Metadata page, not over the library's browsing pages. */}
         {activeRun?.kind === "scan" ? (
           <LibraryScanView run={activeRun} />
         ) : (
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            {activeRun?.kind === "prompt" && selectedLibrary && activeView?.kind === "metadata" && (
-              <LibraryRunBanner run={activeRun} library={selectedLibrary} />
-            )}
           <ServerLibraryContext.Provider value={isServerLibrary(selectedLibrary)}>
           <PlaylistsOfferedContext.Provider value={libraryHasPlaylists(selectedLibrary)}>
           <MainContent
@@ -3321,7 +3367,6 @@ function App() {
             playlists={playlists}
             genres={genres}
             activeView={activeView}
-            searchResults={searchResults}
             selectedEntry={selectedEntry}
             loading={loading}
             breadcrumbs={breadcrumbs}
@@ -3329,6 +3374,11 @@ function App() {
             onCoverSizeChange={changeCoverSize}
             search={search}
             onSearchChange={setSearch}
+            onSearchSectionChange={setSearchSection}
+            loadSearchEntries={loadSearchEntries}
+            loadSearchPeople={loadSearchPeople}
+            libraryGenres={selectedLibrary ? sidebarGenres[selectedLibrary.id] : undefined}
+            libraryPlaylists={selectedLibrary ? sidebarPlaylists[selectedLibrary.id] : undefined}
             onNavigate={navigateTo}
             musicFocusRequest={musicFocusRequest}
             onNavigateToPerson={navigateToPerson}
@@ -3438,6 +3488,13 @@ function App() {
         coverDocked={musicCoverDocked}
         onToggleCoverDock={() => setMusicCoverDocked((v) => !v)}
         hidden={playerState.isActive && !playerState.isMinimized}
+        libraries={libraries}
+        onEnqueue={handleEnqueueMusic}
+        onLibraryChanged={(libraryId) => {
+          const lib = libraries.find((l) => l.id === libraryId);
+          if (lib) afterLibraryChanged(lib);
+        }}
+        onPlaylistsChanged={handlePlaylistChanged}
       />
       {/* Waveform preload progress — the house dialog when open, pill when
           minimized. Dismissing (esc/backdrop) minimizes; the walk keeps going. */}

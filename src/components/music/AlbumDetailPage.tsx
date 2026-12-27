@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useDeselectOnBackgroundClick } from "./useTrackSelection";
 import { toast } from "@/lib/toast";
@@ -26,6 +26,7 @@ import { releaseCover, releaseTitle, queueFromRelease, defaultRelease, fmtTrackT
 import { CoversDialog, CoversMenuItem } from "../CoversDialog";
 import { ReleasePicker, releaseLabel } from "./ReleasePicker";
 import { useMbHidden } from "@/lib/mbVisibility";
+import { isLiked, releaseWithLikes, useLikedOnly, useLovedVersion } from "@/lib/likedFilter";
 import { useTagWriting } from "@/lib/tagWriting";
 import { TagWriteDialog, TagWriteScope } from "./TagWriteDialog";
 import { MATCH_LOCK_TITLE, useMatchLock } from "@/hooks/libraryRuns";
@@ -253,10 +254,31 @@ export function AlbumDetailPage({
     }
   }, [focusRequest, detail]);
 
-  const release = useMemo(
+  const fullRelease = useMemo(
     () => detail?.releases.find((r) => r.id === releaseId) ?? null,
     [detail, releaseId]
   );
+  // Under the library's liked-only filter (its heart in the sidebar) the
+  // release IS its hearted tracks: what the page lists, adds up and plays.
+  const { likedOnly } = useLikedOnly(detail?.library_id);
+  const hearts = useLovedVersion(likedOnly);
+  const release = useMemo(
+    () =>
+      likedOnly && fullRelease
+        ? { ...fullRelease, tracks: fullRelease.tracks.filter(isLiked) }
+        : fullRelease,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [likedOnly, fullRelease, hearts],
+  );
+  // Arriving under it (or switching it on here): a version with a hearted
+  // track, when the one on show has none. Picking another by hand stands.
+  useLayoutEffect(() => {
+    if (!likedOnly || !detail) return;
+    setReleaseId(
+      (prev) => releaseWithLikes(detail, detail.releases.find((r) => r.id === prev) ?? null)?.id ?? prev,
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [likedOnly, detail?.id]);
 
   const discs = useMemo(() => {
     if (!release) return [];
@@ -470,7 +492,11 @@ export function AlbumDetailPage({
                 (detail.artist_id != null && detail.artist_title != null);
               const parts = [
                 release?.year ?? detail.year,
-                release ? `${release.tracks.length} tracks` : null,
+                release
+                  ? likedOnly
+                    ? `${release.tracks.length} of ${fullRelease!.tracks.length} tracks`
+                    : `${release.tracks.length} tracks`
+                  : null,
                 fmtAlbumRuntime(totalSecs) || null,
               ].filter(Boolean);
               // No leading separator on artist-less albums.
@@ -590,6 +616,9 @@ export function AlbumDetailPage({
       )}
 
       {/* Track list */}
+      {likedOnly && release?.tracks.length === 0 && (
+        <p className="py-8 text-center text-sm text-muted-foreground">No liked tracks on this album.</p>
+      )}
       {discs.map(([discNo, tracks]) => (
         <div key={discNo} className="mb-4">
           {(release?.disc_count ?? 1) > 1 && (

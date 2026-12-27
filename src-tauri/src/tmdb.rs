@@ -4,6 +4,24 @@ use url::Url;
 
 const BASE_URL: &str = "https://api.themoviedb.org/3";
 
+/// What a refused token reads as, wherever it surfaces. The front end ends a
+/// bulk run on this text (src/lib/tmdbToken.ts `isTmdbTokenError`), so the
+/// two change together.
+pub const TOKEN_REJECTED: &str = "TMDB didn't accept the access token. Check it in Settings.";
+
+/// The response if TMDB answered the request, its error otherwise.
+async fn accepted(resp: reqwest::Response) -> Result<reqwest::Response, String> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(TOKEN_REJECTED.to_string());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(format!("TMDB API error {status}: {body}"))
+}
+
 // ---------- Search ----------
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -43,11 +61,7 @@ pub async fn search_movie(
         .await
         .map_err(|e| format!("TMDB request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("TMDB API error {status}: {body}"));
-    }
+    let resp = accepted(resp).await?;
 
     resp.json::<TmdbSearchResponse>()
         .await
@@ -167,11 +181,7 @@ pub async fn get_movie_detail(
         .await
         .map_err(|e| format!("TMDB request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("TMDB API error {status}: {body}"));
-    }
+    let resp = accepted(resp).await?;
 
     resp.json::<TmdbMovieDetail>()
         .await
@@ -217,11 +227,7 @@ pub async fn search_tv(
         .await
         .map_err(|e| format!("TMDB request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("TMDB API error {status}: {body}"));
-    }
+    let resp = accepted(resp).await?;
 
     resp.json::<TmdbTvSearchResponse>()
         .await
@@ -308,11 +314,7 @@ pub async fn get_tv_detail(
         .await
         .map_err(|e| format!("TMDB request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("TMDB API error {status}: {body}"));
-    }
+    let resp = accepted(resp).await?;
 
     resp.json::<TmdbTvDetail>()
         .await
@@ -360,11 +362,7 @@ pub async fn get_season_detail(
         .await
         .map_err(|e| format!("TMDB request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("TMDB API error {status}: {body}"));
-    }
+    let resp = accepted(resp).await?;
 
     resp.json::<TmdbSeasonDetail>()
         .await
@@ -404,11 +402,7 @@ pub async fn get_episode_detail(
         .await
         .map_err(|e| format!("TMDB request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("TMDB API error {status}: {body}"));
-    }
+    let resp = accepted(resp).await?;
 
     resp.json::<TmdbEpisodeDetail>()
         .await
@@ -452,11 +446,7 @@ pub async fn search_person(
         .await
         .map_err(|e| format!("TMDB request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("TMDB API error {status}: {body}"));
-    }
+    let resp = accepted(resp).await?;
 
     resp.json::<TmdbPersonSearchResponse>()
         .await
@@ -485,11 +475,7 @@ pub async fn get_person_detail(
         .await
         .map_err(|e| format!("TMDB request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("TMDB API error {status}: {body}"));
-    }
+    let resp = accepted(resp).await?;
 
     resp.json::<TmdbPersonDetail>()
         .await

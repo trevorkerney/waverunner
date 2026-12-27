@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { ListFilter, Search, Star, User } from "lucide-react";
-import { ClearableInput } from "@/components/ui/clearable-input";
+import { ListFilter, Star, User } from "lucide-react";
+import { BAR_CONTROL, BarSearch, TopBar } from "@/components/TopBar";
 import {
   ContextMenu,
   ContextMenuTrigger,
@@ -87,6 +87,19 @@ function titleCountsSubtitle(tc: TitleCounts, verb: string): string | null {
   if (tc.films > 0) units.push(plural(tc.films, "movie", "movies"));
   if (tc.shows > 0) units.push(plural(tc.shows, "show", "shows"));
   return units.length > 0 ? `${verb} ${joinUnits(units)}` : null;
+}
+
+/** The line under a person's name. Segments follow the sidebar's role order:
+ *  acting · directing/creating · composing. A role's list carries only that
+ *  role's segment; the all-people list has whichever a person has. */
+export function personSubtitle(p: PersonSummary): string {
+  const parts = [
+    p.acting ? titleCountsSubtitle(p.acting, "in") : null,
+    p.dc ? dcSubtitle(p.dc) : null,
+    p.composing ? titleCountsSubtitle(p.composing, "scored") : null,
+  ].filter((s): s is string => s !== null);
+  if (parts.length > 0) return parts.join(" · ");
+  return p.work_count === 1 ? "1 work" : `${p.work_count} works`;
 }
 
 // ── Subtitle measurement ────────────────────────────────────────────────────
@@ -225,22 +238,10 @@ export function PeoplePage({ people, libraryId, role, initialMode, onModeChange,
   }, [charMatches]);
 
   // Single source for a card's subtitle text — measurement (row heights) and
-  // render both go through this, so they can never disagree. Segments follow
-  // the sidebar's role order: acting · directing/creating · composing. On role
-  // pages only that role's segment is populated; the all-people page combines
-  // whichever a person has.
+  // render both go through this, so they can never disagree.
   const subtitleTextFor = useCallback(
-    (p: PersonSummary): string => {
-      const charSub = effectiveMode === "search" ? charSubtitles.get(p.id) : undefined;
-      if (charSub) return charSub;
-      const parts = [
-        p.acting ? titleCountsSubtitle(p.acting, "in") : null,
-        p.dc ? dcSubtitle(p.dc) : null,
-        p.composing ? titleCountsSubtitle(p.composing, "scored") : null,
-      ].filter((s): s is string => s !== null);
-      if (parts.length > 0) return parts.join(" · ");
-      return p.work_count === 1 ? "1 work" : `${p.work_count} works`;
-    },
+    (p: PersonSummary): string =>
+      (effectiveMode === "search" ? charSubtitles.get(p.id) : undefined) ?? personSubtitle(p),
     [effectiveMode, charSubtitles],
   );
 
@@ -423,22 +424,18 @@ export function PeoplePage({ people, libraryId, role, initialMode, onModeChange,
   return (
     <>
       {/* Toolbar: search (always searches ALL people) + Top/All selector */}
-      <div className="flex items-center gap-3 border-b border-border px-4 py-2">
-        <div className="relative flex flex-1">
-          <Search size={14} className="absolute left-2.5 top-1/2 z-10 -translate-y-1/2 text-muted-foreground" />
-          <ClearableInput
-            value={search}
-            onValueChange={(v) => {
-              setSearch(v);
-              resetScroll();
-            }}
-            placeholder="Search people..."
-            className="h-8 pl-8 text-sm"
-          />
-        </div>
+      <TopBar>
+        <BarSearch
+          value={search}
+          onValueChange={(v) => {
+            setSearch(v);
+            resetScroll();
+          }}
+          placeholder="Search people..."
+        />
         {!searching && (
           <DropdownMenu>
-            <DropdownMenuTrigger className="flex h-8 items-center gap-1.5 rounded-md border border-input bg-background px-2.5 text-xs text-muted-foreground hover:bg-accent hover:text-accent-foreground">
+            <DropdownMenuTrigger className={BAR_CONTROL}>
               <ListFilter size={12} />
               {MODE_LABELS[mode]}
             </DropdownMenuTrigger>
@@ -458,7 +455,7 @@ export function PeoplePage({ people, libraryId, role, initialMode, onModeChange,
             </DropdownMenuContent>
           </DropdownMenu>
         )}
-      </div>
+      </TopBar>
 
       <div className="relative flex min-h-0 flex-1">
         <div
@@ -550,15 +547,16 @@ export function PeoplePage({ people, libraryId, role, initialMode, onModeChange,
 /** Memoized: the grid re-renders on every scroll frame (its window is
  *  scroll-offset state), and the cards that stay on screen keep their
  *  elements instead of re-rendering with it. */
-const PersonCard = memo(function PersonCard({
+export const PersonCard = memo(function PersonCard({
   person,
   height,
   onSelect,
   subtitle,
 }: {
   person: PersonSummary;
-  /** Row-uniform card height, sized upstream to fit the tallest subtitle. */
-  height: number;
+  /** Row-uniform card height, sized upstream to fit the tallest subtitle.
+   *  Absent (the Search page): as tall as what's in it. */
+  height?: number;
   onSelect: (person: PersonSummary) => void;
   /** Computed by PeoplePage's subtitleTextFor — the same text row heights were measured against. */
   subtitle: string;

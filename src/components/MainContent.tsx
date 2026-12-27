@@ -24,7 +24,6 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { ClearableInput } from "@/components/ui/clearable-input";
 import { useFlipList } from "@/hooks/useFlipList";
 import type { GridWindow } from "@/hooks/useGridWindow";
 import { WindowedGrid } from "@/components/WindowedGrid";
@@ -84,9 +83,15 @@ import {
 } from "lucide-react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { toast } from "@/lib/toast";
-import { Library, MediaEntry, BreadcrumbItem, MovieDetail, MovieDetailUpdate, SeasonInfo, EpisodeInfo, ShowDetail, SeasonDetailLocal, EpisodeDetailLocal, TmdbSeasonDetail, TmdbEpisodeDetail, TmdbShowFieldSelection, TmdbSeasonFieldSelection, TmdbEpisodeFieldSelection, CastUpdateInfo, CastInfo, RatingInfo, ViewSpec, PersonInfo, PersonDetail, PersonSummary, PersonRole, PlaylistSummary, GenreSummary, SortPreset, WatchState, EpisodeWatchInfo, ContinueTarget, ShowEpisodeFlat, MusicQueueItem, MusicAlbumCard, MusicAlbumDetail, PlaylistTarget } from "@/types";
+import { Library, MediaEntry, BreadcrumbItem, MovieDetail, MovieDetailUpdate, SeasonInfo, EpisodeInfo, ShowDetail, SeasonDetailLocal, EpisodeDetailLocal, TmdbSeasonDetail, TmdbEpisodeDetail, TmdbShowFieldSelection, TmdbSeasonFieldSelection, TmdbEpisodeFieldSelection, CastUpdateInfo, CastInfo, RatingInfo, ViewSpec, PersonInfo, PersonDetail, PersonSummary, PersonRole, PlaylistSummary, GenreSummary, SortPreset, WatchState, EpisodeWatchInfo, ContinueTarget, ShowEpisodeFlat, MusicQueueItem, MusicAlbumCard, MusicAlbumDetail, PlaylistTarget, SearchSection } from "@/types";
 import { queueFromRelease, defaultRelease } from "@/components/music/musicQueue";
 import { scopeKeyFor, viewCacheKey } from "@/lib/complications";
+import { isLiked, useLikedOnly, useLovedVersion } from "@/lib/likedFilter";
+import { matchesAll, parseQuery } from "@/lib/searchMatch";
+import { BAR_CONTROL, BarSearch, barToggle, LikedOnlyButton, TopBar } from "@/components/TopBar";
+import { SearchPage } from "@/components/music/SearchPage";
+import { VideoSearchPage } from "@/components/VideoSearchPage";
+import { useSlowAction } from "@/hooks/useSlowAction";
 import { ExtrasDialog } from "@/components/ExtrasDialog";
 import { SortPresetSaveDialog } from "@/components/SortPresetSaveDialog";
 import { TmdbMatchDialog } from "@/components/TmdbMatchDialog";
@@ -228,7 +233,6 @@ interface MainContentProps {
   genres: GenreSummary[] | null;
   onSelectGenre: (libraryId: string, genre: string) => void;
   activeView: ViewSpec | null;
-  searchResults: MediaEntry[] | null;
   selectedEntry: MediaEntry | null;
   loading: boolean;
   breadcrumbs: BreadcrumbItem[];
@@ -236,6 +240,18 @@ interface MainContentProps {
   onCoverSizeChange: (size: number) => void;
   search: string;
   onSearchChange: (search: string) => void;
+  /** Search page: open one kind of result on its own (null = all of them). */
+  onSearchSectionChange: (section: SearchSection | null) => void;
+  /** Search page: all of one kind of entry in the library, or of one role's
+   *  people. */
+  loadSearchEntries: (
+    libraryId: string,
+    what: "artists" | "albums" | "movies" | "shows" | "collections",
+  ) => Promise<MediaEntry[]>;
+  loadSearchPeople: (libraryId: string, role: PersonRole) => Promise<PersonSummary[]>;
+  /** The selected library's genres and playlists, as the sidebar has them. */
+  libraryGenres: GenreSummary[] | undefined;
+  libraryPlaylists: PlaylistSummary[] | undefined;
   onNavigate: (entry: MediaEntry) => void;
   onNavigateToPerson: (person: PersonInfo, role: PersonRole) => void;
   onTogglePersonFavorite: (person: PersonSummary) => void;
@@ -329,6 +345,31 @@ let cachedHideFeatureOnly: boolean | null = null;
 // refetch (the hearts subtitle is read the same way in ArtistsGrid).
 const isFeatureOnlyArtist = (e: MediaEntry) => /^\d+ features?$/.test(e.collection_display ?? "");
 
+/** A MediaEntry with only what navigating to an artist or album needs. */
+function musicEntryStub(entryType: "artist" | "album", id: number, title: string): MediaEntry {
+  return {
+    id,
+    title,
+    year: null,
+    end_year: null,
+    folder_path: "",
+    parent_id: null,
+    entry_type: entryType,
+    covers: [],
+    selected_cover: null,
+    child_count: 0,
+    season_display: null,
+    collection_display: null,
+    tmdb_id: null,
+    link_id: null,
+    interactive: false,
+    watched: false,
+    watch_progress: null,
+    unwatched: false,
+    has_progress: false,
+  };
+}
+
 export function MainContent({
   entries,
   people,
@@ -336,14 +377,18 @@ export function MainContent({
   genres,
   onSelectGenre,
   activeView,
-  searchResults,
   selectedEntry,
-  loading,
+  loading: loadingEntries,
   breadcrumbs,
   coverSize,
   onCoverSizeChange,
   search,
   onSearchChange,
+  onSearchSectionChange,
+  loadSearchEntries,
+  loadSearchPeople,
+  libraryGenres,
+  libraryPlaylists,
   onNavigate,
   onNavigateToPerson,
   onTogglePersonFavorite,
@@ -400,6 +445,13 @@ export function MainContent({
   // navigating; bulk actions live in the toolbar strip (no overlay panel).
   // Built generic so other bulk actions can join later.
   const [albumSelect, setAlbumSelect] = useState<AlbumSelection | null>(null);
+  // The bar's box while picking: narrows the grid to an album or artist, so
+  // two that are far apart can both be picked. Gone with the selection.
+  const [pickFilter, setPickFilter] = useState("");
+  const picking = albumSelect !== null;
+  useEffect(() => {
+    if (!picking) setPickFilter("");
+  }, [picking]);
   // "Match as one release…" on a selection (user's ask, 2026-10-18): the
   // release is picked first and the combine's disc numbers come from it.
   const [releaseMatchOpen, setReleaseMatchOpen] = useState(false);
@@ -654,7 +706,12 @@ export function MainContent({
     }
   }, [selectedLibrary, onPlaylistChanged]);
 
-  const isSearching = searchResults != null;
+  // The library's liked-only filter (the bar's button). These pages wait for
+  // what it leaves rather than show everything first.
+  const { likedOnly, scope: likedScope } = useLikedOnly(selectedLibrary?.id);
+  const lovedVersion = useLovedVersion(likedOnly);
+  const loading =
+    loadingEntries || (likedOnly && !likedScope && !selectedEntry && activeView?.kind !== "playlists");
 
   // A spinner the instant loading starts flashes on every fast fetch, and
   // on the one-frame yield App takes before committing a cached grid. A
@@ -674,7 +731,7 @@ export function MainContent({
   // (alphabetical / most credited), letter sections, no presets, no size
   // slider, and instant (unanimated) sort switches.
   const isArtistsView =
-    selectedLibrary?.format === "music" && activeView?.kind === "library-root" && !searchResults;
+    selectedLibrary?.format === "music" && activeView?.kind === "library-root";
   // Match-state dots on music cards (artists, albums): only while "Show
   // MusicBrainz outside this page" is on for the library.
   const gridMbHidden = useMbHidden(selectedLibrary?.format === "music" ? selectedLibrary.id : null);
@@ -705,16 +762,27 @@ export function MainContent({
     invoke("set_setting", { key: HIDE_FEATURE_ONLY_KEY, value: v ? "true" : "false" }).catch(() => {});
   };
 
-  // Search results are never filtered — a feature-only artist you searched
-  // for by name should still be found.
+  // Folders in a playlist stay under the liked-only filter: their contents
+  // are filtered once opened.
   const filteredEntries = useMemo(
-    () =>
-      isSearching
-        ? searchResults
-        : isArtistsView && hideFeatureOnly
-          ? entries.filter((e) => !isFeatureOnlyArtist(e))
-          : entries,
-    [isSearching, searchResults, isArtistsView, hideFeatureOnly, entries],
+    () => {
+      const shown =
+        isArtistsView && hideFeatureOnly ? entries.filter((e) => !isFeatureOnlyArtist(e)) : entries;
+      const picked = picking ? parseQuery(pickFilter) : null;
+      const among = picked ? shown.filter((e) => matchesAll(picked, [e.title, e.collection_display])) : shown;
+      if (!likedOnly) return among;
+      return among.filter((e) =>
+        e.entry_type === "artist"
+          ? likedScope?.artists.has(e.id)
+          : e.entry_type === "album"
+            ? likedScope?.albums.has(e.id)
+            : e.entry_type === "track"
+              ? isLiked({ id: e.id, loved: likedScope?.tracks.has(e.id) ? "liked" : null })
+              : true,
+      );
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isArtistsView, hideFeatureOnly, entries, picking, pickFilter, likedOnly, likedScope, lovedVersion],
   );
 
   // A video playlist's page is a plain list of movies and episodes. It has
@@ -724,9 +792,9 @@ export function MainContent({
     selectedLibrary?.format === "video" && activeView?.kind === "playlist-detail";
 
   // Jump rail for big grids — letters in alphabetical sort, decades in date sort.
-  // Hidden while searching (ranked order) and for grids small enough to scan.
+  // Hidden for grids small enough to scan.
   const gridScrubber = useMemo(() => {
-    if (selectedEntry || loading || isSearching || isVideoPlaylistList) return null;
+    if (selectedEntry || loading || isVideoPlaylistList) return null;
     if (sortMode === "alpha") {
       const seen = new Set<string>();
       for (const e of filteredEntries) seen.add(letterForTitle(e.title));
@@ -764,7 +832,7 @@ export function MainContent({
       };
     }
     return null;
-  }, [selectedEntry, loading, isSearching, isVideoPlaylistList, filteredEntries, sortMode]);
+  }, [selectedEntry, loading, isVideoPlaylistList, filteredEntries, sortMode]);
 
   // Whether a jump rail applies to THIS entry set in *any* scrubbable mode (≥2
   // letters or ≥2 decades) — deliberately independent of the current sort. The
@@ -772,9 +840,9 @@ export function MainContent({
   // reserved right gutter; keying it off this (not `gridScrubber`) keeps the
   // gutter stable when toggling custom sort, which never shows a rail, so the
   // grid no longer reflows on the switch. Views with no grid rail at all
-  // (detail/loading/search) reserve nothing.
+  // (detail/loading) reserve nothing.
   const scrubberApplies = useMemo(() => {
-    if (selectedEntry || loading || isSearching || isVideoPlaylistList) return false;
+    if (selectedEntry || loading || isVideoPlaylistList) return false;
     const letters = new Set<string>();
     for (const e of filteredEntries) {
       letters.add(letterForTitle(e.title));
@@ -787,14 +855,15 @@ export function MainContent({
       if (buckets.size >= 2) return true;
     }
     return false;
-  }, [selectedEntry, loading, isSearching, isVideoPlaylistList, filteredEntries]);
+  }, [selectedEntry, loading, isVideoPlaylistList, filteredEntries]);
 
   const [dragId, setDragId] = useState<string | number | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
-  // Navigation (switching All/Movies/TV, entering/leaving collections, toggling
-  // search) shows the same entries at unrelated positions — FLIP would send them
-  // flying across the grid. Rebaseline without animating on those renders.
-  const navKey = `${activeView ? viewCacheKey(activeView) : "none"}|${breadcrumbs[breadcrumbs.length - 1]?.id ?? "root"}|${isSearching ? "s" : ""}`;
+  // Navigation (switching All/Movies/TV, entering/leaving collections) and the
+  // album picker's filter show the same entries at unrelated positions — FLIP
+  // would send them flying across the grid. Rebaseline without animating on
+  // those renders.
+  const navKey = `${activeView ? viewCacheKey(activeView) : "none"}|${breadcrumbs[breadcrumbs.length - 1]?.id ?? "root"}|${pickFilter}`;
 
   // Inside a video collection: the last crumb is the collection itself — a
   // plain id + title crumb (detail pages carry `entry`, roots carry `view`).
@@ -1348,10 +1417,13 @@ export function MainContent({
   // — the Albums page above all — renders static cards and no drag context
   // at all.
   // (A server library has no collections to drop into.)
+  // Never under the liked-only filter: a drop saves the order of what's on
+  // show, which would lose the place of everything it hides.
   const dragEnabled =
-    sortMode === "custom" ||
-    activeView?.kind === "playlist-detail" ||
-    (activeView?.kind === "library-root" && selectedLibrary?.format === "video" && !serverLibrary);
+    !likedOnly &&
+    (sortMode === "custom" ||
+      activeView?.kind === "playlist-detail" ||
+      (activeView?.kind === "library-root" && selectedLibrary?.format === "video" && !serverLibrary));
   const Card = dragEnabled ? SortableCoverCard : CoverCard;
 
   // Which card a right-click landed on, for the shared grid menu. Captured
@@ -1608,6 +1680,73 @@ export function MainContent({
   // drives navigation state — parent ids for drill-ins, view keys, history
   // snapshots — it just isn't displayed.
 
+  // The bar on the pages that add nothing of their own to it. A video
+  // library's pages that have none yet still go without.
+  const musicBar =
+    selectedLibrary?.format === "music" ? (
+      <TopBar>
+        <LikedOnlyButton libraryId={selectedLibrary.id} />
+      </TopBar>
+    ) : null;
+
+  if (activeView?.kind === "search" && selectedLibrary?.format === "video") {
+    const libraryId = activeView.libraryId;
+    return (
+      <main className="flex flex-1 flex-col overflow-hidden bg-background">
+        <VideoSearchPage
+          key={libraryId}
+          libraryId={libraryId}
+          query={search}
+          onQueryChange={onSearchChange}
+          section={activeView.section ?? null}
+          onSectionChange={onSearchSectionChange}
+          loadEntries={loadSearchEntries}
+          loadPeople={loadSearchPeople}
+          genres={libraryGenres}
+          playlists={libraryPlaylists}
+          scrollRef={scrollContainerRef}
+          getCoverUrl={getCoverUrl}
+          onOpenEntry={onNavigate}
+          onOpenPerson={onNavigateToPerson}
+          onOpenGenre={(genre) => onSelectGenre(libraryId, genre)}
+          onOpenPlaylist={onNavigateToPlaylist}
+          onPlayEpisode={(args) => onPlayEpisode?.(args)}
+          onPlaylistsChanged={playlistsOffered ? () => onPlaylistChanged(libraryId) : undefined}
+        />
+      </main>
+    );
+  }
+
+  if (activeView?.kind === "search") {
+    const libraryId = activeView.libraryId;
+    return (
+      <main className="flex flex-1 flex-col overflow-hidden bg-background">
+        {musicBar}
+        <SearchPage
+          key={libraryId}
+          libraryId={libraryId}
+          query={search}
+          onQueryChange={onSearchChange}
+          section={activeView.section ?? null}
+          onSectionChange={onSearchSectionChange}
+          loadEntries={loadSearchEntries}
+          genres={libraryGenres}
+          playlists={libraryPlaylists}
+          scrollRef={scrollContainerRef}
+          getCoverUrl={getCoverUrl}
+          onOpenEntry={(kind, id, title, entry) => onNavigate(entry ?? musicEntryStub(kind, id, title))}
+          onOpenGenre={(genre) => onSelectGenre(libraryId, genre)}
+          onOpenPlaylist={onNavigateToPlaylist}
+          onPlayQueue={(items, startIndex) => onPlayMusicQueue?.(items, startIndex)}
+          currentTrackId={musicCurrentTrackId ?? null}
+          playing={musicPlaying ?? false}
+          onEnqueue={onEnqueueMusic}
+          onPlaylistsChanged={() => onPlaylistChanged(libraryId)}
+        />
+      </main>
+    );
+  }
+
   if (activeView?.kind === "people-list" || activeView?.kind === "people-all") {
     const role: PersonRole = activeView.kind === "people-all" ? "all" : activeView.role;
     return (
@@ -1640,20 +1779,24 @@ export function MainContent({
   }
 
   if (activeView?.kind === "genres") {
+    const genresShown = likedOnly ? likedScope?.genres ?? null : genres;
     // Intentionally basic — placement first, we'll iterate on the look.
     return (
       <main className="flex flex-1 flex-col overflow-hidden bg-background">
+        {musicBar}
         {loading && (
           <div className="flex flex-1 items-center justify-center">
             <Spinner className="size-6" />
           </div>
         )}
-        {!loading && genres && genres.length === 0 && (
-          <p className="p-4 text-sm text-muted-foreground">No genres found.</p>
+        {!loading && genresShown && genresShown.length === 0 && (
+          <p className="p-4 text-sm text-muted-foreground">
+            {likedOnly ? "Nothing liked here" : "No genres found."}
+          </p>
         )}
-        {!loading && genres && genres.length > 0 && (
+        {!loading && genresShown && genresShown.length > 0 && (
           <div ref={scrollContainerRef} className="flex flex-wrap content-start gap-2 overflow-y-auto p-4">
-            {genres.map((g) => (
+            {genresShown.map((g) => (
               <button
                 key={g.name}
                 onClick={() => onSelectGenre(activeView.libraryId, g.name)}
@@ -1763,7 +1906,7 @@ export function MainContent({
         <div ref={scrollContainerRef} className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
           <MetadataPage
             libraryId={activeView.libraryId}
-            format={selectedLibrary?.format ?? null}
+            library={selectedLibrary}
             focus={metadataFocus ?? null}
             onChanged={() => onMetadataChanged?.(activeView.libraryId)}
             onOpenAlbum={(albumId, title, releaseId, trackId) =>
@@ -1797,6 +1940,7 @@ export function MainContent({
   if (activeView?.kind === "tracks") {
     return (
       <main className="flex flex-1 flex-col overflow-hidden bg-background">
+        {musicBar}
         {/* relative: the page's loading spinner centers absolutely over this box.
             scrollbar-gutter: the bar's lane stays reserved, so the rows don't
             shift sideways when a search makes the bar come and go. */}
@@ -1864,6 +2008,7 @@ export function MainContent({
   if (selectedLibrary?.sounds && activeView?.kind === "library-root" && activeView.libraryId === selectedLibrary.id) {
     return (
       <main className="flex flex-1 flex-col overflow-hidden bg-background">
+        {musicBar}
         <div ref={scrollContainerRef} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-gutter:stable]">
           <SoundsLibraryPage
             libraryId={activeView.libraryId}
@@ -1881,6 +2026,7 @@ export function MainContent({
   if (activeView?.kind === "loose-tracks") {
     return (
       <main className="flex flex-1 flex-col overflow-hidden bg-background">
+        {musicBar}
         {/* relative: the page's loading spinner centers absolutely over this box */}
         {/* p-4 matches the generic detail container the album/collection
             pages render in, so this page sits identically in the frame. */}
@@ -1924,6 +2070,7 @@ export function MainContent({
     return (
       <PlaylistsView
         libraryId={activeView.libraryId}
+        music={selectedLibrary?.format === "music"}
         playlists={playlists}
         loading={loading}
         scrollContainerRef={scrollContainerRef}
@@ -1972,30 +2119,27 @@ export function MainContent({
               step aside for the selection's actions. Existing chrome, so the
               grid keeps its full width and nothing hovers over it. */}
           {!selectedEntry && albumSelect && selectedLibrary?.id === albumSelect.libraryId && (
-            <div className="flex items-center gap-3 border-b border-border px-4 py-2">
-              {/* Search stays live in selection mode — picking albums that
-                  don't share a page one search would show them on is the
-                  whole point (select "Demo Magnetic", search "death", pick
-                  "Death Magnetic"). Selection survives filter changes. */}
-              <div className="relative flex flex-1">
-                <Search
-                  size={14}
-                  className="absolute left-2.5 top-1/2 z-10 -translate-y-1/2 text-muted-foreground"
-                />
-                <ClearableInput
-                  value={search}
-                  onValueChange={onSearchChange}
-                  placeholder="Search..."
-                  className="h-8 pl-8 text-sm"
-                />
-              </div>
-              <p className="shrink-0 text-sm font-medium">
+            <TopBar>
+              <LikedOnlyButton libraryId={albumSelect.libraryId} />
+              {/* Picking albums that aren't near each other is the whole
+                  point (select "Demo Magnetic", find "death", pick "Death
+                  Magnetic"). The selection survives filter changes. */}
+              <BarSearch
+                value={pickFilter}
+                onValueChange={(v) => {
+                  setPickFilter(v);
+                  if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+                }}
+                placeholder="Album or artist"
+                className="w-56"
+              />
+              <p className="ml-auto shrink-0 text-xs font-medium">
                 {albumSelect.picked.length} selected
               </p>
               <Button
                 size="sm"
                 variant="outline"
-                className="h-8 gap-1.5"
+                className="h-6 gap-1.5 px-2 text-xs"
                 disabled={albumSelect.picked.length < 2}
                 onClick={() => setAlbumSelect((s) => (s ? { ...s, configuring: true } : s))}
               >
@@ -2005,7 +2149,7 @@ export function MainContent({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-8 gap-1.5"
+                className="h-6 gap-1.5 px-2 text-xs"
                 disabled={albumSelect.picked.length < 2}
                 onClick={() => setReleaseMatchOpen(true)}
               >
@@ -2015,32 +2159,44 @@ export function MainContent({
               <Button
                 size="sm"
                 variant="ghost"
-                className="h-8"
+                className="h-6 px-2 text-xs"
                 onClick={() => setAlbumSelect(null)}
               >
                 Done
               </Button>
-            </div>
+            </TopBar>
           )}
 
-          {/* Search + Sort + Size Slider. Hidden on person pages — the filmography
-              is a small curated list, always alphabetical. */}
-          {!selectedEntry && !albumSelect && activeView?.kind !== "person-detail" && <div className="flex items-center gap-3 border-b border-border px-4 py-2">
-            <div className="relative flex flex-1">
-              <Search
-                size={14}
-                className="absolute left-2.5 top-1/2 z-10 -translate-y-1/2 text-muted-foreground"
-              />
-              <ClearableInput
-                value={search}
-                onValueChange={onSearchChange}
-                placeholder="Search..."
-                className="h-8 pl-8 text-sm"
-              />
-            </div>
-            <div className="flex items-center gap-1.5">
+          {/* An artist's or album's own page. */}
+          {selectedEntry && musicBar}
+
+          {/* Filters (a music library's), then sort and size. Hidden on
+              person pages — the filmography is a small curated list, always
+              alphabetical. */}
+          {!selectedEntry && !albumSelect && activeView?.kind !== "person-detail" && <TopBar>
+            {selectedLibrary.format === "music" ? (
+              <div className="flex flex-1 items-center gap-1.5">
+                <LikedOnlyButton libraryId={selectedLibrary.id} />
+                {isArtistsView && (
+                  <button
+                    onClick={() => setHideFeatureOnly(!hideFeatureOnly)}
+                    aria-pressed={hideFeatureOnly}
+                    className={barToggle(hideFeatureOnly)}
+                    title={
+                      hideFeatureOnly
+                        ? "Showing artists with their own releases or tracks — click to show feature-only artists too"
+                        : "Hide artists who only appear as features on other artists' albums"
+                    }
+                  >
+                    <UserMinus size={12} />
+                    Hide feature-only
+                  </button>
+                )}
+              </div>
+            ) : null}
+            <div className="ml-auto flex items-center gap-1.5">
             <DropdownMenu>
-              <DropdownMenuTrigger className="flex h-8 items-center gap-1.5 rounded-md border border-input bg-background px-2.5 text-xs text-muted-foreground hover:bg-accent hover:text-accent-foreground">
+              <DropdownMenuTrigger className={BAR_CONTROL}>
                 <ArrowUpDown size={12} />
                 {(() => {
                   // Sort mode unknown while a fresh view load is in flight —
@@ -2157,31 +2313,14 @@ export function MainContent({
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
-            {isArtistsView && (
-              <button
-                onClick={() => setHideFeatureOnly(!hideFeatureOnly)}
-                aria-pressed={hideFeatureOnly}
-                className={`flex h-8 items-center gap-1.5 rounded-md border border-input px-2.5 text-xs transition-colors ${
-                  hideFeatureOnly
-                    ? "bg-accent text-foreground"
-                    : "bg-background text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-                }`}
-                title={
-                  hideFeatureOnly
-                    ? "Showing artists with their own releases or tracks — click to show feature-only artists too"
-                    : "Hide artists who only appear as features on other artists' albums"
-                }
-              >
-                <UserMinus size={12} />
-                Hide feature-only
-              </button>
-            )}
             {/* Save-preset button: visible only in pristine custom sort at a sortable scope
                 with items to save. Clicking opens the name dialog. */}
             {activeView?.kind === "playlist-detail"
               // A server playlist's order is the server's one order: there
               // is nowhere to keep a second, saved one.
               && !serverLibrary
+              // Nor half an order: the liked-only filter hides the rest.
+              && !likedOnly
               && sortMode === "custom"
               && selectedPresetId === null
               && activeView
@@ -2213,7 +2352,7 @@ export function MainContent({
                 />
               </div>
             )}
-          </div>}
+          </TopBar>}
         </>
       )}
 
@@ -2319,7 +2458,7 @@ export function MainContent({
               onEnqueue={onEnqueueMusic}
             />
           : <EntryDetailPage entry={selectedEntry} selectedLibrary={selectedLibrary!} getCoverUrl={getCoverUrl} getFullCoverUrl={getFullCoverUrl} onEntryChanged={onEntryChanged} onTitleChanged={onTitleChanged} onPlayFile={onPlayFile} onPlayInteractive={onPlayInteractive} onNavigateToPerson={onNavigateToPerson} onSelectGenre={onSelectGenre} />
-      ) : selectedLibrary?.format === "music" && activeView?.kind === "library-root" && !searchResults ? (
+      ) : selectedLibrary?.format === "music" && activeView?.kind === "library-root" ? (
         // Artists page — People-page styling (circles, centered names, works
         // subtitle) instead of the generic cover grid. Search results keep the
         // generic grid: they mix artists and albums.
@@ -2352,8 +2491,8 @@ export function MainContent({
         {/* The page's own note or description, at the top: grid pages have
             no title header, so this is where it reads. Playlists and the
             collections inside them carry a description; a video collection
-            carries a note. Hidden while a search is showing results. */}
-        {!searchResults && activeView?.kind === "playlist-detail" && (
+            carries a note. */}
+        {activeView?.kind === "playlist-detail" && (
           activeView.collectionId != null ? (
             <NoteBlock
               kind="playlist_collection"
@@ -2377,7 +2516,7 @@ export function MainContent({
             />
           )
         )}
-        {!searchResults && activeView?.kind !== "playlist-detail" && videoCollectionId != null && (
+        {activeView?.kind !== "playlist-detail" && videoCollectionId != null && (
           <NoteBlock kind="entry" subjectId={videoCollectionId} subject={lastCrumb?.title} className="mb-4" />
         )}
         {/* Albums page: album-less tracks get a header button above the grid —
@@ -2389,12 +2528,12 @@ export function MainContent({
         {/* Shape hints: albums that look like one album, found at the last
             scan. A count and a way in; the pills on the cards are the
             other way in. */}
-        {shapeLibraryId && !searchResults && (shapeHints?.length ?? 0) > 0 && (
+        {shapeLibraryId && (shapeHints?.length ?? 0) > 0 && (
           <ShapeHintsBanner count={shapeHints!.length} onReview={() => onOpenCombines?.(shapeLibraryId)} />
         )}
-        {activeView?.kind === "albums" && !searchResults && selectedLibrary && (
+        {activeView?.kind === "albums" && selectedLibrary && (
           <LooseTracksSection
-            count={looseCount ?? 0}
+            count={likedOnly ? likedScope?.looseCount ?? 0 : looseCount ?? 0}
             onOpen={() => onOpenLooseTracks?.(activeView.libraryId)}
           />
         )}
@@ -2415,7 +2554,11 @@ export function MainContent({
           )
         ) : filteredEntries.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            {search ? "No results" : "Empty"}
+            {pickFilter
+              ? "No albums match"
+              : likedOnly
+                ? "Nothing liked here"
+                : "Empty"}
           </p>
         ) : (
           withDnd(
@@ -3250,32 +3393,6 @@ function fmtRuntime(minutes: number): string {
 }
 
 /** Clock-style position for resume labels: 1:12:03 / 12:03. */
-/** A click that waits on the disk before anything shows: a sleeping drive
- *  spins up before the video file is found, and only then does the player
- *  take over. `pending` names the button once the wait passes `delay` ms
- *  (a fast start never flashes a loader) and clears when the action
- *  settles; a second click while one is in flight is ignored. */
-function useSlowAction(delay = 200) {
-  const [pending, setPending] = useState<string | null>(null);
-  const running = useRef(false);
-  const run = useCallback(
-    async (key: string, action: () => unknown) => {
-      if (running.current) return;
-      running.current = true;
-      const timer = setTimeout(() => setPending(key), delay);
-      try {
-        await action();
-      } finally {
-        clearTimeout(timer);
-        running.current = false;
-        setPending(null);
-      }
-    },
-    [delay],
-  );
-  return [pending, run] as const;
-}
-
 function fmtClock(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
   const h = Math.floor(s / 3600);
@@ -4088,6 +4205,9 @@ function EntryDetailPage({
   );
 }
 
+/** The episodes a show page has already scrolled to. */
+const scrolledToFocus = new WeakSet<NonNullable<MediaEntry["focus_episode"]>>();
+
 function ShowDetailPage({
   entry,
   selectedLibrary,
@@ -4150,6 +4270,13 @@ function ShowDetailPage({
   // Entry id everything below has finished loading for. Render is gated on it so
   // the page appears in one piece instead of sections popping in one by one.
   const [loadedId, setLoadedId] = useState<number | null>(null);
+  // Opened for one of its episodes. Held from the first render of the show:
+  // a refresh of its entry (after an edit, say) comes without it.
+  const focusFor = useRef({ id: entry.id, episode: entry.focus_episode });
+  if (focusFor.current.id !== entry.id || (entry.focus_episode && entry.focus_episode !== focusFor.current.episode)) {
+    focusFor.current = { id: entry.id, episode: entry.focus_episode };
+  }
+  const focusEpisode = focusFor.current.episode;
   // A server library's show is the server's: played and marked watched
   // here, not edited, matched or re-covered.
   const serverLibrary = useServerLibrary();
@@ -4257,11 +4384,18 @@ function ShowDetailPage({
       ]);
       let sd: SeasonDetailLocal | null = null;
       let eps: EpisodeInfo[] = [];
-      if (s.length > 0) {
+      let focused: EpisodeDetailLocal | null = null;
+      const season = s.find((x) => x.id === focusEpisode?.season_id) ?? s[0];
+      if (season) {
         try {
-          [sd, eps] = await Promise.all([
-            invoke<SeasonDetailLocal>("get_season_detail_local", { seasonId: s[0].id }),
-            invoke<EpisodeInfo[]>("get_season_episodes", { seasonId: s[0].id }),
+          [sd, eps, focused] = await Promise.all([
+            invoke<SeasonDetailLocal>("get_season_detail_local", { seasonId: season.id }),
+            invoke<EpisodeInfo[]>("get_season_episodes", { seasonId: season.id }),
+            focusEpisode
+              ? invoke<EpisodeDetailLocal>("get_episode_detail_local", { episodeId: focusEpisode.episode_id }).catch(
+                  () => null,
+                )
+              : null,
           ]);
         } catch (e) {
           console.error("Failed to load season:", e);
@@ -4281,18 +4415,28 @@ function ShowDetailPage({
       setExtrasCount(extras.length);
       setRatings(cachedRatings);
       setOmdbEnabled(settings["omdb_enabled"] === "true");
-      setSelectedSeasonId(s[0]?.id ?? null);
+      setSelectedSeasonId(season?.id ?? null);
       setSeasonDetail(sd);
       setEpisodes(eps);
-      setEpisodeDetails(new Map());
-      setExpandedEpisodeId(null);
+      setEpisodeDetails(new Map(focused && focusEpisode ? [[focusEpisode.episode_id, focused]] : []));
+      setExpandedEpisodeId(focused && focusEpisode ? focusEpisode.episode_id : null);
       setLoadedId(entry.id);
       loadWatch();
     })();
     return () => {
       cancelled = true;
     };
-  }, [entry.id, loadWatch]);
+  }, [entry.id, focusEpisode, loadWatch]);
+
+  // Bring the episode the page was opened for into view, once: Back to the
+  // page restores where it was left instead.
+  const focusedRowRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (loadedId !== entry.id || !focusEpisode || scrolledToFocus.has(focusEpisode)) return;
+    if (!focusedRowRef.current) return;
+    scrolledToFocus.add(focusEpisode);
+    focusedRowRef.current.scrollIntoView({ block: "center" });
+  }, [loadedId, entry.id, focusEpisode]);
 
   // Pill click: keep the old season on screen and swap everything in one render
   // once both queries land — clearing eagerly (or setting the two results
@@ -5027,7 +5171,11 @@ function ShowDetailPage({
                     ? Math.min(1, Math.max(0, w.position_secs / w.duration_secs))
                     : null;
                 return (
-                  <div key={ep.id} className="flex flex-col">
+                  <div
+                    key={ep.id}
+                    ref={ep.id === focusEpisode?.episode_id ? focusedRowRef : undefined}
+                    className="flex flex-col"
+                  >
                     <ContextMenu>
                       <ContextMenuTrigger
                         render={
@@ -5703,6 +5851,7 @@ function PersonDetailHeader({
 
 function PlaylistsView({
   libraryId,
+  music,
   playlists,
   loading,
   scrollContainerRef,
@@ -5721,6 +5870,8 @@ function PlaylistsView({
   onDeletePreset,
 }: {
   libraryId: string;
+  /** A music library's: its bar carries the liked-only button. */
+  music: boolean;
   playlists: PlaylistSummary[] | null;
   loading: boolean;
   scrollContainerRef: RefObject<HTMLDivElement | null>;
@@ -5831,14 +5982,12 @@ function PlaylistsView({
     <main className="flex flex-1 flex-col overflow-hidden bg-background">
       {/* Search + Sort + Size — parity with the library grid's toolbar. */}
       {!loading && (
-        <div className="flex items-center gap-3 border-b border-border px-4 py-2">
-          <div className="relative flex flex-1">
-            <Search size={14} className="absolute left-2.5 top-1/2 z-10 -translate-y-1/2 text-muted-foreground" />
-            <ClearableInput value={search} onValueChange={onSearchChange} placeholder="Search..." className="h-8 pl-8 text-sm" />
-          </div>
+        <TopBar>
+          {music && <LikedOnlyButton libraryId={libraryId} />}
+          <BarSearch value={search} onValueChange={onSearchChange} />
           <div className="flex items-center gap-1.5">
             <DropdownMenu>
-              <DropdownMenuTrigger className="flex h-8 items-center gap-1.5 rounded-md border border-input bg-background px-2.5 text-xs text-muted-foreground hover:bg-accent hover:text-accent-foreground">
+              <DropdownMenuTrigger className={BAR_CONTROL}>
                 <ArrowUpDown size={12} />
                 {(() => {
                   // A selected preset shows its name; the underlying sort_mode is still "custom".
@@ -5888,7 +6037,7 @@ function PlaylistsView({
           <div className="flex w-32 items-center gap-2">
             <Slider value={[coverSize]} onValueChange={(v) => onCoverSizeChange(Array.isArray(v) ? v[0] : v)} min={100} max={400} step={6} className="w-full" />
           </div>
-        </div>
+        </TopBar>
       )}
       <ContextMenu>
         <ContextMenuTrigger render={<div ref={scrollContainerRef} className="flex-1 overflow-y-auto" />}>

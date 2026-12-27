@@ -18,6 +18,7 @@ mod mpv;
 mod music;
 mod music_art;
 mod music_boxmatch;
+mod music_covers;
 mod music_edit;
 mod music_mb;
 mod music_player;
@@ -82,6 +83,15 @@ impl AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The dev build's window gets a browser profile of its own. By default
+    // the profile goes by the app's identifier, which the installed release
+    // shares: one browser process would draw both, and a crash in one could
+    // take the other down. WebView2 reads this variable when it starts.
+    if cfg!(debug_assertions) {
+        if let Some(dir) = dirs::data_local_dir() {
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", dir.join("waverunner_dev").join("webview"));
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -241,7 +251,6 @@ pub fn run() {
             commands::rename_library,
             commands::get_libraries,
             commands::get_entries,
-            commands::search_entries,
             commands::get_movie_detail,
             commands::update_movie_detail,
             commands::set_sort_mode,
@@ -270,6 +279,7 @@ pub fn run() {
             commands::get_tmdb_episode_detail,
             commands::get_tmdb_bulk_targets,
             commands::record_tmdb_match_attempt,
+            commands::set_tmdb_ignored,
             commands::get_video_match_report,
             commands::get_ratings,
             commands::fetch_ratings,
@@ -301,6 +311,8 @@ pub fn run() {
             commands::get_movie_file_path,
             commands::get_episode_file_path,
             commands::get_show_episodes,
+            commands::get_library_episodes,
+            commands::get_cast_characters,
             commands::get_people_in_library,
             commands::get_library_counts,
             commands::get_genres_in_library,
@@ -371,6 +383,8 @@ pub fn run() {
             music::get_music_tag_fallbacks,
             music::set_track_loved,
             music::get_artist_loved_counts,
+            music::get_artist_aliases,
+            music::get_liked_scope,
             music::get_track_loved,
             music::get_track_queue_items,
             music_edit::get_tag_fields,
@@ -414,6 +428,7 @@ pub fn run() {
             music_mb::mb_recent_changes,
             music_mb::mb_search_releases,
             music_mb::mb_group_releases,
+            music_mb::mb_look_up_file_release,
             music_mb::mb_artist_groups_cached,
             music_mb::mb_artist_release_groups_page,
             music_mb::mb_group_releases_cached,

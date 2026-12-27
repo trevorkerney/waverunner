@@ -1404,9 +1404,9 @@ async fn artist_choice(
     .await
     .map_err(|e| e.to_string())?;
     let Some((name, selected, folder, release_count)) = row else { return Ok(None) };
-    let mut covers = covers_for_folder(pool, library_id, &folder).await?;
+    let mut covers = crate::music::covers_for(pool, library_id, &folder).await?;
     covers.extend(
-        covers_for_folder(pool, library_id, &crate::music_art::artist_fetch_rel(id)).await?,
+        crate::music::covers_for(pool, library_id, &crate::music_art::artist_fetch_rel(id)).await?,
     );
     let image = selected
         .filter(|s| covers.iter().any(|c| c == s))
@@ -1812,24 +1812,6 @@ pub(crate) async fn write_release_cover(
             .map_err(|e| e.to_string())?;
     }
     Ok(())
-}
-
-async fn covers_for_folder(
-    pool: &SqlitePool,
-    library_id: &str,
-    folder_path: &str,
-) -> Result<Vec<String>, String> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT cached_path FROM cached_images
-         WHERE library_id = ? AND entry_folder_path = ? AND image_type = 'cover'
-         ORDER BY source_filename",
-    )
-    .bind(library_id)
-    .bind(folder_path)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(rows.into_iter().map(|(p,)| p).collect())
 }
 
 /// Existing-artist suggestions for the track editor's artist rows — canonical
@@ -3045,16 +3027,12 @@ pub async fn get_combine_info(
         // first BARE-named cached file — non-default releases' art is pooled
         // under a "{leaf}_" prefix and belongs to them, so a prefixed file
         // sorting first by name must not win.
-        let covers: Vec<(String, String)> = sqlx::query_as(
-            "SELECT source_filename, cached_path FROM cached_images
-             WHERE library_id = ? AND entry_folder_path = ? AND image_type = 'cover'
-             ORDER BY source_filename",
-        )
-        .bind(&library_id)
-        .bind(&folder_path)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| e.to_string())?;
+        let covers: Vec<(String, String)> =
+            crate::music_covers::cover_rows(pool, &library_id, &folder_path)
+                .await?
+                .into_iter()
+                .map(|c| (c.filename, c.path))
+                .collect();
         let default_pick: Option<String> = sqlx::query_scalar(
             "SELECT p.cover FROM album_release_pref p
              JOIN album_release ar ON ar.album_id = p.album_id

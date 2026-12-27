@@ -24,7 +24,7 @@ interface ArtistsGridProps {
   showMbDots?: boolean;
 }
 
-function displayCover(entry: MediaEntry): string | null {
+export function displayCover(entry: MediaEntry): string | null {
   if (entry.selected_cover && entry.covers.includes(entry.selected_cover)) {
     return entry.selected_cover;
   }
@@ -39,7 +39,7 @@ const CARD_ESTIMATE = 190;
 
 /** One artist card. Memoized: a window slice move re-renders only the cards
  *  entering the grid, and the page's re-renders skip the rest. */
-const ArtistCard = memo(function ArtistCard({
+export const ArtistCard = memo(function ArtistCard({
   artist,
   subtitle,
   showMbDots,

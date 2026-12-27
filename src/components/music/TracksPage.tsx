@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useListWindow } from "@/hooks/useListWindow";
 import { Play, Music, Music2, Pencil, ListPlus, ListStart, ListEnd, Disc3 } from "lucide-react";
@@ -22,6 +22,7 @@ import { MbDot } from "./MbDot";
 import { LibraryTrackRow, MusicQueueItem } from "../../types";
 import { fmtTrackTime, trackDisplayTitle } from "./musicQueue";
 import { useMbHidden } from "@/lib/mbVisibility";
+import { useLikedOnly, useLikedRows } from "@/lib/likedFilter";
 import { usePlaylistsOffered, useServerLibrary } from "@/lib/serverLibrary";
 
 interface TracksPageProps {
@@ -225,43 +226,12 @@ for (const ev of ["waverunner:library-rescanned", "waverunner:track-scrobbled", 
   window.addEventListener(ev, () => tracksCache.clear());
 }
 
-/** Library-wide flat track list. Loose tracks (no album, possibly no artist)
- *  appear like any other row with those columns simply empty — the home for
- *  files that would previously have been excluded. Double-click plays from
- *  that row through the (filtered) list. */
-export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, onPlaylistsChanged, onEnqueue, getCoverUrl, onNavigateToArtist, onNavigateToAlbum, focusRequest }: TracksPageProps) {
+/** Every track of a library, for the Tracks and Search pages: null while the
+ *  first fetch runs, refetched silently after that. */
+export function useLibraryTracks(libraryId: string): { rows: LibraryTrackRow[] | null; reload: () => void } {
   const [rows, setRows] = useState<LibraryTrackRow[] | null>(() => tracksCache.get(libraryId) ?? null);
-  const [filter, setFilter] = useState("");
-  // Per-library "hide MusicBrainz outside the center" (center map toggle).
-  const mbHidden = useMbHidden(libraryId);
-  // A server library is browse-and-play: no edit items; playlists where
-  // the library has them (the server's own).
-  const server = useServerLibrary();
-  const playlistsOffered = usePlaylistsOffered();
-  const [editTrackId, setEditTrackId] = useState<number | null>(null);
-  // Track being matched to MusicBrainz (its own dialog).
-  const [matchTrack, setMatchTrack] = useState<number | null>(null);
-  const [playlistFor, setPlaylistFor] = useState<{ ids: number[]; title: string | null } | null>(null);
-  // Album-page selection: a plain click selects one row, Ctrl/Cmd toggles
-  // rows in and out, Shift takes the run from the anchor (the last row
-  // clicked without Shift). Refs mirror what the row handlers read, so the
-  // handlers stay stable and the memoized rows don't re-render on a click.
-  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
-  const selectedRef = useRef(selectedIds);
-  selectedRef.current = selectedIds;
-  const anchorRef = useRef<number | null>(null);
-  const orderRef = useRef<number[]>([]);
-  const clearSelection = useCallback(() => {
-    anchorRef.current = null;
-    setSelectedIds((s) => (s.size === 0 ? s : new Set()));
-  }, []);
-  useDeselectOnBackgroundClick(clearSelection);
   const [reloadKey, setReloadKey] = useState(0);
-  // One context menu serves the whole list (a per-row ContextMenu means
-  // thousands of mounted menu components — the enter/leave freeze). The row
-  // under the pointer records itself here as the native contextmenu event
-  // bubbles up to the shared trigger; a ref so no row re-renders.
-  const menuTrackRef = useRef<number | null>(null);
+  const reload = useCallback(() => setReloadKey((k) => k + 1), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -289,14 +259,28 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
   // (rows stay visible; only reloadKey 0 shows the loading state). Scrobbles
   // tick the play-count column, same silent treatment.
   useEffect(() => {
-    const onRescanned = () => setReloadKey((k) => k + 1);
-    window.addEventListener("waverunner:library-rescanned", onRescanned);
-    window.addEventListener("waverunner:track-scrobbled", onRescanned);
+    window.addEventListener("waverunner:library-rescanned", reload);
+    window.addEventListener("waverunner:track-scrobbled", reload);
     return () => {
-      window.removeEventListener("waverunner:library-rescanned", onRescanned);
-      window.removeEventListener("waverunner:track-scrobbled", onRescanned);
+      window.removeEventListener("waverunner:library-rescanned", reload);
+      window.removeEventListener("waverunner:track-scrobbled", reload);
     };
-  }, []);
+  }, [reload]);
+
+  return { rows, reload };
+}
+
+/** Library-wide flat track list. Loose tracks (no album, possibly no artist)
+ *  appear like any other row with those columns simply empty — the home for
+ *  files that would previously have been excluded. Double-click plays from
+ *  that row through the (filtered) list. */
+export function TracksPage({ libraryId, ...list }: TracksPageProps) {
+  const { rows: allRows, reload } = useLibraryTracks(libraryId);
+  // The library's liked-only filter (the bar's button) comes first: the page
+  // counts, filters and plays what it leaves.
+  const { likedOnly } = useLikedOnly(libraryId);
+  const rows = useLikedRows(libraryId, allRows);
+  const [filter, setFilter] = useState("");
 
   const filtered = useMemo(() => {
     if (!rows) return [];
@@ -308,6 +292,96 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
         .some((s) => s!.toLowerCase().includes(q)),
     );
   }, [rows, filter]);
+
+  if (rows === null) {
+    return (
+      <div className="absolute inset-0 flex items-center justify-center text-muted-foreground">
+        <Spinner className="size-6" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="px-6 pb-8">
+      <div className="flex items-center justify-between gap-4 py-4">
+        <h1 className="flex items-center gap-2 font-heading text-2xl font-bold">
+          <Music size={22} />
+          Tracks
+          <span className="text-base font-normal text-muted-foreground">({rows.length})</span>
+        </h1>
+        <div className="w-full max-w-xs">
+          <ClearableInput
+            value={filter}
+            onValueChange={setFilter}
+            placeholder="Filter tracks…"
+            className="h-8 text-sm"
+          />
+        </div>
+      </div>
+      <TrackList
+        {...list}
+        libraryId={libraryId}
+        rows={filtered}
+        resetKey={`${filter}|${likedOnly}`}
+        onChanged={reload}
+        empty={
+          <p className="py-8 text-center text-sm text-muted-foreground">
+            {rows.length > 0
+              ? "No tracks match the filter."
+              : likedOnly
+                ? "No liked tracks in this library."
+                : "No tracks in this library."}
+          </p>
+        }
+      />
+    </div>
+  );
+}
+
+/** The track rows with their selection, menu and playback (a double-click
+ *  plays from that row through `rows`): the Tracks page's list, and the
+ *  Search page's. */
+export function TrackList({ libraryId, rows: filtered, limit, resetKey, onChanged, empty, onPlayQueue, currentTrackId, playing, onPlaylistsChanged, onEnqueue, getCoverUrl, onNavigateToArtist, onNavigateToAlbum, focusRequest }: TracksPageProps & {
+  rows: LibraryTrackRow[];
+  /** Show only the first few; playing one still queues all of `rows`. */
+  limit?: number;
+  /** A change drops the selection: rows it hid shouldn't stay selected. */
+  resetKey: string;
+  /** A row's track was edited or matched. */
+  onChanged: () => void;
+  /** Shown instead of the list when there are no rows. */
+  empty?: ReactNode;
+}) {
+  const shown = useMemo(() => (limit != null ? filtered.slice(0, limit) : filtered), [filtered, limit]);
+  // Per-library "hide MusicBrainz outside the center" (center map toggle).
+  const mbHidden = useMbHidden(libraryId);
+  // A server library is browse-and-play: no edit items; playlists where
+  // the library has them (the server's own).
+  const server = useServerLibrary();
+  const playlistsOffered = usePlaylistsOffered();
+  const [editTrackId, setEditTrackId] = useState<number | null>(null);
+  // Track being matched to MusicBrainz (its own dialog).
+  const [matchTrack, setMatchTrack] = useState<number | null>(null);
+  const [playlistFor, setPlaylistFor] = useState<{ ids: number[]; title: string | null } | null>(null);
+  // Album-page selection: a plain click selects one row, Ctrl/Cmd toggles
+  // rows in and out, Shift takes the run from the anchor (the last row
+  // clicked without Shift). Refs mirror what the row handlers read, so the
+  // handlers stay stable and the memoized rows don't re-render on a click.
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const selectedRef = useRef(selectedIds);
+  selectedRef.current = selectedIds;
+  const anchorRef = useRef<number | null>(null);
+  const orderRef = useRef<number[]>([]);
+  const clearSelection = useCallback(() => {
+    anchorRef.current = null;
+    setSelectedIds((s) => (s.size === 0 ? s : new Set()));
+  }, []);
+  useDeselectOnBackgroundClick(clearSelection);
+  // One context menu serves the whole list (a per-row ContextMenu means
+  // thousands of mounted menu components — the enter/leave freeze). The row
+  // under the pointer records itself here as the native contextmenu event
+  // bubbles up to the shared trigger; a ref so no row re-renders.
+  const menuTrackRef = useRef<number | null>(null);
 
   const queue = useMemo<MusicQueueItem[]>(
     () =>
@@ -334,10 +408,9 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
 
   const handlePlayAt = useCallback((index: number) => onPlayQueue(queue, index), [onPlayQueue, queue]);
   // The listed order (after the filter): Shift ranges and multi-row menu
-  // actions follow it. A new filter drops the selection — rows it hid
-  // shouldn't stay selected out of sight.
-  orderRef.current = useMemo(() => filtered.map((r) => r.id), [filtered]);
-  useEffect(() => clearSelection(), [filter, clearSelection]);
+  // actions follow it.
+  orderRef.current = useMemo(() => shown.map((r) => r.id), [shown]);
+  useEffect(() => clearSelection(), [resetKey, clearSelection]);
   const handleSelect = useCallback((trackId: number, e: ReactMouseEvent) => {
     const order = orderRef.current;
     const anchor = anchorRef.current;
@@ -395,7 +468,7 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
   // scrolling and filtering heavy after). Rows are uniform height, so the
   // slice is plain arithmetic on the scroll offset.
   const listRef = useRef<HTMLDivElement | null>(null);
-  const listWindow = useListWindow({ listRef, count: filtered.length, estimateRowHeight: 44 });
+  const listWindow = useListWindow({ listRef, count: shown.length, estimateRowHeight: 44 });
   const { scrollToIndex } = listWindow;
 
   // Scroll-to-track request (album-page pattern): consumed once per nonce.
@@ -403,46 +476,20 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
   // middle first, then select it once the rows have caught up.
   const focusConsumedRef = useRef(0);
   useEffect(() => {
-    if (!focusRequest || rows == null) return;
+    if (!focusRequest) return;
     if (focusConsumedRef.current === focusRequest.nonce) return;
-    const idx = filtered.findIndex((r) => r.id === focusRequest.trackId);
+    const idx = shown.findIndex((r) => r.id === focusRequest.trackId);
     if (idx < 0) return;
     focusConsumedRef.current = focusRequest.nonce;
     scrollToIndex(idx, "center");
     anchorRef.current = focusRequest.trackId;
     setSelectedIds(new Set([focusRequest.trackId]));
-  }, [focusRequest, rows, filtered, scrollToIndex]);
-
-  if (rows === null) {
-    return (
-      <div className="absolute inset-0 flex items-center justify-center text-muted-foreground">
-        <Spinner className="size-6" />
-      </div>
-    );
-  }
+  }, [focusRequest, shown, scrollToIndex]);
 
   return (
-    <div className="px-6 pb-8">
-      <div className="flex items-center justify-between gap-4 py-4">
-        <h1 className="flex items-center gap-2 font-heading text-2xl font-bold">
-          <Music size={22} />
-          Tracks
-          <span className="text-base font-normal text-muted-foreground">({rows.length})</span>
-        </h1>
-        <div className="w-full max-w-xs">
-          <ClearableInput
-            value={filter}
-            onValueChange={setFilter}
-            placeholder="Filter tracks…"
-            className="h-8 text-sm"
-          />
-        </div>
-      </div>
-
-      {filtered.length === 0 ? (
-        <p className="py-8 text-center text-sm text-muted-foreground">
-          {rows.length === 0 ? "No tracks in this library." : "No tracks match the filter."}
-        </p>
+    <>
+      {shown.length === 0 ? (
+        empty
       ) : (
         <ContextMenu>
           <ContextMenuTrigger
@@ -454,7 +501,7 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
               />
             }
           >
-            {filtered.slice(listWindow.start, listWindow.end).map((t, offset) => {
+            {shown.slice(listWindow.start, listWindow.end).map((t, offset) => {
               const i = listWindow.start + offset;
               const isCurrent = currentTrackId === t.id;
               return (
@@ -471,7 +518,7 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
                   getCoverUrl={getCoverUrl}
                   onOpenArtist={handleOpenArtist}
                   onOpenAlbum={handleOpenAlbum}
-                  numWidthCh={Math.max(2, String(filtered.length).length)}
+                  numWidthCh={Math.max(2, String(shown.length).length)}
                   mbState={mbHidden ? null : t.mb_state}
                 />
               );
@@ -524,7 +571,7 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
                   {!many && (
                     <LoveMenuItem
                       resolve={() => {
-                        const t = rows?.find((r) => r.id === menuTrackRef.current);
+                        const t = filtered.find((r) => r.id === menuTrackRef.current);
                         return t ? { id: t.id, loved: t.loved } : null;
                       }}
                     />
@@ -537,7 +584,7 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
                           setPlaylistFor({ ids, title: null });
                           return;
                         }
-                        const t = rows?.find((r) => r.id === ids[0]);
+                        const t = filtered.find((r) => r.id === ids[0]);
                         if (t) setPlaylistFor({ ids: [t.id], title: trackDisplayTitle(t.title, t.file_path) });
                       }}
                     >
@@ -570,7 +617,7 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
         onOpenChange={(o) => {
           if (!o) setEditTrackId(null);
         }}
-        onSaved={() => setReloadKey((k) => k + 1)}
+        onSaved={onChanged}
       />
       {matchTrack != null && (
         <MatchDialog
@@ -578,9 +625,9 @@ export function TracksPage({ libraryId, onPlayQueue, currentTrackId, playing, on
           entityId={matchTrack}
           open={matchTrack != null}
           onOpenChange={(o) => !o && setMatchTrack(null)}
-          onChanged={() => setReloadKey((k) => k + 1)}
+          onChanged={onChanged}
         />
       )}
-    </div>
+    </>
   );
 }

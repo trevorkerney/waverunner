@@ -99,6 +99,7 @@ const condense = (s: string) => s.toLowerCase().replace(/[\s-]/g, "");
 const ReleaseRow = memo(function ReleaseRow({
   r,
   current,
+  currentNote = null,
   hasCurrent,
   expanded,
   held,
@@ -112,6 +113,8 @@ const ReleaseRow = memo(function ReleaseRow({
   r: GroupRelease;
   /** This is the matched release. */
   current: boolean;
+  /** Said right after "current". */
+  currentNote?: string | null;
   /** SOME release is matched: a matched release must be explicitly let go
    *  of before another can take its place — switching is Unmatch release,
    *  then Apply. */
@@ -144,6 +147,9 @@ const ReleaseRow = memo(function ReleaseRow({
         <span className="block break-words text-sm">
           {r.title}
           {current && <span className="ml-1.5 text-[11px] text-emerald-400">current</span>}
+          {current && currentNote && (
+            <span className="ml-1.5 text-[11px] text-primary">{currentNote}</span>
+          )}
         </span>
         <span className="block break-words text-xs text-muted-foreground">
           {r.date}
@@ -210,6 +216,7 @@ export const GroupReleaseBrowser = memo(function GroupReleaseBrowser({
   loading,
   mbBusy,
   currentId,
+  currentNote = null,
   held,
   applyingId,
   onApply,
@@ -223,6 +230,8 @@ export const GroupReleaseBrowser = memo(function GroupReleaseBrowser({
   mbBusy: boolean;
   /** The matched release, if any. */
   currentId: string | null;
+  /** A few words to put after its "current". */
+  currentNote?: string | null;
   held: boolean;
   applyingId: string | null;
   onApply: (releaseId: string) => void;
@@ -313,6 +322,7 @@ export const GroupReleaseBrowser = memo(function GroupReleaseBrowser({
         key={r.release_id}
         r={r}
         current={r.release_id === currentId}
+        currentNote={r.release_id === currentId ? currentNote : null}
         hasCurrent={hasCurrent}
         expanded={expanded.has(r.release_id)}
         held={held}
@@ -324,7 +334,7 @@ export const GroupReleaseBrowser = memo(function GroupReleaseBrowser({
         fit={fit?.[r.release_id] ?? null}
       />
     ),
-    [currentId, hasCurrent, expanded, held, applyingId, applyLabel, viewLabel, applyStable, toggleCountries, fit],
+    [currentId, currentNote, hasCurrent, expanded, held, applyingId, applyLabel, viewLabel, applyStable, toggleCountries, fit],
   );
 
   const showSkeleton = useSkeletonDelay(loading);

@@ -185,8 +185,10 @@ pub(crate) async fn harvest(
     pool: &SqlitePool,
     client: &reqwest::Client,
     library_id: &str,
+    // A round over what failed (music_mb::Rounds); None = all of it.
+    only: Option<&crate::music_mb::Targets>,
 ) -> Result<usize, String> {
-    let artists: Vec<(String, String)> = sqlx::query_as(
+    let mut artists: Vec<(String, String)> = sqlx::query_as(
         "SELECT a.musicbrainz_id, MIN(a.title) FROM artist a
          JOIN media_entry me ON me.id = a.id
          WHERE me.library_id = ?1 AND a.musicbrainz_id IS NOT NULL AND a.musicbrainz_id <> ''
@@ -204,6 +206,7 @@ pub(crate) async fn harvest(
     // Failed-request rows for artists no longer in this work are stale.
     let keep: Vec<String> = artists.iter().map(|(mbid, _)| mbid.clone()).collect();
     crate::music_mb::prune_fetch_failures(pool, library_id, "membership", &keep).await?;
+    artists.retain(|a| crate::music_mb::in_round(only, &a.0));
     let total = artists.len();
     let mut fetched = 0usize;
     for (i, (mbid, title)) in artists.iter().enumerate() {
@@ -215,7 +218,7 @@ pub(crate) async fn harvest(
         }
         let _ = app.emit(
             "music-enrich-progress",
-            serde_json::json!({ "libraryId": library_id, "phase": "memberships", "done": i, "total": total, "name": title }),
+            serde_json::json!({ "libraryId": library_id, "phase": "memberships", "retry": only.is_some(), "done": i, "total": total, "name": title }),
         );
         match fetch(client, mbid).await {
             Ok(f) => {
